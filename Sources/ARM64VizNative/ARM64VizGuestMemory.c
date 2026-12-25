@@ -1,5 +1,4 @@
 #include "ARM64VizGuestMemoryInternal.h"
-#include "Assembly/boundary_profile.h"
 
 #include <stdlib.h>
 #include <stdatomic.h>
@@ -1008,10 +1007,7 @@ static void avz_guest_memory_advance_code_mutation_epoch(
 uint64_t avz_guest_memory_code_mutation_epoch(
     const AVZGuestMemory *memory
 ) {
-    return memory == NULL ? 0 : atomic_load_explicit(
-        &memory->code_mutation_epoch,
-        memory_order_acquire
-    );
+    return avz_guest_memory_load_code_epoch(memory);
 }
 
 const uint64_t *avz_guest_memory_code_mutation_epoch_token(
@@ -1824,7 +1820,7 @@ static uint64_t avz_fast_translation_context_tag(
     if (!fast_path->native_translation_enabled) {
         return 0;
     }
-    return virtual_address >> 63
+    return avz_native_stage1_uses_ttbr1(&fast_path->translation_state, virtual_address)
         ? fast_path->high_translation_context_tag
         : fast_path->low_translation_context_tag;
 }
@@ -1836,7 +1832,7 @@ static uint64_t avz_fast_translation_context_hash(
     if (!fast_path->native_translation_enabled) {
         return 0;
     }
-    return virtual_address >> 63
+    return avz_native_stage1_uses_ttbr1(&fast_path->translation_state, virtual_address)
         ? fast_path->high_translation_context_hash
         : fast_path->low_translation_context_hash;
 }
@@ -1953,7 +1949,10 @@ static int avz_stage1_translate(
     }
 
     AVZ_MEMORY_STAT_INCREMENT(fast_path, native_page_table_walks);
-    uint8_t uses_ttbr1 = (uint8_t)(virtual_address >> 63);
+    uint8_t uses_ttbr1 = avz_native_stage1_uses_ttbr1(
+        &fast_path->translation_state,
+        virtual_address
+    );
     unsigned size_offset = uses_ttbr1 ? 16u : 0u;
     unsigned tsz = (unsigned)(
         (fast_path->translation_state.tcr_el1 >> size_offset) & 0x3fu
@@ -1985,7 +1984,15 @@ static int avz_stage1_translate(
 
     uint64_t effective_address = virtual_address &
         ((1ULL << input_address_size) - 1u);
-    for (uint8_t level = 0; level <= 3; level++) {
+    unsigned indexed_bits = input_address_size > 12u
+        ? input_address_size - 12u
+        : 0u;
+    unsigned lookup_levels = (indexed_bits + 8u) / 9u;
+    if (lookup_levels == 0u) {
+        lookup_levels = 1u;
+    }
+    uint8_t start_level = (uint8_t)(4u - lookup_levels);
+    for (uint8_t level = start_level; level <= 3; level++) {
         unsigned shift = 39u - ((unsigned)level * 9u);
         uint64_t index = (effective_address >> shift) & 0x1ffu;
         if (current_table > UINT64_MAX - index * sizeof(uint64_t)) {
@@ -2123,7 +2130,8 @@ static int avz_fast_translate_cold(
     uint8_t width,
     uint8_t is_write,
     uint64_t *physical_address,
-    uint8_t **host_address
+    uint8_t **host_address,
+    int allow_callback
 ) {
     if (fast_path == 0 || fast_path->ram == 0 || physical_address == 0 ||
         !avz_fast_width_supported(width)) {
@@ -2209,7 +2217,7 @@ static int avz_fast_translate_cold(
                 is_write
                     ? AVZ_NATIVE_MEMORY_ACCESS_WRITE
                     : AVZ_NATIVE_MEMORY_ACCESS_READ,
-                fast_path->translate_ram,
+                allow_callback ? fast_path->translate_ram : NULL,
                 &translated,
                 &metadata
             )) {
@@ -2240,10 +2248,14 @@ static int avz_fast_translate_cold(
         entry->virtual_page = virtual_page;
         entry->physical_page = physical_page;
         entry->host_page = host_page;
+        entry->ram_page_index = UINT32_MAX;
         uint64_t contiguous_span = AVZ_FAST_PAGE_SIZE;
         if (host_page != NULL) {
             const uint64_t ram_offset = physical_page - fast_path->ram_base;
             const uint64_t ram_remaining = fast_path->ram_size - ram_offset;
+            const uint64_t ram_page = ram_offset >> AVZ_FAST_PAGE_SHIFT;
+            if ((ram_offset & (AVZ_FAST_PAGE_SIZE - 1u)) == 0 && ram_page <= INT32_MAX)
+                entry->ram_page_index = (uint32_t)ram_page;
             if (contiguous_span > ram_remaining) {
                 contiguous_span = ram_remaining;
             }
@@ -2351,7 +2363,8 @@ static inline int avz_fast_translate(
         width,
         is_write,
         physical_address,
-        host_address
+        host_address,
+        1
     );
 }
 
@@ -2404,6 +2417,19 @@ static uint64_t avz_fast_load(
     return value;
 }
 
+#ifndef AVZ_INSTRUCTION_TLB_MRU
+#define AVZ_INSTRUCTION_TLB_MRU 1
+#endif
+static inline int avz_instruction_hot_matches(
+    const AVZNativeMemoryFastPath *fast_path, const AVZNativeFastTLBEntry *entry,
+    uint64_t virtual_page, uint64_t context_tag, uint64_t page_offset
+) {
+    return entry->valid &&
+        entry->generation == fast_path->hot_translation_generation &&
+        entry->contiguous_span >= page_offset + sizeof(uint32_t) &&
+        entry->virtual_page == virtual_page && entry->context_tag == context_tag;
+}
+
 static int avz_fast_translate_instruction(
     AVZNativeMemoryFastPath *fast_path,
     uint64_t virtual_address,
@@ -2431,20 +2457,31 @@ static int avz_fast_translate_instruction(
     uint64_t physical_page = 0;
     uint8_t *host_page = NULL;
     AVZNativeFastTLBEntry *entry = NULL;
-
     for (size_t index = 0; index < AVZ_FAST_INSTRUCTION_HOT_COUNT; index++) {
         AVZNativeFastTLBEntry *candidate =
             &fast_path->instruction_hot[index];
-        if (candidate->valid &&
-            candidate->generation == fast_path->hot_translation_generation &&
-            candidate->contiguous_span >= page_offset + sizeof(uint32_t) &&
-            candidate->virtual_page == virtual_page &&
-            candidate->context_tag == context_tag) {
+        if (avz_instruction_hot_matches(fast_path, candidate, virtual_page, context_tag, page_offset)) {
             entry = candidate;
-            AVZ_MEMORY_STAT_INCREMENT(fast_path, instruction_tlb_hits);
-            AVZ_MEMORY_STAT_INCREMENT(fast_path, instruction_tlb_hot_hits);
+#if AVZ_INSTRUCTION_TLB_MRU
+            /* Repeated instruction-page certification should hit fixed slot
+             * zero, without adding a dependent hint lookup to every access.
+             * Promote only after reuse, avoiding swaps for cyclic scans. */
+            if (index != 0) {
+                if (fast_path->instruction_hot_last_hit == index) {
+                    AVZNativeFastTLBEntry temporary = fast_path->instruction_hot[0];
+                    fast_path->instruction_hot[0] = *candidate;
+                    *candidate = temporary;
+                    entry = &fast_path->instruction_hot[0];
+                    fast_path->instruction_hot_last_hit = 0;
+                } else fast_path->instruction_hot_last_hit = (uint8_t)index;
+            }
+#endif
             break;
         }
+    }
+    if (entry != NULL) {
+        AVZ_MEMORY_STAT_INCREMENT(fast_path, instruction_tlb_hits);
+        AVZ_MEMORY_STAT_INCREMENT(fast_path, instruction_tlb_hot_hits);
     }
     if (entry == NULL) {
         uint64_t page_hash = virtual_page ^ (virtual_page >> 11) ^
@@ -2545,6 +2582,9 @@ static int avz_fast_translate_instruction(
         );
         fast_path->instruction_hot[hot_slot] = *entry;
         fast_path->instruction_hot[hot_slot].generation = fast_path->hot_translation_generation;
+#if AVZ_INSTRUCTION_TLB_MRU
+        fast_path->instruction_hot_last_hit = 0;
+#endif
     }
 
     physical_page = entry->physical_page;
@@ -2567,6 +2607,26 @@ static int avz_fast_instruction_mapping_is_current(
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
     if (!fast_path->native_translation_enabled) return 0;
+    /* The fixed MRU slot already certifies the mapping while its generation
+     * and the shared TLBI epoch are current. Avoid translating it again. */
+    const AVZNativeFastTLBEntry *recent = &fast_path->instruction_hot[0];
+    const uint64_t offset = virtual_address & (AVZ_FAST_PAGE_SIZE - 1u);
+    if ((offset & 3u) == 0 &&
+        avz_instruction_hot_matches(fast_path, recent,
+            virtual_address >> AVZ_FAST_PAGE_SHIFT,
+            avz_fast_translation_context_tag(fast_path, virtual_address), offset) &&
+        (!fast_path->guest_memory ||
+            atomic_load_explicit(&fast_path->guest_memory->translation_epoch,
+                memory_order_relaxed) == fast_path->observed_shared_translation_epoch)) {
+        const uint64_t physical_offset = recent->physical_page - fast_path->ram_base + offset;
+        if (recent->physical_page >= fast_path->ram_base &&
+            physical_offset <= fast_path->ram_size &&
+            sizeof(uint32_t) <= fast_path->ram_size - physical_offset) {
+            AVZ_MEMORY_STAT_INCREMENT(fast_path, instruction_tlb_hits);
+            AVZ_MEMORY_STAT_INCREMENT(fast_path, instruction_tlb_hot_hits);
+            return recent->physical_page + offset == expected_physical_address;
+        }
+    }
     /* Speculative link validation must not deliver a guest fault. The actual
      * fetch will report one if execution reaches the now-unmapped block. */
     AVZNativeMemoryTranslationFaultCallback report = fast_path->report_translation_fault;
@@ -3039,6 +3099,26 @@ static void avz_fast_store(
     }
 }
 
+int avz_native_fast_write_observed_ram(AVZNativeMemoryFastPath *fast_path,
+    uint8_t *host_address, uint64_t physical_address, uint8_t width,
+    uint64_t value, int pair, uint64_t second) {
+    if (!avz_fast_access_is_naturally_atomic(host_address, width)) return 0;
+    AVZGuestMemory *memory = fast_path->guest_memory;
+    const size_t offset = (size_t)(physical_address - fast_path->ram_base);
+    const size_t byte_count = pair ? 2u * width : width;
+    if ((offset & (AVZ_FAST_PAGE_SIZE - 1u)) + byte_count > AVZ_FAST_PAGE_SIZE) return 0;
+    avz_guest_memory_lock_range_internal(memory, offset, byte_count);
+    avz_fast_store_value(host_address, width, value);
+    if (pair) avz_fast_store_value(host_address + width, width, second);
+    const int contains_code = avz_fast_mark_dirty(fast_path, physical_address, byte_count);
+    avz_fast_invalidate_code_after_write(fast_path, physical_address, byte_count, contains_code);
+    avz_guest_memory_unlock_range_internal(memory, offset, byte_count);
+    AVZ_MEMORY_STAT_INCREMENT(fast_path, write_tlb_hits);
+    AVZ_MEMORY_STAT_INCREMENT(fast_path, write_hits);
+    if (pair) AVZ_MEMORY_STAT_INCREMENT(fast_path, write_hits);
+    return 1;
+}
+
 static uint64_t avz_guest_memory_page_generation(
     const AVZGuestMemory *memory,
     uint64_t physical_address,
@@ -3284,6 +3364,7 @@ int avz_native_fast_memory_reservation_generation(
     uint64_t *generation
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint64_t physical_address = 0;
     uint8_t *host_address = NULL;
     if (generation == NULL || fast_path == NULL ||
@@ -3321,10 +3402,12 @@ int avz_native_fast_memory_exclusive_read(
     uint64_t *generation
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint64_t physical_address = 0;
     uint8_t *host_address = NULL;
     if (fast_path == NULL || fast_path->guest_memory == NULL ||
         value == NULL || generation == NULL ||
+        !avz_flat_check_access(fast_path, virtual_address, width, width) ||
         avz_fast_translate(
             fast_path,
             virtual_address,
@@ -3373,12 +3456,14 @@ int avz_native_fast_memory_exclusive_read_pair(
     uint64_t *generation
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint64_t first_physical = 0;
     uint64_t second_physical = 0;
     uint8_t *first_host = NULL;
     uint8_t *second_host = NULL;
     if (fast_path == NULL || fast_path->guest_memory == NULL ||
         first_value == NULL || second_value == NULL || generation == NULL ||
+        !avz_flat_check_access(fast_path, virtual_address, 2u * width, 2u * width) ||
         avz_fast_translate(
             fast_path,
             virtual_address,
@@ -3454,9 +3539,11 @@ int avz_native_fast_memory_exclusive_write(
     uint64_t expected_generation
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint64_t physical_address = 0;
     uint8_t *host_address = NULL;
     if (fast_path == NULL || fast_path->guest_memory == NULL ||
+        !avz_flat_check_access(fast_path, virtual_address, width, width) ||
         avz_fast_translate(
             fast_path,
             virtual_address,
@@ -3503,6 +3590,171 @@ int avz_native_fast_memory_exclusive_write(
     return 1;
 }
 
+/* Keep the LSE update indivisible from naturally aligned ordinary guest
+ * stores.  The page lock serializes observed/exclusive and other LSE paths,
+ * but a store that passed the observation check immediately before the first
+ * LSE access can still be in flight.  A host compare-exchange supplies the
+ * required single-copy atomic linearization for that registration race. */
+static int avz_fast_atomic_compare_exchange(
+    uint8_t *host_address,
+    uint8_t width,
+    uint64_t *expected,
+    uint64_t desired
+) {
+    switch (width) {
+    case 1: {
+        uint8_t typed_expected = (uint8_t)*expected;
+        const int exchanged = __atomic_compare_exchange_n(
+            host_address, &typed_expected, (uint8_t)desired, 0,
+            __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        *expected = typed_expected;
+        return exchanged;
+    }
+    case 2: {
+        uint16_t typed_expected = (uint16_t)*expected;
+        const int exchanged = __atomic_compare_exchange_n(
+            (uint16_t *)host_address, &typed_expected, (uint16_t)desired, 0,
+            __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        *expected = typed_expected;
+        return exchanged;
+    }
+    case 4: {
+        uint32_t typed_expected = (uint32_t)*expected;
+        const int exchanged = __atomic_compare_exchange_n(
+            (uint32_t *)host_address, &typed_expected, (uint32_t)desired, 0,
+            __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        *expected = typed_expected;
+        return exchanged;
+    }
+    case 8: {
+        uint64_t typed_expected = *expected;
+        const int exchanged = __atomic_compare_exchange_n(
+            (uint64_t *)host_address, &typed_expected, desired, 0,
+            __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        *expected = typed_expected;
+        return exchanged;
+    }
+    default:
+        return 0;
+    }
+}
+
+int avz_native_fast_memory_atomic_rmw(
+    void *context,
+    uint64_t virtual_address,
+    uint8_t width,
+    uint8_t operation,
+    uint64_t operand,
+    uint64_t replacement,
+    uint64_t *old_value
+) {
+    AVZNativeMemoryFastPath *fast_path = context;
+
+    uint64_t physical_address = 0;
+    uint8_t *host_address = NULL;
+    if (fast_path == NULL || fast_path->guest_memory == NULL ||
+        old_value == NULL ||
+        !(width == 1 || width == 2 || width == 4 || width == 8) ||
+        !avz_flat_check_access(fast_path, virtual_address, width, width) ||
+        (virtual_address & (uint64_t)(width - 1u)) != 0 ||
+        operation > AVZ_NATIVE_LSE_UNSIGNED_MIN ||
+        avz_fast_translate(
+            fast_path,
+            virtual_address,
+            width,
+            1,
+            &physical_address,
+            &host_address
+        ) != AVZ_FAST_TRANSLATION_RAM) {
+        return 0;
+    }
+
+    AVZGuestMemory *memory = fast_path->guest_memory;
+    size_t memory_offset = (size_t)(physical_address - fast_path->ram_base);
+    const uint64_t mask = width == 8
+        ? UINT64_MAX
+        : ((UINT64_C(1) << (width * 8u)) - 1u);
+    avz_guest_memory_lock_range_internal(memory, memory_offset, width);
+    avz_guest_memory_note_exclusive_observation(memory, memory_offset, width);
+    uint64_t old = operation == AVZ_NATIVE_LSE_COMPARE_EXCHANGE
+        ? operand & mask
+        : avz_fast_load(host_address, width) & mask;
+    uint64_t updated = old;
+    int should_write = 0;
+    do {
+        switch (operation) {
+        case AVZ_NATIVE_LSE_COMPARE_EXCHANGE:
+            updated = replacement & mask;
+            break;
+        case AVZ_NATIVE_LSE_ADD:
+            updated = (old + operand) & mask;
+            break;
+        case AVZ_NATIVE_LSE_CLEAR:
+            updated = old & ~(operand & mask) & mask;
+            break;
+        case AVZ_NATIVE_LSE_SWAP:
+            updated = operand & mask;
+            break;
+        case AVZ_NATIVE_LSE_XOR:
+            updated = old ^ (operand & mask);
+            break;
+        case AVZ_NATIVE_LSE_SET:
+            updated = old | (operand & mask);
+            break;
+        case AVZ_NATIVE_LSE_SIGNED_MAX:
+        case AVZ_NATIVE_LSE_SIGNED_MIN: {
+            const uint64_t candidate = operand & mask;
+            const uint64_t sign_bit = UINT64_C(1) << (width * 8u - 1u);
+            const int old_negative = (old & sign_bit) != 0;
+            const int candidate_negative = (candidate & sign_bit) != 0;
+            const int old_greater = old_negative == candidate_negative
+                ? old > candidate
+                : !old_negative;
+            if (operation == AVZ_NATIVE_LSE_SIGNED_MAX) {
+                updated = old_greater ? old : candidate;
+            } else {
+                updated = old_greater ? candidate : old;
+            }
+            break;
+        }
+        case AVZ_NATIVE_LSE_UNSIGNED_MAX: {
+            const uint64_t candidate = operand & mask;
+            updated = old > candidate ? old : candidate;
+            break;
+        }
+        case AVZ_NATIVE_LSE_UNSIGNED_MIN: {
+            const uint64_t candidate = operand & mask;
+            updated = old < candidate ? old : candidate;
+            break;
+        }
+        default:
+            avz_guest_memory_unlock_range_internal(
+                memory, memory_offset, width);
+            return 0;
+        }
+
+        uint64_t expected = old;
+        should_write = avz_fast_atomic_compare_exchange(
+            host_address, width, &expected, updated);
+        old = expected & mask;
+        /* Guest CAS is one comparison, not a retry loop.  Other LSE RMWs
+         * retry after a racing ordinary store and recompute from its value. */
+        if (operation == AVZ_NATIVE_LSE_COMPARE_EXCHANGE) {
+            break;
+        }
+    } while (!should_write);
+    fast_path->exclusive_expected_valid = 0;
+    if (should_write) {
+        int contains_code = avz_fast_mark_dirty(
+            fast_path, physical_address, width);
+        avz_fast_invalidate_code_after_write(
+            fast_path, physical_address, width, contains_code);
+    }
+    *old_value = old;
+    avz_guest_memory_unlock_range_internal(memory, memory_offset, width);
+    return 1;
+}
+
 int avz_native_fast_memory_exclusive_write_pair(
     void *context,
     uint64_t virtual_address,
@@ -3512,11 +3764,13 @@ int avz_native_fast_memory_exclusive_write_pair(
     uint64_t expected_generation
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint64_t first_physical = 0;
     uint64_t second_physical = 0;
     uint8_t *first_host = NULL;
     uint8_t *second_host = NULL;
     if (fast_path == NULL || fast_path->guest_memory == NULL ||
+        !avz_flat_check_access(fast_path, virtual_address, 2u * width, 2u * width) ||
         avz_fast_translate(
             fast_path,
             virtual_address,
@@ -3651,6 +3905,63 @@ AVZNativeMemoryFastPath *avz_native_memory_fast_path_create(
     avz_native_block_cache_set_mapping_validator(
         block_cache, avz_fast_instruction_mapping_is_current, fast_path);
     return fast_path;
+}
+
+static int avz_flat_translate(void *context, uint64_t address, uint8_t width,
+                              uint8_t write, uint64_t *physical) {
+    (void)context; (void)width; (void)write;
+    *physical = address;
+    return 1;
+}
+
+static int avz_flat_can_access(void *context, uint64_t address, uint8_t width, uint8_t write) {
+    (void)write;
+    return avz_flat_check_access(context, address, width, 1);
+}
+
+/* Scalar accesses that straddle pages use the existing two-span path. This
+ * preserves the guest write generations, code invalidation and exclusive monitor. */
+static int avz_flat_read(void *context, uint64_t address, uint8_t width, uint64_t *value) {
+    if (!value || !avz_fast_width_supported(width) ||
+        !avz_flat_check_access(context, address, width, 1)) return 0;
+    *value = 0;
+    return avz_native_fast_memory_read_bytes(context, address, value, width);
+}
+
+static int avz_flat_write(void *context, uint64_t address, uint8_t width, uint64_t value) {
+    return avz_fast_width_supported(width) &&
+        avz_flat_check_access(context, address, width, 1) &&
+        avz_native_fast_memory_write_bytes(context, address, &value, width);
+}
+
+AVZNativeMemoryFastPath *avz_native_memory_fast_path_create_flat(
+    AVZGuestMemory *memory, uint64_t base, AVZNativeBlockCache *cache
+) {
+    if (!memory || !cache || ((base | memory->size) & (AVZ_FAST_PAGE_SIZE - 1u)) != 0 ||
+        memory->size - 1u > UINT64_MAX - base) return NULL;
+    AVZNativeMemoryFastPath *path = avz_native_memory_fast_path_create(
+        memory->bytes, base, memory->size, cache, memory, avz_flat_translate,
+        avz_flat_read, avz_flat_write, avz_flat_can_access,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    if (!path) return NULL;
+    if (!avz_native_memory_fast_path_set_guest_memory(path, memory)) {
+        avz_native_memory_fast_path_destroy(path);
+        return NULL;
+    }
+    path->slow_context = path;
+    path->flat_ram = 1;
+    avz_native_memory_fast_path_set_instruction_translator(path, avz_flat_translate);
+    path->detailed_statistics_enabled = 0;
+    return path;
+}
+
+int avz_native_memory_fast_path_take_data_fault(
+    AVZNativeMemoryFastPath *path, uint64_t *address
+) {
+    if (!path || !path->flat_fault_pending || !address) return 0;
+    *address = path->flat_fault_address;
+    path->flat_fault_pending = 0;
+    return 1;
 }
 
 void avz_native_memory_fast_path_destroy(AVZNativeMemoryFastPath *fast_path) {
@@ -3907,7 +4218,7 @@ int avz_native_memory_fast_path_advance_time(
     /* Cached chains may execute without a memory callback. Observe shootdowns
      * at their native block boundary before reusing decoded successors. */
     avz_fast_synchronize_shared_translation_epoch(fast_path);
-    ag_profile_mark(AG_PROFILE_TLBI);
+
     AVZNativeArchitecturalState *state = &fast_path->architectural_state;
     if (fast_path->counter_clock.frequency != 0) {
         fast_path->counter_refresh_instructions += instruction_count;
@@ -3923,7 +4234,7 @@ int avz_native_memory_fast_path_advance_time(
             state->cntp_ctl_el0, state->cntp_cval_el0, state->counter_ticks) ||
         avz_native_timer_asserted(
             state->cntv_ctl_el0, state->cntv_cval_el0, state->counter_ticks));
-    ag_profile_mark(AG_PROFILE_TIMER);
+
     return irq;
 }
 
@@ -3951,6 +4262,7 @@ int avz_native_fast_memory_read(
     uint64_t *value
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint64_t physical_address = 0;
     uint8_t *host_address = NULL;
     if (value == NULL) {
@@ -4026,6 +4338,7 @@ int avz_native_fast_memory_write(
     uint64_t value
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint64_t physical_address = 0;
     uint8_t *host_address = NULL;
     int translation = avz_fast_translate(
@@ -4166,6 +4479,7 @@ int avz_native_fast_memory_read_pair(
     uint64_t *second_value
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint64_t first_physical = 0;
     uint64_t second_physical = 0;
     uint8_t *first_host = NULL;
@@ -4236,6 +4550,7 @@ int avz_native_fast_memory_write_pair(
     uint64_t second_value
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint64_t first_physical = 0;
     uint64_t second_physical = 0;
     uint8_t *first_host = NULL;
@@ -4327,6 +4642,7 @@ int avz_native_fast_memory_read_bytes(
     size_t byte_count
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint8_t *output = destination;
     if (fast_path == NULL || output == NULL || byte_count == 0 ||
         byte_count > AVZ_FAST_PAGE_SIZE ||
@@ -4419,6 +4735,7 @@ int avz_native_fast_memory_write_bytes(
     size_t byte_count
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     const uint8_t *input = source;
     if (fast_path == NULL || input == NULL || byte_count == 0 ||
         byte_count > 64 || virtual_address > UINT64_MAX - (byte_count - 1u)) {
@@ -4707,6 +5024,7 @@ int avz_native_fast_memory_can_access(
     uint8_t is_write
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     uint64_t physical_address = 0;
     if (avz_fast_translate(
         fast_path,
@@ -4739,6 +5057,7 @@ int avz_native_fast_memory_fill(
     uint8_t pattern_width
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     if (fast_path != NULL && byte_count != 0 &&
         (pattern_width == 1 || pattern_width == 2 ||
          pattern_width == 4 || pattern_width == 8) &&
@@ -4872,6 +5191,7 @@ int avz_native_fast_read_system_register(
     uint64_t *value
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     if (fast_path != 0 && value != 0) {
         AVZNativeArchitecturalState *state = &fast_path->architectural_state;
         switch (avz_system_register_key(instruction)) {
@@ -4969,6 +5289,7 @@ int avz_native_fast_write_system_register(
     uint64_t *sp
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     if (fast_path != 0) {
         AVZNativeArchitecturalState *state = &fast_path->architectural_state;
         switch (avz_system_register_key(instruction)) {
@@ -5074,6 +5395,7 @@ int avz_native_fast_execute_system_instruction(
     uint64_t operand
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     if (fast_path != NULL &&
         avz_is_coherent_cache_maintenance(instruction)) {
         return 1;
@@ -5094,6 +5416,7 @@ int avz_native_fast_exception_return(
     uint64_t *pc
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     if (fast_path != NULL && pstate != NULL && sp != NULL && pc != NULL) {
         AVZNativeArchitecturalState *state = &fast_path->architectural_state;
         uint64_t old_pstate = *pstate;
@@ -5130,6 +5453,7 @@ int avz_native_fast_synchronous_exception(
     uint64_t *pc
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
     if (fast_path != NULL && x31 != NULL && pstate != NULL &&
         sp != NULL && pc != NULL &&
         (instruction & 0xffe0001fu) == 0xd4000001u) {

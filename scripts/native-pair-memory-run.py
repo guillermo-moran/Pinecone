@@ -40,12 +40,13 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     sources = {}
     manifest = {}
-    source_names = ["ARM64VizNative.c", "ARM64VizBlockCache.c", "ARM64VizGuestMemory.c",
-                    "ARM64VizThreadedPrototype.c", "ARM64VizGuestMemoryInternal.h"]
+    source_names = ["ARM64VizNative.c", "ARM64VizBlockCache.c", "ARM64VizGuestMemory.c"]
     for label, origin in [("baseline", baseline), ("candidate", root / "Sources/ARM64VizNative")]:
         snapshot = work / f"{label}-source"
         (snapshot / "include").mkdir(parents=True)
-        inputs = [origin / name for name in source_names] + sorted((origin / "include").glob("*.h"))
+        inputs = ([origin / name for name in source_names]
+                  + ([origin / "ARM64VizSparseRAM.c"] if (origin / "ARM64VizSparseRAM.c").exists() else []) + sorted(origin.glob("*.h"))
+                  + sorted((origin / "include").glob("*.h")))
         before = {path: sha(path) for path in inputs}
         for path in inputs:
             target = snapshot / path.relative_to(origin)
@@ -69,7 +70,7 @@ def main():
     (work / "comparison.txt").write_text(
         "Frozen baseline versus snapshotted current native implementation. NOT pair-only or padding-only.\n"
         "Every translation unit and harness uses only its version's private/public headers and objects.\n"
-        "Threaded prototype disabled explicitly, matching the original pair runner configuration.\n"
+        "Both snapshots must provide the established C interpreter and its matching headers.\n"
         "Contention writer models the write-ticket atomic, not a complete guest store.\n")
     log = []
 
@@ -90,12 +91,13 @@ def main():
     results, binaries = {}, {}
     kinds = ["contention"] if args.contention_only else ["pair", "contention"]
     for label, source in sources.items():
-        common = ["clang", "-std=c11", "-pthread", *flags, "-DAVZ_THREADED_PROTOTYPE_ENABLE=0",
+        common = ["clang", "-std=c11", "-pthread", *flags,
                   "-I", source / "include", "-I", source]
         object_dir = work / f"{label}-objects"
         object_dir.mkdir()
         objects = []
-        for name in ["ARM64VizNative", "ARM64VizBlockCache", "ARM64VizGuestMemory", "ARM64VizThreadedPrototype"]:
+        for name in ["ARM64VizNative", "ARM64VizBlockCache", "ARM64VizGuestMemory",
+                     *(["ARM64VizSparseRAM"] if (source / "ARM64VizSparseRAM.c").exists() else [])]:
             output = object_dir / (name + ".o")
             run([*common, "-c", source / (name + ".c"), "-o", output])
             objects.append(output)

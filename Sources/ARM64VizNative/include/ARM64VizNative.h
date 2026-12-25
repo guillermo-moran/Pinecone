@@ -128,7 +128,26 @@ enum {
     AVZ_NATIVE_OP_FP_RECIPROCAL_STEP = 103,
     AVZ_NATIVE_OP_SIMD_FP_CONVERT_TO_INTEGER = 104,
     AVZ_NATIVE_OP_SIMD_COUNT_LEADING_ZEROS = 105,
-    AVZ_NATIVE_OP_COUNT = 106
+    AVZ_NATIVE_OP_LSE_ATOMIC = 106,
+    AVZ_NATIVE_OP_SIMD_FP_LOAD_LITERAL = 107,
+    AVZ_NATIVE_OP_SIMD_SATURATING_MULTIPLY_HIGH = 108,
+    AVZ_NATIVE_OP_SIMD_HALVING_ADD_SUBTRACT = 109,
+    AVZ_NATIVE_OP_SIMD_SHA256 = 110,
+    AVZ_NATIVE_OP_CLEAR_EXCLUSIVE = 111,
+    AVZ_NATIVE_OP_COUNT = 112
+};
+
+enum {
+    AVZ_NATIVE_LSE_COMPARE_EXCHANGE = 0,
+    AVZ_NATIVE_LSE_ADD = 1,
+    AVZ_NATIVE_LSE_CLEAR = 2,
+    AVZ_NATIVE_LSE_SWAP = 3,
+    AVZ_NATIVE_LSE_XOR = 4,
+    AVZ_NATIVE_LSE_SET = 5,
+    AVZ_NATIVE_LSE_SIGNED_MAX = 6,
+    AVZ_NATIVE_LSE_SIGNED_MIN = 7,
+    AVZ_NATIVE_LSE_UNSIGNED_MAX = 8,
+    AVZ_NATIVE_LSE_UNSIGNED_MIN = 9
 };
 
 typedef struct {
@@ -136,7 +155,9 @@ typedef struct {
     uint64_t high;
 } AVZNativeVectorRegister;
 
-typedef struct {
+struct AVZNativeInstruction;
+
+typedef struct AVZNativeCPU {
     uint64_t x[31];
     AVZNativeVectorRegister v[32];
     uint64_t sp;
@@ -149,6 +170,12 @@ typedef struct {
     uint8_t exclusive_size;
     uint8_t exclusive_valid;
     uint8_t halted;
+    /* Optional authoritative native-kernel atomic operation binding. */
+    int (*atomic_instruction)(void *, const struct AVZNativeInstruction *, struct AVZNativeCPU *);
+    void *atomic_instruction_context;
+    uint8_t local_el0_registers;
+    uint8_t native_fp_environment;
+    uint8_t cache_preserving_callbacks;
 } AVZNativeCPU;
 
 typedef struct {
@@ -161,7 +188,7 @@ typedef struct {
     uint32_t unsupported_instruction;
 } AVZNativeBlockResult;
 
-typedef struct {
+typedef struct AVZNativeInstruction {
     uint32_t raw;
     uint16_t kind;
     uint8_t rd;
@@ -183,7 +210,8 @@ enum {
     AVZ_NATIVE_BLOCK_MAX_CODE_PAGES = 2,
     AVZ_NATIVE_BLOCK_DECODE_OK = 0,
     AVZ_NATIVE_BLOCK_DECODE_FETCH_FAULT = 1,
-    AVZ_NATIVE_BLOCK_DECODE_UNSUPPORTED = 2
+    AVZ_NATIVE_BLOCK_DECODE_UNSUPPORTED = 2,
+    AVZ_NATIVE_BLOCK_DECODE_RESOURCE_FAILURE = 3
 };
 
 typedef struct {
@@ -222,57 +250,11 @@ uint64_t avz_native_counter_clock_read(const AVZNativeCounterClock *clock);
 void avz_native_memory_fast_path_set_counter_clock(AVZNativeMemoryFastPath *fast_path,
     const AVZNativeCounterClock *clock);
 typedef struct AVZNativeExecutionContext AVZNativeExecutionContext;
-typedef struct AVZFileBlockStorage AVZFileBlockStorage;
 
 typedef struct {
     uint64_t physical_address;
     size_t byte_count;
 } AVZNativePhysicalSpan;
-
-typedef struct {
-    void *base;
-    size_t length;
-} AVZBlockIOSegment;
-
-int64_t avz_block_io_preadv(
-    int file_descriptor,
-    const AVZBlockIOSegment *segments,
-    size_t segment_count,
-    uint64_t offset
-);
-int64_t avz_block_io_pwritev(
-    int file_descriptor,
-    const AVZBlockIOSegment *segments,
-    size_t segment_count,
-    uint64_t offset
-);
-
-AVZFileBlockStorage *avz_file_block_storage_open(
-    const char *path,
-    int32_t *error_code
-);
-void avz_file_block_storage_close(AVZFileBlockStorage *storage);
-uint64_t avz_file_block_storage_size(
-    const AVZFileBlockStorage *storage
-);
-int64_t avz_file_block_storage_readv(
-    AVZFileBlockStorage *storage,
-    const AVZBlockIOSegment *segments,
-    size_t segment_count,
-    uint64_t offset
-);
-int64_t avz_file_block_storage_writev(
-    AVZFileBlockStorage *storage,
-    const AVZBlockIOSegment *segments,
-    size_t segment_count,
-    uint64_t offset
-);
-int32_t avz_file_block_storage_zero(
-    AVZFileBlockStorage *storage,
-    uint64_t offset,
-    uint64_t byte_count
-);
-int32_t avz_file_block_storage_flush(AVZFileBlockStorage *storage);
 
 typedef int (*AVZNativeInstructionFetchCallback)(
     void *context,
@@ -344,6 +326,10 @@ typedef uint64_t (*AVZNativeChainCheckpointCallback)(
 AVZNativeBlockCache *avz_native_block_cache_create(void);
 void avz_native_block_cache_destroy(AVZNativeBlockCache *cache);
 void avz_native_block_cache_clear(AVZNativeBlockCache *cache);
+/* Opt-in occupancy-aware clearing for callback-only userspace execution.
+ * Existing invalidation/epoch semantics are unchanged; the default remains a
+ * full clear. Returns zero on invalid arguments or allocation failure. */
+int avz_native_block_cache_set_sparse_clear(AVZNativeBlockCache *cache, int enabled);
 int avz_native_block_cache_configure_physical_range(
     AVZNativeBlockCache *cache,
     uint64_t physical_address,
@@ -938,6 +924,12 @@ AVZNativeMemoryFastPath *avz_native_memory_fast_path_create(
     AVZNativeSynchronousExceptionCallback slow_synchronous_exception,
     AVZNativeWaitCallback slow_wait
 );
+/* A private, identity-mapped, page-aligned RAM region with no MMIO.
+ * The caller retains memory and cache until after fast path destruction. */
+AVZNativeMemoryFastPath *avz_native_memory_fast_path_create_flat(
+    AVZGuestMemory *memory, uint64_t base, AVZNativeBlockCache *cache);
+int avz_native_memory_fast_path_take_data_fault(
+    AVZNativeMemoryFastPath *path, uint64_t *address);
 void avz_native_memory_fast_path_destroy(AVZNativeMemoryFastPath *fast_path);
 void avz_native_memory_fast_path_set_ram(
     AVZNativeMemoryFastPath *fast_path,
@@ -1069,6 +1061,15 @@ int avz_native_fast_memory_exclusive_write_pair(
     uint64_t first_value,
     uint64_t second_value,
     uint64_t expected_generation
+);
+int avz_native_fast_memory_atomic_rmw(
+    void *context,
+    uint64_t virtual_address,
+    uint8_t width,
+    uint8_t operation,
+    uint64_t operand,
+    uint64_t replacement,
+    uint64_t *old_value
 );
 int avz_native_fast_memory_read_bytes(
     void *context,
@@ -1281,25 +1282,100 @@ AVZNativeBlockResult avz_native_run_threaded_decoded_block_full_registers_with_e
     void *memory_context
 );
 
+/* Cached-candidate variant for callers that retain decoded blocks. The
+ * candidate array must contain instruction_count entries. Passing NULL keeps
+ * the legacy on-demand classification behavior. */
+AVZNativeBlockResult avz_native_run_threaded_decoded_block_full_registers_with_exclusive_and_semantic_candidates(
+    const AVZNativeInstruction *instructions,
+    size_t instruction_count,
+    const uint8_t *semantic_candidates,
+    uint64_t base_pc,
+    uint64_t max_steps,
+    uint64_t *x31,
+    uint64_t *v32_low,
+    uint64_t *v32_high,
+    uint64_t *sp,
+    uint64_t *pc,
+    uint64_t *pstate,
+    uint64_t *fpcr,
+    uint64_t *fpsr,
+    uint64_t *exclusive_address,
+    uint64_t *exclusive_generation,
+    uint8_t *exclusive_size,
+    uint8_t *exclusive_valid,
+    uint8_t *halted,
+    AVZNativeMemoryReadCallback read_memory,
+    AVZNativeMemoryWriteCallback write_memory,
+    AVZNativeMemoryCanAccessCallback can_access_memory,
+    AVZNativeMemoryFillCallback fill_memory,
+    AVZNativeSystemRegisterReadCallback read_system_register,
+    AVZNativeSystemRegisterWriteCallback write_system_register,
+    AVZNativeSystemInstructionCallback execute_system_instruction,
+    AVZNativeExceptionReturnCallback exception_return,
+    AVZNativeSynchronousExceptionCallback synchronous_exception,
+    AVZNativeWaitCallback wait,
+    void *memory_context
+);
+
+enum { AVZ_NATIVE_STATUS_REVALIDATE = 258, AVZ_NATIVE_STATUS_MEMORY_FAULT = 259,
+       AVZ_NATIVE_STATUS_RESOURCE_FAILURE = 260 };
+
+/* Set after loading registers, only while the context is stopped. Invoked for
+ * scalar/pair exclusives, LSE and CLREX. Return 1 after committing state and
+ * advancing PC, 0 for a precise fault, or -1 for an unsupported instruction.
+ * The callback must provide authoritative atomic memory semantics. Loading
+ * registers clears the binding; existing C callers retain their behavior. */
+typedef int (*AVZNativeAtomicInstructionCallback)(
+    void *, const AVZNativeInstruction *, AVZNativeCPU *);
+void avz_native_execution_context_set_atomic_callback(
+    AVZNativeExecutionContext *, AVZNativeAtomicInstructionCallback, void *);
+/* Opt into CPU-owned NZCV/FPCR/FPSR even with custom system-register callbacks.
+ * Privileged registers still delegate. Set after load, which clears the flag. */
+void avz_native_execution_context_set_local_el0_registers(
+    AVZNativeExecutionContext *, uint8_t enabled);
+
+/* Optional ARM64 native floating-point environment binding, set after load.
+ * The embedding owner must save/restore its host FPCR/FPSR, seed guest native
+ * registers before execution, and store guest state before restoring the host.
+ * Native FPSR is merged with software cumulative flags on reads and stores.
+ * Trap enables and AFP are omitted: this mode does not implement FP traps.
+ * Existing callers remain unbound. Loading registers clears the flag. */
+#define AVZ_NATIVE_FPCR_ENVIRONMENT_MASK UINT64_C(0x07c80000)
+#define AVZ_NATIVE_FPSR_ENVIRONMENT_MASK UINT64_C(0x0800009f)
+void avz_native_execution_context_set_native_fp_environment(
+    AVZNativeExecutionContext *, uint8_t enabled);
+
+/* Optional embedding contract: callbacks cannot mutate, clear, invalidate,
+ * recycle or destroy this context's C block cache or its borrowed instructions.
+ * The owner guarantees backing-memory lifetime and checks native mapping/code
+ * changes at block checkpoints. This only removes defensive copies and C-cache
+ * validation around callbacks; normal block guards and budgets remain active.
+ * Bind after load, which clears this flag. Defaults preserve all existing checks. */
+void avz_native_execution_context_set_cache_preserving_callbacks(
+    AVZNativeExecutionContext *, uint8_t enabled);
+
+typedef struct {
+    uint64_t token_dispatches, fused_steps, loop_iterations;
+    uint64_t block_visits, planned_blocks, profiled_blocks;
+    uint64_t cache_lookups, cache_hits, constructions, promotions, demotions, evictions, cache_bytes;
+    uint64_t cache_admission_skips, construction_ns, scalar_samples, fused_samples;
+    uint64_t scalar_sample_ns, fused_sample_ns, timing_demotions;
+    uint64_t token_counts[128]; /* index zero is reserved for scalar escapes */
+    uint64_t hint_hits, negative_hint_hits;
+    /* Lookup samples include misses. Completed miss blocks include lookup time. */
+    uint64_t lookup_samples, lookup_ns, miss_samples, miss_lookup_ns;
+    uint64_t miss_block_samples, miss_block_ns;
+} AVZNativeACEStatistics;
+AVZNativeACEStatistics avz_native_execution_context_ace_statistics(const AVZNativeExecutionContext *);
+/* Software vCPUs always plan and sample guest blocks. The plain context below
+ * is also used by the separate sparse userspace adapter and C test oracles. */
+AVZNativeExecutionContext *avz_native_execution_context_create_full_system(void);
+/* Access snapshots on the owning thread between execution slices. */
+int avz_native_execution_context_load_ace_cache(AVZNativeExecutionContext *, const char *path);
+int avz_native_execution_context_save_ace_cache(AVZNativeExecutionContext *, const char *path);
+int avz_native_execution_context_save_ace_profile(const AVZNativeExecutionContext *, const char *path);
 AVZNativeExecutionContext *avz_native_execution_context_create(void);
 void avz_native_execution_context_destroy(AVZNativeExecutionContext *context);
-/* Configure only while this vCPU is stopped. Experimental subset executor;
- * all other blocks continue through the existing native executor. */
-void avz_native_execution_context_set_threaded_prototype(
-    AVZNativeExecutionContext *context, uint8_t enabled);
-/* Configure only while stopped; separate opt-in for bounded memory execution. */
-void avz_native_execution_context_set_threaded_memory(
-    AVZNativeExecutionContext *context, uint8_t enabled);
-typedef struct {
-    uint64_t enabled;
-    uint64_t blocks;
-    uint64_t steps;
-    uint64_t memory_enabled;
-    uint64_t memory_boundaries;
-    uint64_t memory_faults;
-} AVZNativeThreadedPrototypeStatistics;
-AVZNativeThreadedPrototypeStatistics avz_native_execution_context_threaded_statistics(
-    const AVZNativeExecutionContext *context);
 void avz_native_execution_context_load(
     AVZNativeExecutionContext *context,
     const uint64_t *x31,
@@ -1315,29 +1391,9 @@ void avz_native_execution_context_load(
     uint8_t exclusive_valid,
     uint8_t halted
 );
-/* Configure only while stopped. Opt-in bounded assembly blocks; unsupported blocks remain in native C.
- * No Swift instruction fallback is enabled by this switch. */
-void avz_native_execution_context_set_assembly_executor(
-    AVZNativeExecutionContext *context, uint8_t enabled);
-typedef struct {
-    uint64_t enabled, blocks, steps, boundaries, faults;
-} AVZNativeAssemblyStatistics;
-AVZNativeAssemblyStatistics avz_native_execution_context_assembly_statistics(
-    const AVZNativeExecutionContext *context);
-/* Independently opt-in; requires assembly execution and native fast memory.
- * Configure only while stopped. Non-checkpointed calls remain single-block. */
-void avz_native_execution_context_set_assembly_chaining(
-    AVZNativeExecutionContext *context, uint8_t enabled);
-/* Requires assembly and chaining. Separate opt-in for deadline-bounded native
- * service; the generic every-visit service API remains unchanged. */
-void avz_native_execution_context_set_assembly_bounded(
-    AVZNativeExecutionContext *context, uint8_t enabled);
-typedef struct {
-    uint64_t enabled, runs, visits, steps;
-    uint64_t bounded_enabled, bounded_runs, bounded_visits, bounded_steps;
-} AVZNativeAssemblyChainStatistics;
-AVZNativeAssemblyChainStatistics avz_native_execution_context_assembly_chain_statistics(
-    const AVZNativeExecutionContext *context);
+/* End predecessor tracking at a host slice boundary without copying
+ * registers, clearing the exclusive monitor, or discarding decoded code. */
+void avz_native_execution_context_reset_chain(AVZNativeExecutionContext *context);
 void avz_native_execution_context_load_with_exclusive_generation(
     AVZNativeExecutionContext *context,
     const uint64_t *x31,
@@ -1475,210 +1531,8 @@ AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkpointed_
     void *memory_context
 );
 
-enum {
-    AVZ_FRAMEBUFFER_MAX_DAMAGE_RECTS = 512
-};
-
-typedef struct {
-    uint32_t x;
-    uint32_t y;
-    uint32_t width;
-    uint32_t height;
-} AVZFramebufferDamageRect;
-
-typedef struct AVZFramebufferSurface AVZFramebufferSurface;
-
-AVZFramebufferSurface *avz_framebuffer_surface_create(size_t byte_count);
-void avz_framebuffer_surface_destroy(AVZFramebufferSurface *surface);
-uint8_t *avz_framebuffer_surface_bytes(AVZFramebufferSurface *surface);
-size_t avz_framebuffer_surface_byte_count(const AVZFramebufferSurface *surface);
-size_t avz_framebuffer_surface_allocation_size(const AVZFramebufferSurface *surface);
-void avz_framebuffer_surface_clear(AVZFramebufferSurface *surface);
-
-int avz_framebuffer_normalize_bgra8(
-    uint8_t *pixels,
-    size_t stride,
-    size_t width,
-    size_t height,
-    uint32_t format
-);
-
-int avz_framebuffer_copy_bgra8(
-    const uint8_t *source,
-    size_t source_stride,
-    size_t source_x,
-    size_t source_y,
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t width,
-    size_t height
-);
-
-int avz_framebuffer_source_over_bgra8(
-    const uint8_t *source,
-    size_t source_stride,
-    size_t source_x,
-    size_t source_y,
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t width,
-    size_t height
-);
-
-int avz_framebuffer_scale_copy_bgra8(
-    const uint8_t *source,
-    size_t source_stride,
-    size_t source_x,
-    size_t source_y,
-    size_t source_width,
-    size_t source_height,
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t destination_width,
-    size_t destination_height
-);
-
-int avz_framebuffer_scale_source_over_bgra8(
-    const uint8_t *source,
-    size_t source_stride,
-    size_t source_x,
-    size_t source_y,
-    size_t source_width,
-    size_t source_height,
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t destination_width,
-    size_t destination_height
-);
-
-int avz_framebuffer_bilinear_scale_copy_bgra8(
-    const uint8_t *source,
-    size_t source_stride,
-    size_t source_x,
-    size_t source_y,
-    size_t source_width,
-    size_t source_height,
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t destination_width,
-    size_t destination_height
-);
-
-int avz_framebuffer_bilinear_scale_source_over_bgra8(
-    const uint8_t *source,
-    size_t source_stride,
-    size_t source_x,
-    size_t source_y,
-    size_t source_width,
-    size_t source_height,
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t destination_width,
-    size_t destination_height
-);
-
-int avz_framebuffer_fill_bgra8(
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t width,
-    size_t height,
-    uint32_t premultiplied_bgra
-);
-
-int avz_framebuffer_fill_over_bgra8(
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t width,
-    size_t height,
-    uint32_t premultiplied_bgra
-);
-
-int avz_framebuffer_masked_composite_bgra8(
-    const uint8_t *source,
-    size_t source_stride,
-    size_t source_x,
-    size_t source_y,
-    size_t source_width,
-    size_t source_height,
-    const uint8_t *mask,
-    size_t mask_stride,
-    uint8_t solid_mask_alpha,
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t destination_width,
-    size_t destination_height,
-    uint32_t premultiplied_bgra,
-    uint32_t operation,
-    int bilinear_filtering
-);
-
-int avz_framebuffer_composite_bgra8(
-    const uint8_t *source,
-    size_t source_stride,
-    size_t source_x,
-    size_t source_y,
-    size_t source_width,
-    size_t source_height,
-    const uint8_t *mask,
-    size_t mask_stride,
-    uint8_t solid_mask_alpha,
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t destination_width,
-    size_t destination_height,
-    uint32_t premultiplied_bgra,
-    uint32_t blend_operator,
-    int source_is_solid,
-    int bilinear_filtering,
-    int component_alpha_mask,
-    int mask_is_packed_a8,
-    int source_is_packed_a8,
-    int destination_is_packed_a8
-);
-
-size_t avz_framebuffer_commit_dirty_tiles(
-    const uint8_t *source,
-    size_t source_stride,
-    size_t source_x,
-    size_t source_y,
-    uint8_t *destination,
-    size_t destination_stride,
-    size_t destination_x,
-    size_t destination_y,
-    size_t width,
-    size_t height,
-    size_t tile_width,
-    size_t tile_height,
-    AVZFramebufferDamageRect *damage_rects,
-    size_t damage_capacity,
-    size_t *changed_byte_count
-);
-
 #ifdef __cplusplus
 }
 #endif
-
-#include "ARM64VizThreadedPrototype.h"
-#include "ARM64VizCacheDiagnostics.h"
 
 #endif

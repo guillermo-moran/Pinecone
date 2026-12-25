@@ -433,7 +433,14 @@ public final class VirtualMachine {
     public var stopOnEL0Fault: Bool
     public var el0FaultStopSkipCount: Int
     public var stopOnUARTOutput: Bool
-    public var stopOnUARTOutputContaining: String?
+    public var stopOnUARTOutputContaining: String? {
+        didSet {
+            uartStopMarker = stopOnUARTOutputContaining.map { Array($0.utf8) } ?? []
+            uartStopScannedCount = 0
+        }
+    }
+    private var uartStopMarker: [UInt8] = []
+    private var uartStopScannedCount = 0
     public var stopOnGuestMemoryWriteVirtualAddress: GuestAddress?
     public var stopOnGuestMemoryWritePhysicalAddress: GuestAddress?
     public var guestMemoryWriteStopSkipCount: Int
@@ -565,6 +572,8 @@ public final class VirtualMachine {
     }
 
     public func reset(entryPoint: GuestAddress) {
+        uartStopScannedCount = 0
+        if externallyManagedVCPUID == nil { externalClock?.reset() }
         resetVirtualCPUs(entryPoint: entryPoint)
         mmio.reset()
         interruptController.reset()
@@ -590,7 +599,7 @@ public final class VirtualMachine {
     }
 
     public func run(maxSteps: Int = 100_000) throws -> RunResult {
-        if externallyManagedVCPUID != nil {
+        if externallyManagedVCPUID != nil || externalClock != nil {
             return try runExternallyManagedVirtualCPU(maxSteps: maxSteps)
         }
         guard virtualCPUCount > 1 else {
@@ -712,6 +721,21 @@ public final class VirtualMachine {
             return false
         }
         return true
+    }
+
+    /// Pace a single vCPU with the host clock while keeping CNTFRQ unchanged.
+    /// Configure before the first guest instruction.
+    public func configureSingleVCPUCounter(ticksPerHostSecond rate: UInt32) {
+        precondition(virtualCPUCount == 1 && externallyManagedVCPUID == nil)
+        externalClock = ParallelVCPUClock(ticksPerHostSecond: rate)
+        timerCyclesPerInstruction = 0
+    }
+
+    public var hostCounterTicksPerSecond: UInt32? { nativeCounterClock?.frequency }
+
+    public func setSingleVCPUCounterRate(_ rate: UInt32) {
+        precondition(virtualCPUCount == 1)
+        externalClock?.setTicksPerHostSecond(rate)
     }
 
     func configureExternalParallelExecution(
@@ -1086,8 +1110,11 @@ public final class VirtualMachine {
 
         let pageOffset = virtualAddress & 0xfff
         let virtualPage = virtualAddress & ~UInt64(0xfff)
-        let usesTTBR1 = (virtualAddress >> 63) == 1
         let tcr = cachedTCR_EL1
+        let usesTTBR1 = ARM64Stage1Translator.usesTTBR1(
+            virtualAddress: virtualAddress,
+            tcr: tcr
+        )
         let ttbr = usesTTBR1 ? cachedTTBR1_EL1 : cachedTTBR0_EL1
         let key = ARM64TranslationCacheKey(
             virtualPage: virtualPage,
@@ -1246,7 +1273,7 @@ public final class VirtualMachine {
     public func fastForwardGenericTimerToNextDeadline() -> UInt64 {
         // A sleeping vCPU cannot advance the shared architectural counter while
         // another vCPU remains runnable. SMP time advances through scheduled work.
-        guard virtualCPUCount == 1 else {
+        guard virtualCPUCount == 1, externalClock == nil else {
             return 0
         }
         guard let deadline = systemRegisters.nextUnmaskedTimerDeadline else {
@@ -1269,7 +1296,7 @@ public final class VirtualMachine {
 
     @discardableResult
     public func suspendActiveVirtualCPUForWaitForInterrupt() -> Bool {
-        guard virtualCPUCount > 1,
+        guard virtualCPUCount > 1 || externalClock != nil,
               interruptController.peekPending(targetVCPU: activeVCPUID) == nil else {
             return false
         }
@@ -1837,7 +1864,8 @@ public final class VirtualMachine {
         if let uart = device as? VirtualUART, offset == 0 {
             if stopOnUARTOutput {
                 requestStop(.uartOutput(UInt8(value & 0xff)))
-            } else if let marker = stopOnUARTOutputContaining, uart.outputString.contains(marker) {
+            } else if let marker = stopOnUARTOutputContaining,
+                      uart.containsOutput(uartStopMarker, scannedCount: &uartStopScannedCount) {
                 requestStop(.uartOutputContains(marker))
             }
         }

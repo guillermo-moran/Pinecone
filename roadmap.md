@@ -2,16 +2,13 @@
 
 ## Priority 1: Phosh Interaction And Graphics Latency
 
-### Current Device-Test Promotion
+### Current Execution Architecture
 
-At the user's request, the tested assembly-backed executor is now the iOS
-default and musl r10 is the default rootfs overlay, alongside the scoped Phosh
-icon-shadow removal. Both primary and secondary iOS backends receive the same
-default. Service/bounded chaining and older threaded experiments remain off;
-these were not part of the measured candidate. Physical-device RAM remains
-384 MiB. See `Apps/iOS/MobileOSHost/README.md` for installation and disk reseeding.
-This explicitly supersedes the historical opt-in status below for device testing,
-not the unresolved performance/correctness acceptance gates.
+Full-system guests use Pinecone's established C interpreter. Native-kernel
+guests use the Kernarium interpreter with JIT disabled. The former own assembly,
+threaded, JIT, Wasm, and AOT engines and their selection flags have been removed.
+The existing graphics, guest images, virtual devices, and lifecycle fixes remain.
+See `Apps/iOS/MobileOSHost/README.md` for current configuration and disk reseeding.
 
 **This is the active top priority, ahead of every numbered executor phase below.**
 The required outcome is visibly faster unlock, touch/scroll response, and
@@ -22,7 +19,7 @@ diagnostics, not acceptance criteria for this work.
 Speculative interpreter expansion, further chaining experiments, snapshots,
 additional platforms/apps, and cosmetic work are paused. CPU/scheduler changes
 are permitted only when a measured interaction identifies them as the critical
-path. Keep rejected service/bounded chaining disabled. Do not change executor,
+path. Do not change execution route,
 guest packages, vCPU count, or profiling settings between a baseline and its
 candidate merely to improve a result.
 
@@ -83,7 +80,7 @@ loader rollback. The guest GTK/GStreamer/EGL/Gallium/LLVM dependency path remain
 a concrete startup-cost target; shrinking it requires package-level dependency
 and functionality validation, not simply setting a 'disable GL' variable.
 
-The [bounded-service screen](docs/phase7-bounded-results.md) rejected promotion:
+The bounded-service screen (historical backend removed) rejected promotion:
 Phosh readiness averaged 92.0 s against 81.4 s for ordinary execution, despite
 better synthetic loops. Its untimed smoke trace also records approximately
 179 ms of Metal execution and 64 ms of Metal buffer-copy time across the whole
@@ -92,7 +89,15 @@ spans. Those mixed-workload totals are a triage clue, not a causal interaction
 profile or a performance gain. Investigate guest frame production and app
 startup first; remeasure on the non-bounded path before choosing a fix.
 
-## Historical Executor Progress
+## Archived Executor Research
+
+Everything below is historical evidence and an archived plan, not current
+implementation or instructions. Old backend flags, source paths, test runners,
+and links to removed reports are no longer available. Preserve raw timing and
+correctness artifacts for comparison; future work targets the two retained
+interpreters and the current graphics/device integration.
+
+### Historical Executor Progress
 
 The phase history below is retained for provenance. Its historical "in progress"
 and "next phase" statements do not override Priority 1 or authorize new work.
@@ -106,16 +111,16 @@ pairs, indirect branches and conditional selects/compares
 have isolated implementations; end-to-end value is still unproven. Phase 7 now
 has an opt-in VM adapter and a passing Simulator functional smoke test; matched
 performance and default-promotion gates remain open.
-See [hot-form results](docs/phase6-hot-work-results.md) and the
-[scalar-addressing follow-up](docs/phase6-addressing-results.md) and
-[pair follow-up](docs/phase6-pair-results.md) and
-[indirect-branch follow-up](docs/phase6-indirect-results.md). No assembly
+See hot-form results (historical backend removed) and the
+scalar-addressing follow-up (historical backend removed) and
+pair follow-up (historical backend removed) and
+indirect-branch follow-up (historical backend removed). No assembly
 executor has been promoted to the app default. Phase 6 also fixes BLR x30 target/link
 ordering in both shared C execution handlers, with Swift regression coverage.
-The [short-entry follow-up](docs/phase6-entry-results.md) measures 5-10% less
+The short-entry follow-up (historical backend removed) measures 5-10% less
 median wall time for four-instruction scalar calls after inlining preparation.
 Longer scalar/chain results remain mixed; no app-level gain is established.
-The [conditional follow-up](docs/phase6-conditional-results.md) isolates entry
+The conditional follow-up (historical backend removed) isolates entry
 preparation in one binary, adds the sampled conditional operations with
 independent flag checks and measures 69-78% less wall time on those synthetic
 loops. Existing-path controls remain close but include a 2-3% short-chain
@@ -141,14 +146,14 @@ differential tests pass in optimized/unoptimized builds, and seven Swift bridge
 tests pass. New assembly ABI, longer-window and full-system promotion gates are
 explicitly pending implementation, not claimed as tested by Phase 2.
 
-Phase 3 deliverables: [isolated gadgets](experiments/phase3/README.md) and
-[results](docs/phase3-gadget-results.md). 82,370 cases pass in optimized/UBSan
+Phase 3 deliverables: isolated gadgets (historical backend removed) and
+results (historical backend removed). 82,370 cases pass in optimized/UBSan
 builds; the final 600-sample cohort shows guarded register-only execution beating
 both C core controls on the tested loops. No Phosh improvement is claimed and
 no app integration/default change is made. Live unwind, arm64e, mutable-cache
 lifetime and event-service integration gates remain open.
 
-Phase 4 deliverables: [validated RAM gadgets and results](docs/phase4-memory-results.md).
+Phase 4 deliverables: validated RAM gadgets and results (historical backend removed).
 The isolated scalar-memory subset passes optimized/UBSan differential, helper,
 permission and SMP tests. Two final 540-sample cohorts beat both C core controls
 on hot RAM; the 669-test Swift suite passes. A discovered EL0 leaf-permission
@@ -157,7 +162,7 @@ Phosh unlock and Settings smoke test. Assembly is still not linked into the app.
 ASan startup is blocked by the host toolchain; register-only overhead and full
 VM integration remain explicit limits, not hidden behind memory throughput.
 
-Phase 5 deliverables: [bounded chaining and proof reuse](docs/phase5-chaining-results.md).
+Phase 5 deliverables: bounded chaining and proof reuse (historical backend removed).
 The owner-pinned block graph passes optimized/UBSan lifetime, exact-budget,
 service-boundary, self-modification and shared-TLBI tests. Per-instruction
 validity checks remain. Two accepted identical-source cohorts contain 960
@@ -326,7 +331,7 @@ Otherwise stop expansion and revisit the design.
 ## Phase 4: Inline the Validated RAM Fast Path
 
 Status: bounded offline scalar subset gate complete, 2026-10-29. See
-[results and limitations](docs/phase4-memory-results.md). No executor promotion
+results and limitations (historical backend removed). No executor promotion
 or end-to-end performance claim; the next implementation phase is Phase 5.
 
 - Add scalar loads/stores using the existing translation contract, with inline
@@ -346,7 +351,7 @@ beat the established path without weakening any observation or fault contract.
 ## Phase 5: Amortize Dispatch and Validation Safely
 
 Status: bounded offline gate complete; see the
-[accepted repeat cohorts and limitations](docs/phase5-chaining-results.md#accepted-cohorts).
+accepted repeat cohorts and limitations (historical backend removed).
 
 - Chain validated blocks using the Phase 2 lifetime protocol. Keep entry,
   revalidation and reclamation visible in diagnostic counters.
@@ -380,7 +385,7 @@ The subsequent entry-cost pass removes a measured preparation call from the
 standalone wrapper, preserves the chain/helper preparation boundary and fixes
 the dispatch region's alignment. Final repeated short scalar calls improve
 5-10%, but longer-window controls still include slower cells. The detailed
-[entry report](docs/phase6-entry-results.md) preserves all iterations and leaves
+entry report (historical backend removed) preserves all iterations and leaves
 the broader performance gate open; this is not an app default change.
 The next batch adds all W/X conditional-select variants and register/immediate
 CCMP/CCMN. Three same-binary entry cohorts confirm the preparation benefit
@@ -432,7 +437,7 @@ record any remaining background browser networking.
 
 ## Phase 7: Integrate, Measure and Promote
 
-The [opt-in VM adapter](docs/phase7-assembly-integration.md) now links the same
+The opt-in VM adapter (historical backend removed) now links the same
 assembly source used by the offline harness. It uses a bounded cache and the
 existing C execution/checkpoint loop; unsupported blocks stay in native C.
 The long-running offline assembly chain is not yet a production VM path.
@@ -493,10 +498,10 @@ Initial handoff review (before integration below):
   empty. Test free-slot-first insertion at unchanged capacity as the first
   retention candidate; replacement policy is not changed yet. Per-vCPU
   owner-thread diagnostic enable/export still needs integration.
-- The [benchmark harness protocol](docs/phase7-benchmark-protocol.md) and its
+- The benchmark harness protocol (historical backend removed) and its
   43 tests pass, with explicit executor flags and retained failures. No matched
   Simulator cohort has run.
-- The [chaining contract](docs/phase7-chain-integration-plan.md) passes optimized
+- The chaining contract (historical backend removed) passes optimized
   and UBSan checks, including 324 budget cases and production checkpoint/PLT
   boundaries. Its timer/IRQ witnesses demonstrate why offline long chains
   cannot replace the single-block VM adapter without native boundary service.
@@ -511,7 +516,7 @@ Initial handoff review (before integration below):
 
 ### Cache Integration Follow-Through
 
-The [cache integration report](docs/phase7-cache-integration-results.md) records
+The cache integration report (historical backend removed) records
 the completed O(1) free-slot-first/FIFO fix, owner-published per-vCPU diagnostics,
 673 passing Swift tests, native optimized/UBSan checks and a successful
 lock/unlock/Home/Settings/return functional smoke test. Detailed cache counters
@@ -533,7 +538,7 @@ Track U's missing identity hooks and the full promotion gates remain open.
 
 ### Dispatch And Retention Follow-Through
 
-The [dispatch/retention report](docs/phase7-dispatch-retention-results.md)
+The dispatch/retention report (historical backend removed)
 tracks C superblock precedence, single preparation per dispatch, bounded hot
 program retention and slice-level counter publication. Correctness checks pass
 (674 Swift tests plus native optimized/UBSan matrices). Two before/after Release
@@ -558,7 +563,7 @@ improvement or permission to promote the assembly executor.
 
 ### Production Chaining Follow-Through
 
-The [production chaining report](docs/phase7-production-chaining-results.md)
+The production chaining report (historical backend removed)
 records an independently opt-in, cache-owned graph adapter and resident assembly
 entry with native service at every visit. Strict residency, bounded storage,
 terminal helpers, timer accounting, and shared invalidation are covered by
@@ -568,7 +573,7 @@ selectable, and chaining defaults off. This integrates bounded multi-block
 execution, not all-guest-register residency or a performance promotion. Consult
 the report for final test, smoke, sanitizer, and measurement outcomes.
 
-The [boundary cost follow-through](docs/phase7-boundary-cost-results.md) isolates
+The boundary cost follow-through (historical backend removed) isolates
 repeated graph validation and reduces candidate synthetic execution cost by
 approximately 22-34% across the screened block lengths. Chaining still loses
 to ordinary execution and remains off. The same work fixes instruction-translator
@@ -576,7 +581,7 @@ remapping, makes the contention regression deterministic, and validates with a
 working installed LLVM ASan runtime. The next experiment must amortize visit
 service under an explicit deadline/invalidation contract, not merely add caches.
 
-The [bounded-service experiment](docs/phase7-bounded-results.md) implements
+The bounded-service experiment (historical backend removed) implements
 resident graph execution with exact timer/helper settlement, transactional
 optional preparation, page-generation guards, and separate coverage counters.
 Synthetic native loops improve, but the same-binary two-pair Phosh screen is

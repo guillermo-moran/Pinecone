@@ -42,11 +42,6 @@ public struct ApplicationExecutionPolicy: Sendable {
         case ignored, requested, presented, ended
     }
 
-    public struct PacingSuppression: Equatable, Sendable {
-        public let primary: Bool
-        public let secondary: Bool
-    }
-
     private struct Launch: Sendable {
         let identity: ApplicationLaunchEvent
         let requestedAt: UInt64
@@ -77,27 +72,15 @@ public struct ApplicationExecutionPolicy: Sendable {
     public var pendingCount: Int { pending.count }
 
     public mutating func isLatencySensitive(at now: UInt64) -> Bool {
-        pacingSuppression(at: now).secondary
+        expire(at: now)
+        return pending.contains { !$0.observedPresentation && now - $0.requestedAt < watchdogNanoseconds }
     }
 
-    /// A slow first frame must not be treated as idle work after the short
-    /// high-throughput quantum expires. Keep normal quanta, but suppress host
+    /// After the short quantum boost ends, both CPUs continue without
     /// duty-cycle sleeps until presentation or the bounded lifecycle deadline.
     public mutating func isAwaitingPresentation(at now: UInt64) -> Bool {
-        pacingSuppression(at: now).primary
-    }
-
-    /// Sample both decisions against the same lifecycle state and host time.
-    /// Extended primary execution does not extend secondary or quantum boosts.
-    public mutating func pacingSuppression(at now: UInt64) -> PacingSuppression {
         expire(at: now)
-        var primary = false
-        var secondary = false
-        for launch in pending where !launch.observedPresentation {
-            primary = true
-            secondary = secondary || now - launch.requestedAt < watchdogNanoseconds
-        }
-        return PacingSuppression(primary: primary, secondary: secondary)
+        return pending.contains { !$0.observedPresentation }
     }
 
     /// Terminal callbacks are token-scoped. A late failure never cancels a newer
@@ -177,7 +160,7 @@ public struct ApplicationExecutionPolicy: Sendable {
             return .requested
 
         case .graphics:
-            // Optional telemetry, including dropped/present events, cannot
+            // Graphics telemetry, including dropped/present events, cannot
             // control scheduling or substitute for the unconditional marker.
             return .ignored
         }

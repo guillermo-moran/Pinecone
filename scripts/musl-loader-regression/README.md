@@ -1,26 +1,20 @@
 # Startup Index Evaluation
 
-The eager startup index remains enabled. The only lookup optimization is to
-retain all 32 GNU hash bits in its private open-addressed table. GNU chain
-terminator masking is still used by musl's actual GNU hash lookup; it is not
-needed by this table, which has a separate valid flag. Both insertion and lookup
-use the full hash. String equality, duplicate-name selection, binding/type/version
-filters, `need_def`, scope gates, fallback lookup, and startup teardown are
-unchanged. The reverted r7 eager-index removal is not repeated.
+The eager startup index retains all 32 GNU hash bits on insertion and lookup.
+Its private table uses a separate valid flag. The regular GNU hash lookup still
+masks the chain terminator. The r12 loader also skips string comparison when
+two symbol names point to the same address. Distinct pointers still require a
+string comparison. Duplicate-name selection, binding, type and version filters,
+`need_def`, scope checks, fallback lookup and startup teardown are unchanged.
 
 ## Statistics
 
-Build packages with `PINECONE_MUSL_STARTUP_STATS_BUILD=1` using
-`scripts/build-pinecone-musl.sh`. Instrumented packages go to
-`artifacts/alpine-packages/pinecone-musl-stats/aarch64`; normal packages go to
-`artifacts/alpine-packages/pinecone-musl/aarch64`. Both use the builder's current
-package release and must not be confused. Package output in the builder is also
-separated by variant.
+The r12 loader combines the GNU hash reuse and equal-pointer comparison
+patches. Both the package and isolated builders collect startup statistics
+automatically for non-secure processes. Secure execution stays silent.
+Build packages with `scripts/build-pinecone-musl.sh`. Its default output is
+`artifacts/alpine-packages/pinecone-musl/aarch64`.
 
-Only the instrumented build recognizes `PINECONE_MUSL_STARTUP_STATS=1` at runtime.
-Unset, `0`, or any other value is silent. Secure execution ignores the setting.
-Production builds compile out all counters, timing, environment parsing, and
-reporting. No per-symbol output, allocations, locks, or atomics are added.
 Counters run only during the existing single-threaded startup window. Enabled
 reporting uses three raw monotonic-clock syscalls and one best-effort stderr write
 before the cache is destroyed, without calling interposed application functions.
@@ -58,14 +52,10 @@ writes are performed by this helper:
 ```sh
 bash scripts/musl-loader-regression/build-isolated.sh \
   /var/cache/distfiles/musl-1.2.6.tar.gz /path/to/alpine-musl-patches /tmp/new-musl-build
-PINECONE_MUSL_EXPECT_STATS=0 PINECONE_MUSL_STARTUP_STATS=1 \
-  bash scripts/run-musl-loader-regressions.sh /tmp/new-musl-build/ld-musl-aarch64.so.1
+bash scripts/run-musl-loader-regressions.sh /tmp/new-musl-build/ld-musl-aarch64.so.1
 ```
 
-Set `PINECONE_MUSL_STARTUP_STATS_BUILD=1` for a second isolated build. Run its
-matrix with reporting off (`EXPECT_STATS=0`) and on (`EXPECT_STATS=1`), setting
-`PINECONE_MUSL_STARTUP_STATS` accordingly. The expectation variable's full name is
-`PINECONE_MUSL_EXPECT_STATS`. Stats validation requires Python 3.
+The driver uses Python 3 to validate the startup report for every case.
 
 The matrix covers GNU/SysV/both hash tables, PIE/non-PIE, and preload/no-preload.
 It asserts actual aarch64 COPY relocations for non-PIE, repeated symbol and weak
@@ -84,7 +74,7 @@ python3 scripts/musl-loader-regression/measure.py /path/to/baseline /path/to/can
 
 Fixtures have 4,096 exports by default. Execution checks every referenced function
 result. Measurements warm both loaders, alternate invocation order, take 31
-samples, verify exact runtime opt-in, and report JSON with median/min/max timings
+samples, validate the startup record, and report JSON with median/min/max timings
 and probe counters. The baseline for this experiment has the same instrumentation
 but retains `hash |= 1` in both private-index entry points.
 
@@ -191,10 +181,7 @@ signed r10 package also passed the 12-case native aarch64 loader matrix with
 production statistics disabled. This is not malformed-ELF fuzzing or complete
 loader security certification.
 
-The builder produces `musl-1.2.6-r10`. At the user's request, graphical staging
-now defaults to r10 for physical-device testing. Set
-`PINECONE_MUSL_PACKAGE_VERSION=1.2.6-r8` for the previous comparison runtime.
-This test promotion does not imply that the end-to-end performance gate is met.
+The following hashes identify the historical r10 package.
 Package SHA-256:
 `80f6d4a432f6cf0c7d36ce0f5f060f1ad2336b8ae3c1c3cfcd5191abe9e105a4`.
 Packaged loader SHA-256:
@@ -203,12 +190,10 @@ The pinned Alpine security patches and package signature checks remain enabled.
 See `docs/phosh-graphics-priority-profile.md` for Simulator results and limitations;
 native loader tests alone are not evidence of improved UI latency.
 
-### r11 Identity Experiment (Not Promoted)
+### r11 Identity Experiment
 
-`PINECONE_MUSL_SYMBOL_IDENTITY=1` enables the comparator's equal-pointer fast
-path in both the package builder (r11) and isolated builder. It is off by
-default: normal builds and graphical staging remain on r10. Explicitly staging
-the experiment requires `PINECONE_MUSL_PACKAGE_VERSION=1.2.6-r11`.
+The r11 experiment introduced the comparator's equal-pointer fast path.
+The r12 package includes that code and records startup statistics.
 
 The isolated and signed loaders pass the semantic matrix. Test the actual
 patched comparator with:

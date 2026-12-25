@@ -1,5 +1,7 @@
 # Offline Boundary Controls
 
+> Archived design/review evidence. The described prototype and its execution tools have been removed; this document is not a current build or execution guide.
+
 Status: authored for independent review, not approved for timing. No module
 execution, tests, compilation, or timing by the boundary owner. Hypatia alone
 owns those actions; Maxwell must approve each changed arm before timing.
@@ -7,7 +9,7 @@ This implements Phase 1 experimental tooling, not Phase 2 production policy.
 
 ## Interface And Isolation
 
-[prepare_boundaries.py](/Users/gmoran/Documents/Projects/arm64viz/experiments/phase1/prepare_boundaries.py)
+prepare_boundaries.py (archived tool removed)
 exports `variants()` and `prepare(snapshot: pathlib.Path, variant: str)`.
 Each advertised metadata dictionary contains the five required contract fields
 plus executor selection, matched control and, for sweeps, limits. Import has

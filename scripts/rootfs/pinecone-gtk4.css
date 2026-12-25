@@ -1,0 +1,6 @@
+/* Phoc may scale a maximized window to 50% above the keyboard. Leave
+ * 68 output pixels clear at that scale for the cover camera. Only the
+ * title bar buttons need this space, the content stays full width. */
+window.maximized windowcontrols.end {
+  margin-right: 136px;
+}

@@ -1,0 +1,42 @@
+--- a/pixman/pixman.c
++++ b/pixman/pixman.c
+@@ -29,6 +29,7 @@
+ #include "pixman-private.h"
+ 
+ #include <stdlib.h>
++#include "pinecone-native-raster.h"
+ 
+ extern pixman_bool_t pinecone_pixman_composite (
+     pixman_op_t     op,
+@@ -53,6 +54,7 @@
+ pixman_constructor (void)
+ {
+     global_implementation = _pixman_choose_implementation ();
++    pc_raster_init ();
+ }
+ #endif
+ 
+@@ -731,11 +733,12 @@
+ 	info.width = pbox->x2 - pbox->x1;
+ 	info.height = pbox->y2 - pbox->y1;
+ 
+-	if (!pinecone_pixman_composite ||
++	if (!pc_raster_composite (&info) &&
++	    (!pinecone_pixman_composite ||
+ 	    !pinecone_pixman_composite (
+ 		info.op, info.src_image, info.mask_image, info.dest_image,
+ 		info.src_x, info.src_y, info.mask_x, info.mask_y,
+-		info.dest_x, info.dest_y, info.width, info.height))
++		info.dest_x, info.dest_y, info.width, info.height)))
+ 	{
+ 	    func (imp, &info);
+ 	}
+@@ -818,6 +821,8 @@
+              int       height,
+              uint32_t  filler)
+ {
++    if (pc_raster_fill (bits, stride, bpp, x, y, width, height, filler))
++        return TRUE;
+     return _pixman_implementation_fill (
+ 	get_implementation(), bits, stride, bpp, x, y, width, height, filler);
+ }

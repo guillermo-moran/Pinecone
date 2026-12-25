@@ -1,3 +1,10 @@
+/* Keep the clock centered and leave the ends of the 32px panel clear
+ * for the host controls and the curved cover screen. */
+phosh-top-panel #top-bar {
+  padding-left: 64px;
+  padding-right: 64px;
+}
+
 phosh-lockscreen label {
   color: #ffffff;
   opacity: 1;

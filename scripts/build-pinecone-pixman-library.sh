@@ -82,6 +82,10 @@ bsdtar -xf "${MUSL_RUNTIME}" -C "${SYSROOT}" \
   --exclude '.SIGN.RSA.*' --exclude .PKGINFO
 tar -C "${WORK_DIR}" -xf "${ARCHIVE}"
 patch --batch --forward -d "${SOURCE_DIR}" -p1 < "${PATCH}"
+cp "${ROOT_DIR}/scripts/native-kernel/raster-abi.h" \
+   "${ROOT_DIR}/scripts/rootfs/pinecone-scale.h" \
+   "${ROOT_DIR}/scripts/rootfs/pinecone-native-raster.h" "${SOURCE_DIR}/pixman/"
+patch --batch --forward -d "${SOURCE_DIR}" -p1 < "${ROOT_DIR}/scripts/patches/pixman-native-raster.patch"
 
 CROSS_FILE="${WORK_DIR}/aarch64-linux-musl.ini"
 cat > "${CROSS_FILE}" <<EOF

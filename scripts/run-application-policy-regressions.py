@@ -66,7 +66,6 @@ int main(int argc, char **argv) {
   g_assert_cmpint(argc, ==, 3);
   info = G_APP_INFO(g_desktop_app_info_new_from_filename(argv[1]));
   g_assert_nonnull(info);
-  g_assert_null(g_getenv("PINECONE_INTERACTION_TRACE"));
   puts("CASE duplicate");
   GAppLaunchContext *context = begin();
   pinecone_launch_begin(context, info);
@@ -256,8 +255,7 @@ def main():
                         *sanitizers,
                         "-I", str(source / "src"), str(work / "regression.c"), *flags,
                         "-o", str(work / "regression")])
-        env = {k: v for k, v in os.environ.items() if k != "PINECONE_INTERACTION_TRACE"}
-        env["G_DEBUG"] = "fatal-warnings"
+        env = dict(os.environ, G_DEBUG="fatal-warnings")
         result = run([str(work / "regression"), str(desktop), str(malicious)],
                      text=True, capture_output=True, env=env, timeout=30)
         cases = {}
@@ -299,7 +297,7 @@ def main():
         assert multi[1]["token"] == multi[2]["token"]
         requested = [r["token"] for records in cases.values() for r in records if r["event"] == "requested"]
         assert len(requested) == len(set(requested))
-        print(f"PASS: {len(cases)} C lifecycle scenarios, tracing disabled, patch stack fuzz=0")
+        print(f"PASS: {len(cases)} C lifecycle scenarios, patch stack fuzz=0")
         if args.sanitizers:
             print("ASan/UBSan enabled")
         if shim:

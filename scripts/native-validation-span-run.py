@@ -35,8 +35,16 @@ def main():
     shutil.copy2(root / "Sources/ARM64VizNative/ARM64VizNative.c", candidate)
     if args.reference_source:
         shutil.copy2(args.reference_source, work / "previous.c")
-    candidate_include = work / "candidate-include"
-    shutil.copytree(root / "Sources/ARM64VizNative/include", candidate_include)
+    # New executor-private dependencies travel with the candidate snapshot.
+    candidate_private = work / "candidate-private"
+    candidate_private.mkdir()
+    native = root / "Sources/ARM64VizNative"
+    candidate_include = candidate_private / "include"
+    shutil.copytree(native / "include", candidate_include)
+    shutil.copytree(native / "ace", candidate_private / "ace")
+    for source in [*native.glob("ARM64VizCompact*.h"),
+                   *native.glob("ARM64VizSparseRAM.*")]:
+        shutil.copy2(source, candidate_private / source.name)
     harness = work / "native-validation-span-harness.c"
     shutil.copy2(root / "scripts/native-validation-span-harness.c", harness)
     shutil.copy2(Path(__file__), work / Path(__file__).name)
@@ -63,10 +71,13 @@ def main():
         sources.append(("previous", work / "previous.c"))
     for label, source in sources:
         include = dependencies / "include" if label == "baseline" else candidate_include
+        private = dependencies if label == "baseline" else candidate_private
+        sparse = private / "ARM64VizSparseRAM.c"
         command = ["clang", "-std=c11", *flags, "-DAVZ_THREADED_PROTOTYPE_ENABLE=0",
-                   "-I", include, "-I", dependencies,
+                   "-I", include, "-I", private, "-I", dependencies,
                    f'-DAVZ_VALIDATION_NATIVE_SOURCE="{source}"', harness,
                    dependencies / "ARM64VizBlockCache.c", dependencies / "ARM64VizGuestMemory.c",
+                   *([sparse] if sparse.exists() else []),
                    "-lm", "-o", work / label]
         if execute(command, f"{label}-build.txt").returncode:
             raise SystemExit(1)

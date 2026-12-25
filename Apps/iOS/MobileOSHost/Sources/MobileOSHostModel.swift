@@ -1,27 +1,23 @@
 import ARM64VizCore
+import PineconeNativeKernel
 import Combine
 import Darwin
 import Foundation
 
 private func linuxConsoleBootArguments() -> String {
-    var arguments = [
+    let arguments = [
         "console=ttyAMA0",
         "root=/dev/vda",
         "rw",
         "rootwait",
         "rdinit=/init",
-        "loglevel=4",
+        "earlycon=pl011,mmio32,0x9000000",
+        "loglevel=7",
+        "ignore_loglevel",
+        "print-fatal-signals=1",
         "printk.time=1",
         "pinecone.unix_time=\(Int64(Date().timeIntervalSince1970))"
     ]
-    if ProcessInfo.processInfo.environment["PINECONE_VERBOSE_BOOT"] == "1" {
-        arguments.append(contentsOf: [
-            "earlycon=pl011,mmio32,0x9000000",
-            "loglevel=7",
-            "ignore_loglevel",
-            "print-fatal-signals=1"
-        ])
-    }
     return arguments.joined(separator: " ")
 }
 
@@ -65,20 +61,32 @@ final class HostPerformanceFeed: ObservableObject {
     }
 }
 
+// Only the visible console observes UART batches. Frame traces must not
+// invalidate the SwiftUI hierarchy containing the Metal view.
+@MainActor
+final class HostTerminalFeed: ObservableObject {
+    @Published fileprivate(set) var text = ""
+}
+
 @MainActor
 final class MobileOSHostModel: ObservableObject {
-    @Published private(set) var vmBootLog: String = ""
-    @Published private(set) var terminalText: String = ""
+    let terminal = HostTerminalFeed()
     @Published private(set) var linuxReport: LinuxHostReport?
     @Published private(set) var status: HostStatus = .idle
     @Published private(set) var lastError: String?
     @Published private(set) var lastStopReason: String?
+    @Published private(set) var nativeLifecycleNotice: String?
     @Published private(set) var displayTouchLog: [String] = []
     @Published private(set) var isPhoshReady = false
     let displayFeed = GuestDisplayFeed()
     let performanceFeed = HostPerformanceFeed()
 
     private var runtime: LinuxConsoleRuntime?
+    private var nativeKernelSession: NativeKernelSession?
+    private var nativeLifecycleTask: Task<Void, Never>?
+    private var nativeEmergencyLifecycleTask: Task<Void, Never>?
+    private var activity = NativeKernelActivity.active
+    @Published private(set) var nativeKernelDisplay: NativeKernelMetalView?
     private var bootTask: Task<Void, Never>?
     private var runTask: Task<Void, Never>?
     private var displayTask: Task<Void, Never>?
@@ -87,11 +95,12 @@ final class MobileOSHostModel: ObservableObject {
     private var runIdentifier: UInt64 = 0
     private var cleanupIdentifier: UInt64 = 0
     private var filesystemLoadingMessagePrinted = false
-    private var phoshLaunchCommandSent = false
+    @Published private var phoshLaunchCommandSent = false
     private var pendingTerminalControlBytes: [UInt8] = []
 
     private static let terminalLimit = 64_000
-    private static let terminalFlushIntervalNanoseconds: UInt64 = 50_000_000
+    // Limit SwiftUI layout work during verbose serial output.
+    private static let terminalFlushIntervalNanoseconds: UInt64 = 250_000_000
     private static let bootRunSliceSteps = 40_000
     private static let interactiveRunSliceSteps = 1_000_000
     private static let idleRunSliceSteps = 4_000
@@ -109,33 +118,31 @@ final class MobileOSHostModel: ObservableObject {
         case failed = "Failed"
     }
 
-    var bootLines: [String] {
-        return vmBootLog
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .map(String.init)
-    }
-
     var hasShellPrompt: Bool {
         runtime?.hasSeenShellPrompt ?? false
     }
 
     var terminalPromptLabel: String {
-        hasShellPrompt ? "arm64viz-root #" : "ttyAMA0"
+        if nativeKernelDisplay != nil {
+            return "Native Linux console"
+        }
+        return hasShellPrompt ? "arm64viz-root #" : "ttyAMA0"
     }
 
     var canSendTerminalInput: Bool {
-        status == .running && hasShellPrompt
+        status == .running && (nativeKernelSession != nil || hasShellPrompt)
     }
 
-    func boot() async {
+    func bootAlpine(viewport: CGSize) async {
         stop()
-        await waitForCleanupToFinish()
-
-        runIdentifier &+= 1
         let activeRunIdentifier = runIdentifier
         status = .booting
+        await waitForCleanupToFinish()
+        // Stop or a newer reset may have superseded this boot during teardown.
+        guard activeRunIdentifier == runIdentifier else { return }
         lastError = nil
         lastStopReason = nil
+        nativeLifecycleNotice = nil
         performanceFeed.update(
             steps: 0,
             nativeSteps: 0,
@@ -143,8 +150,7 @@ final class MobileOSHostModel: ObservableObject {
             summary: "loading guest image"
         )
         linuxReport = nil
-        terminalText = ""
-        vmBootLog = ""
+        terminal.text = ""
 #if targetEnvironment(simulator)
         if let uartLogURL = Self.simulatorUARTLogURL {
             try? FileManager.default.removeItem(at: uartLogURL)
@@ -167,15 +173,25 @@ final class MobileOSHostModel: ObservableObject {
         }
         self.uartCoalescer = uartCoalescer
 
+        let searchDirectories = Self.nativeKernelSearchDirectories
+        if NativeKernelArtifacts.shouldUseNativeKernel(
+            searchDirectories: searchDirectories
+        ) {
+            startNativeKernel(searchDirectories: searchDirectories, viewport: viewport,
+                              runIdentifier: activeRunIdentifier, uartCoalescer: uartCoalescer)
+            return
+        }
+
         bootTask = Task.detached(priority: .userInitiated) { [weak self, uartCoalescer] in
             do {
                 try Task.checkCancellation()
-                let bundle = try MobileOSHostModel.loadBundledShellArtifacts()
+                let bundle = try MobileOSHostModel.loadBundledAlpineArtifacts()
 
                 try Task.checkCancellation()
                 let runtime = try LinuxConsoleRuntime(
                     artifacts: bundle.artifacts,
-                    diskPersistenceURL: bundle.diskPersistenceURL
+                    diskPersistenceURL: bundle.diskPersistenceURL,
+                    bootArguments: bundle.bootArguments
                 ) { bytes in
                     uartCoalescer.append(bytes)
                 }
@@ -202,6 +218,221 @@ final class MobileOSHostModel: ObservableObject {
         }
     }
 
+    nonisolated private static var nativeKernelSearchDirectories: [URL] {
+        var roots: [URL] = []
+        if let path = ProcessInfo.processInfo.environment["PINECONE_NATIVE_KERNEL_ASSETS"] {
+            roots.append(URL(fileURLWithPath: path, isDirectory: true))
+        }
+        if let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            roots.append(documents.appendingPathComponent("NativeKernel", isDirectory: true))
+        }
+        if let resources = Bundle.main.resourceURL {
+            roots.append(resources.appendingPathComponent("NativeKernel", isDirectory: true))
+        }
+        return roots
+    }
+
+    nonisolated private static func nativeKernelStateDirectory() throws -> URL {
+        guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            throw VMError.deviceError("The Pinecone Documents directory is unavailable")
+        }
+        return documents.appendingPathComponent("NativeKernelState", isDirectory: true)
+            .appendingPathComponent(NativeKernelGuest.alpine.rawValue, isDirectory: true)
+    }
+
+    private func startNativeKernel(
+        searchDirectories: [URL],
+        viewport: CGSize,
+        runIdentifier: UInt64,
+        uartCoalescer: UARTCoalescer
+    ) {
+        do {
+            let configuration = try NativeKernelArtifacts.discover(
+                guest: .alpine,
+                searchDirectories: searchDirectories,
+                frameworksDirectory: Bundle.main.privateFrameworksURL,
+                stateDirectory: try Self.nativeKernelStateDirectory(),
+                display: NativeDisplayLayout(points: viewport)
+            )
+            let session = try NativeKernelSession(configuration: configuration) { data in
+                uartCoalescer.append(Array(data))
+            }
+            let display = NativeKernelMetalView(
+                initialSize: CGSize(width: CGFloat(configuration.width), height: CGFloat(configuration.height))
+            )
+            display.sendContact = { [weak session] slot, x, y, phase in
+                if phase == .cancel {
+                    session?.cancelTouch(slot: slot)
+                } else {
+                    session?.sendTouch(slot: slot, x: x, y: y, pressed: phase.isDown)
+                }
+            }
+            nativeKernelDisplay = display
+            nativeKernelSession = session
+            performanceFeed.update(steps: 0, nativeSteps: 0, fallbackSteps: 0,
+                                   summary: "Native UML kernel · userspace interpreter · \(configuration.runtimeExecutableURL.lastPathComponent)")
+            display.attachedToWindow = { [weak self, weak display] in
+                guard let self, let display, self.runIdentifier == runIdentifier else { return }
+                self.startNativeKernelRunner(session, display: display, runIdentifier: runIdentifier)
+            }
+        } catch {
+            recordBootFailure(runIdentifier: runIdentifier, error: String(describing: error))
+        }
+    }
+
+    private func startNativeKernelRunner(
+        _ session: NativeKernelSession,
+        display: NativeKernelMetalView,
+        runIdentifier: UInt64
+    ) {
+        // The view can attach before the scene becomes active at launch.
+        // A guest that hasn't started cannot acknowledge a suspend request.
+        guard activity == .active, display.window != nil, runTask == nil,
+              nativeKernelSession === session, status == .booting else { return }
+        _ = session.setGPUHeld(false, immediately: true)
+        runTask = Task.detached(priority: .userInitiated) { [weak self, session, display] in
+            do {
+                try Task.checkCancellation()
+                // Keep the runtime's unretained Metal view alive until its run returns.
+                let pointer = Unmanaged.passUnretained(display).toOpaque()
+                let result = try session.run(metalView: pointer)
+                await self?.nativeKernelDidFinish(runIdentifier: runIdentifier, result: result)
+            } catch is CancellationError {
+                return
+            } catch {
+                await self?.recordRunnerFailure(runIdentifier: runIdentifier,
+                                               error: error.localizedDescription, traceTail: nil)
+            }
+        }
+        status = .running
+    }
+
+    func setActivity(_ next: NativeKernelActivity) {
+        guard activity.transition(to: next) else { return }
+        if next == .background { runtime?.requestCacheSave() }
+        guard let session = nativeKernelSession else { return }
+        if status == .booting, let display = nativeKernelDisplay {
+            startNativeKernelRunner(session, display: display, runIdentifier: runIdentifier)
+            return
+        }
+        guard status == .running else { return }
+        queueNativeLifecycleTransition(session, target: next, runIdentifier: runIdentifier)
+    }
+
+    private func queueNativeLifecycleTransition(
+        _ session: NativeKernelSession,
+        target: NativeKernelActivity,
+        runIdentifier: UInt64
+    ) {
+        if target != .active {
+            nativeKernelDisplay?.cancelActiveContacts()
+            nativeKernelDisplay?.isPaused = true
+        }
+        let lease = target == .background ? NativeKernelBackgroundLease() : nil
+        lease?.onExpiration = { [weak self, weak lease] in
+            guard let lease else { return }
+            guard let self else {
+                lease.finish()
+                return
+            }
+            self.expireNativeBackgroundLease(lease, session: session, runIdentifier: runIdentifier)
+        }
+        let previous = nativeLifecycleTask
+        // Lifecycle operations can wait for guest console replies. Keep them off
+        // the main actor and serialized, including across stop and the next boot.
+        nativeLifecycleTask = Task.detached(priority: .userInitiated) { [weak self, session] in
+            if let previous { await previous.value }
+            let shouldApply = await self?.shouldApplyNativeLifecycle(
+                session, target: target, runIdentifier: runIdentifier
+            ) ?? false
+            if shouldApply {
+                var failure: String?
+                _ = session.setGPUHeld(target != .active)
+                switch target {
+                case .active:
+                    session.resume()
+                case .inactive:
+                    break
+                case .background:
+                    do {
+                        let result = try session.quiesceResident()
+                        if result.failedHostFlushCount > 0 || !result.storageConfirmed ||
+                            (!result.guestSuspended && !result.guestAbsent) {
+                            failure = "Native guest suspend was not fully confirmed (host flush failures \(result.failedHostFlushCount), storage \(result.guestStorage), suspension \(result.guestSuspension))."
+                        }
+                    } catch {
+                        failure = "Native guest suspend failed: \(error)"
+                    }
+                }
+                await self?.finishNativeLifecycle(session, target: target,
+                                                 runIdentifier: runIdentifier, failure: failure)
+            }
+            await lease?.finish()
+        }
+    }
+
+    private func expireNativeBackgroundLease(
+        _ lease: NativeKernelBackgroundLease,
+        session: NativeKernelSession,
+        runIdentifier: UInt64
+    ) {
+        guard shouldApplyNativeLifecycle(session, target: .background, runIdentifier: runIdentifier) else {
+            lease.finish()
+            return
+        }
+        let previous = nativeEmergencyLifecycleTask
+        // Kernarium's immediate hold explicitly interrupts a pending camera
+        // wait. Normal holds/releases stay serialized on nativeLifecycleTask.
+        nativeEmergencyLifecycleTask = Task.detached(priority: .userInitiated) { [weak self, session] in
+            if let previous { await previous.value }
+            _ = session.setGPUHeld(true, immediately: true)
+            await self?.finishNativeBackgroundExpiration(session, runIdentifier: runIdentifier)
+            await lease.finish()
+        }
+    }
+
+    private func finishNativeBackgroundExpiration(_ session: NativeKernelSession, runIdentifier: UInt64) {
+        guard self.runIdentifier == runIdentifier, nativeKernelSession === session else { return }
+        if activity == .active {
+            // A foreground edge may have overtaken the deadline's immediate
+            // hold. Replay its release after that hold has completed.
+            queueNativeLifecycleTransition(session, target: .active, runIdentifier: runIdentifier)
+        }
+    }
+
+    private func shouldApplyNativeLifecycle(
+        _ session: NativeKernelSession,
+        target: NativeKernelActivity,
+        runIdentifier: UInt64
+    ) -> Bool {
+        self.runIdentifier == runIdentifier && nativeKernelSession === session &&
+            status == .running && activity == target
+    }
+
+    private func finishNativeLifecycle(
+        _ session: NativeKernelSession,
+        target: NativeKernelActivity,
+        runIdentifier: UInt64,
+        failure: String?
+    ) {
+        guard shouldApplyNativeLifecycle(session, target: target, runIdentifier: runIdentifier) else { return }
+        if target == .active { nativeKernelDisplay?.isPaused = false }
+        if let failure {
+            lastError = failure
+            nativeLifecycleNotice = failure
+        } else if target != .active {
+            nativeLifecycleNotice = nil
+        }
+    }
+
+    private func nativeKernelDidFinish(runIdentifier: UInt64, result: Int32) {
+        guard self.runIdentifier == runIdentifier else { return }
+        lastStopReason = "Native UML runtime returned \(result)"
+        status = result == 0 ? .stopped : .failed
+        if result != 0 { lastError = lastStopReason }
+        runTask = nil
+    }
+
     func stop() {
         runIdentifier &+= 1
 
@@ -209,6 +440,15 @@ final class MobileOSHostModel: ObservableObject {
         let previousRunTask = runTask
         let previousDisplayTask = displayTask
         let previousRuntime = runtime
+        let previousNativeSession = nativeKernelSession
+        let previousNativeLifecycleTask = nativeLifecycleTask
+        let previousNativeEmergencyTask = nativeEmergencyLifecycleTask
+        nativeLifecycleTask = nil
+        nativeEmergencyLifecycleTask = nil
+        nativeKernelDisplay?.cancelActiveContacts()
+        nativeKernelSession = nil
+        nativeKernelDisplay = nil
+        previousNativeSession?.requestStop()
 
         bootTask = nil
         runTask = nil
@@ -225,7 +465,9 @@ final class MobileOSHostModel: ObservableObject {
             bootTask: previousBootTask,
             runTask: previousRunTask,
             displayTask: previousDisplayTask,
-            runtime: previousRuntime
+            runtime: previousRuntime,
+            nativeLifecycleTask: previousNativeLifecycleTask,
+            nativeEmergencyTask: previousNativeEmergencyTask
         )
 
         if status == .booting || status == .running {
@@ -237,9 +479,11 @@ final class MobileOSHostModel: ObservableObject {
         bootTask: Task<Void, Never>?,
         runTask: Task<Void, Never>?,
         displayTask: Task<Void, Never>?,
-        runtime: LinuxConsoleRuntime?
+        runtime: LinuxConsoleRuntime?,
+        nativeLifecycleTask: Task<Void, Never>? = nil,
+        nativeEmergencyTask: Task<Void, Never>? = nil
     ) {
-        guard bootTask != nil || runTask != nil || displayTask != nil || runtime != nil else {
+        guard bootTask != nil || runTask != nil || displayTask != nil || runtime != nil || nativeLifecycleTask != nil || nativeEmergencyTask != nil else {
             return
         }
 
@@ -259,6 +503,12 @@ final class MobileOSHostModel: ObservableObject {
             }
             if let displayTask {
                 await displayTask.value
+            }
+            if let nativeLifecycleTask {
+                await nativeLifecycleTask.value
+            }
+            if let nativeEmergencyTask {
+                await nativeEmergencyTask.value
             }
 
             if let runtime {
@@ -302,6 +552,14 @@ final class MobileOSHostModel: ObservableObject {
         guard !bytes.isEmpty else {
             return
         }
+        if let nativeKernelSession {
+            do {
+                try nativeKernelSession.sendConsoleInput(Data(bytes))
+            } catch {
+                lastError = "Native console input failed: \(error)"
+            }
+            return
+        }
         runtime?.queueInput(bytes)
     }
 
@@ -342,10 +600,21 @@ final class MobileOSHostModel: ObservableObject {
     }
 
     func sendGuestKeyboardText(_ text: String) {
+        if nativeKernelSession != nil {
+            for event in LinuxKeyboardMapper.events(for: text) {
+                nativeKernelSession?.sendKey(code: event.code, pressed: event.value != 0)
+            }
+            return
+        }
         runtime?.queueKeyboardEvents(LinuxKeyboardMapper.events(for: text))
     }
 
     func sendGuestKey(code: UInt16) {
+        if let nativeKernelSession {
+            nativeKernelSession.sendKey(code: code, pressed: true)
+            nativeKernelSession.sendKey(code: code, pressed: false)
+            return
+        }
         runtime?.queueKeyboardEvents([
             GuestKeyboardEvent(code: code, value: 1),
             GuestKeyboardEvent(code: code, value: 0)
@@ -359,10 +628,6 @@ final class MobileOSHostModel: ObservableObject {
         let pendingInputRunSliceSteps = Self.pendingInputRunSliceSteps
         let bootProgressIntervalNanoseconds = Self.bootProgressIntervalNanoseconds
         let interactiveProgressIntervalNanoseconds = Self.interactiveProgressIntervalNanoseconds
-        let environment = ProcessInfo.processInfo.environment
-        let detailedPerformanceEnabled = environment["PINECONE_DUMP_PERFORMANCE"] == "1" ||
-            environment["PINECONE_SIMULATOR_DUMP_PERFORMANCE"] == "1" ||
-            environment["PINECONE_SIMULATOR_HOT_PC_PROFILE"] == "1"
 
         runTask = Task.detached(priority: .userInitiated) { [weak self, runtime] in
             var totalSteps = 0
@@ -403,9 +668,7 @@ final class MobileOSHostModel: ObservableObject {
                                 fallbackSteps: counters.fallback,
                                 stopReason: stopReason,
                                 pc: pc,
-                                performance: detailedPerformanceEnabled
-                                    ? runtime.performanceReport()
-                                    : ""
+                                performance: runtime.performanceReport()
                             )
                             lastProgressUpdate = now
                         }
@@ -419,9 +682,7 @@ final class MobileOSHostModel: ObservableObject {
                             fallbackSteps: counters.fallback,
                             stopReason: stopReason,
                             pc: pc,
-                            performance: detailedPerformanceEnabled
-                                ? runtime.performanceReport()
-                                : ""
+                            performance: runtime.performanceReport()
                         )
                         await self?.recordRunnerStopped(runIdentifier: runIdentifier)
 
@@ -618,12 +879,13 @@ final class MobileOSHostModel: ObservableObject {
             return
         }
 
-        terminalText += String(decoding: consumeTerminalControlQueries(bytes), as: UTF8.self)
-        appendFilesystemLoadingMessageIfNeeded()
-        if terminalText.count > Self.terminalLimit {
-            terminalText.removeFirst(terminalText.count - Self.terminalLimit)
+        var text = terminal.text
+        text += String(decoding: consumeTerminalControlQueries(bytes), as: UTF8.self)
+        appendFilesystemLoadingMessageIfNeeded(to: &text)
+        if text.utf8.count > Self.terminalLimit {
+            text = String(text.suffix(Self.terminalLimit))
         }
-        vmBootLog = terminalText
+        terminal.text = text
 #if targetEnvironment(simulator)
         appendSimulatorUARTLog(bytes)
 #endif
@@ -651,7 +913,7 @@ final class MobileOSHostModel: ObservableObject {
                 pendingTerminalControlBytes.append(byte)
                 if pendingTerminalControlBytes.count == Self.cursorPositionQuery.count {
                     pendingTerminalControlBytes.removeAll(keepingCapacity: true)
-                    runtime?.queueInput(Self.cursorPositionReply)
+                    sendTerminalBytes(Self.cursorPositionReply)
                 }
                 continue
             }
@@ -670,8 +932,8 @@ final class MobileOSHostModel: ObservableObject {
 
 #if targetEnvironment(simulator)
     private static var simulatorUARTLogURL: URL? {
-        guard ProcessInfo.processInfo.environment["PINECONE_SIMULATOR_DUMP_UART"] == "1",
-              let cachesURL = FileManager.default.urls(
+        // Bound local diagnostics even during long Simulator sessions.
+        guard let cachesURL = FileManager.default.urls(
                 for: .cachesDirectory,
                 in: .userDomainMask
               ).first else {
@@ -692,7 +954,9 @@ final class MobileOSHostModel: ObservableObject {
         }
         defer { try? handle.close() }
         do {
-            try handle.seekToEnd()
+            if try handle.seekToEnd() >= 4 * 1024 * 1024 {
+                try handle.truncate(atOffset: 0)
+            }
             try handle.write(contentsOf: Data(bytes))
         } catch {
             return
@@ -701,12 +965,7 @@ final class MobileOSHostModel: ObservableObject {
 #endif
 
     private static var performanceLogURL: URL? {
-        let environment = ProcessInfo.processInfo.environment
-        guard environment["PINECONE_DUMP_PERFORMANCE"] == "1" ||
-                environment["PINECONE_SIMULATOR_DUMP_PERFORMANCE"] == "1" ||
-                environment["PINECONE_WRITE_PERFORMANCE_METRICS"] == "1" ||
-                environment["PINECONE_SIMULATOR_WRITE_PERFORMANCE_METRICS"] == "1",
-              let cachesURL = FileManager.default.urls(
+        guard let cachesURL = FileManager.default.urls(
                 for: .cachesDirectory,
                 in: .userDomainMask
               ).first else {
@@ -745,10 +1004,15 @@ final class MobileOSHostModel: ObservableObject {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: report,
                                                      options: [.sortedKeys]) else { return }
-        // Failure-only diagnostics remain available without expensive profiling.
         try? data.write(to: caches.appendingPathComponent("pinecone-last-stop.json"),
                         options: .atomic)
     }
+
+#if targetEnvironment(simulator)
+    nonisolated static let simulatorApplicationCommand = ProcessInfo.processInfo.environment[
+        "PINECONE_SIMULATOR_POST_READY_COMMAND"
+    ].flatMap { $0.isEmpty ? nil : $0 }
+#endif
 
     private func launchPhoshIfNeeded() {
         guard !phoshLaunchCommandSent, hasShellPrompt else {
@@ -756,18 +1020,20 @@ final class MobileOSHostModel: ObservableObject {
         }
         phoshLaunchCommandSent = true
         runtime?.beginInteractiveWorkloadProfile()
+        // Older Alpine disks read these defaults before starting Phosh.
+        let command = "PINECONE_INTERACTION_TRACE=1 PINECONE_PIXMAN_DIAGNOSTICS=1 " +
+            "PINECONE_PHOC_ANIMATIONS=1 PINECONE_SETTINGS_PREWARM=1 " +
+            "PINECONE_WLROOTS_SHM_SNAPSHOT=1 PINECONE_WLROOTS_DMABUF=1 start-pinecone-phosh"
 #if targetEnvironment(simulator)
-        let command = ProcessInfo.processInfo.environment[
-            "PINECONE_SIMULATOR_AUTORUN_COMMAND"
-        ] ?? "start-pinecone-phosh"
+        // A scripted application launch needs the shell after Phosh starts.
+        sendTerminalInput(Self.simulatorApplicationCommand == nil ? command : command + " &")
 #else
-        let command = "start-pinecone-phosh"
-#endif
         sendTerminalInput(command)
+#endif
     }
 
-    private func appendFilesystemLoadingMessageIfNeeded() {
-        guard !filesystemLoadingMessagePrinted,
+    private func appendFilesystemLoadingMessageIfNeeded(to terminalText: inout String) {
+        guard runtime != nil, !filesystemLoadingMessagePrinted,
               status == .running,
               !hasShellPrompt,
               terminalText.contains("legacy bootconsole [pl11] disabled") else {
@@ -789,7 +1055,7 @@ final class MobileOSHostModel: ObservableObject {
         filesystemLoadingMessagePrinted = true
     }
 
-    nonisolated private static func loadBundledShellArtifacts() throws -> BundledShellArtifacts {
+    nonisolated private static func loadBundledAlpineArtifacts() throws -> BootArtifactBundle {
         guard let kernelURL = Bundle.main.url(forResource: "Image", withExtension: nil) else {
             throw VMError.deviceError("bundled Linux Image resource is missing")
         }
@@ -810,7 +1076,7 @@ final class MobileOSHostModel: ObservableObject {
         let kernel = try Data(contentsOf: kernelURL, options: .mappedIfSafe)
         let initrd = try Data(contentsOf: initrdURL, options: .mappedIfSafe)
         let disk = try loadWritableDiskImage()
-        return BundledShellArtifacts(
+        return BootArtifactBundle(
             artifacts: LinuxBootArtifacts(
                 kernelImage: [UInt8](kernel),
                 initrd: [UInt8](initrd),
@@ -820,7 +1086,7 @@ final class MobileOSHostModel: ObservableObject {
             initrdResourceName: initrdName,
             diskResourceName: disk == nil ? nil : "rootfs.ext4",
             diskPersistenceURL: disk?.url,
-            diskByteCount: disk?.byteCount ?? 0
+            bootArguments: linuxConsoleBootArguments()
         )
     }
 
@@ -925,13 +1191,13 @@ final class MobileOSHostModel: ObservableObject {
 
     nonisolated private static func makeLinuxReport(
         from result: LinuxBootLoadResult,
-        bundle: BundledShellArtifacts,
+        bundle: BootArtifactBundle,
         backendName: String
     ) -> LinuxHostReport {
         let artifacts = bundle.artifacts
         let diskDescription: String
         if let diskResourceName = bundle.diskResourceName {
-            diskDescription = "\(diskResourceName) attached for persistent-root bring-up (\(byteCount(artifacts.diskByteCountHint ?? 0)))"
+            diskDescription = "\(diskResourceName) attached as the system disk (\(byteCount(artifacts.diskByteCountHint ?? 0)))"
         } else {
             diskDescription = "rootfs.ext4 not bundled"
         }
@@ -941,7 +1207,7 @@ final class MobileOSHostModel: ObservableObject {
             backend: backendName,
             shellTarget: "persistent rootfs /sbin/init with ttyAMA0 shell",
             kernelArtifact: "Bundle resource: \(bundle.kernelResourceName) (\(byteCount(artifacts.kernelImage.count)))",
-            initrdArtifact: "Bundle resource: \(bundle.initrdResourceName) (\(byteCount(artifacts.initrd?.count ?? 0))); \(diskDescription)",
+            initrdArtifact: "Bundle resource: \(bundle.initrdResourceName) (\(byteCount(artifacts.initrd?.count ?? 0))) • \(diskDescription)",
             entryPoint: hex(result.layout.kernelLoadAddress),
             fdtAddress: hex(result.layout.fdtLoadAddress),
             fdtByteCount: result.layout.fdtByteCount,
@@ -968,13 +1234,13 @@ final class MobileOSHostModel: ObservableObject {
     }
 }
 
-private struct BundledShellArtifacts {
+private struct BootArtifactBundle {
     let artifacts: LinuxBootArtifacts
     let kernelResourceName: String
     let initrdResourceName: String
     let diskResourceName: String?
     let diskPersistenceURL: URL?
-    let diskByteCount: Int
+    let bootArguments: String
 }
 
 private struct GuestKeyboardEvent {
@@ -1032,11 +1298,6 @@ private enum LinuxKeyboardMapper {
 }
 
 private final class LinuxConsoleRuntime: @unchecked Sendable {
-    // Diagnostic control only: also extend secondary pacing suppression.
-    // Normal launches extend primary suppression without extending worker boosts.
-    private let unpacedPendingLaunches = ProcessInfo.processInfo.environment[
-        "PINECONE_EXPERIMENTAL_UNPACED_LAUNCH"
-    ] == "1"
     private static let networkPumpRunSliceSteps = 2_000
     private static let bootChunkRunSliceSteps = 40_000
     private static let interactiveChunkRunSliceSteps = 1_000_000
@@ -1059,29 +1320,23 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
     private static let maximumPendingInputBytes = 64 * 1024
     private static let maximumPendingTouchEvents = 256
     private static let maximumPendingKeyboardEvents = 4_096
-    private static var virtualCPUCount: Int {
-        let requested = ProcessInfo.processInfo.environment["PINECONE_VCPU_COUNT"]
-            .flatMap(Int.init)
-        return min(max(requested ?? 2, 1), 8)
-    }
-    private static var parallelVCPUExecutionEnabled: Bool {
-        guard let configured = ProcessInfo.processInfo.environment[
-            "PINECONE_EXPERIMENTAL_PARALLEL_VCPU"
-        ] else {
-            return true
-        }
-        return configured == "1"
+    private static func virtualCPUCount(for profile: LinuxGuestProfile) -> Int {
+        let environment = ProcessInfo.processInfo.environment
+        let requested = environment["PINECONE_VCPU_COUNT"].flatMap(Int.init)
+        return min(max(requested ?? profile.recommendedVirtualCPUCount, 1), 8)
     }
 #if targetEnvironment(simulator)
     private static let defaultGuestMemoryMiB = 1024
+    private static let maximumGuestMemoryMiB = 2048
 #else
     private static let defaultGuestMemoryMiB = 384
+    private static let maximumGuestMemoryMiB = 1024
 #endif
 
-    private static var guestMemorySize: Int {
+    private static func guestMemorySize() -> Int {
         let requestedMiB = ProcessInfo.processInfo.environment["PINECONE_GUEST_MEMORY_MB"]
             .flatMap(Int.init)
-        let memoryMiB = min(max(requestedMiB ?? defaultGuestMemoryMiB, 128), 1_024)
+        let memoryMiB = min(max(requestedMiB ?? defaultGuestMemoryMiB, 128), maximumGuestMemoryMiB)
         return memoryMiB * 1024 * 1024
     }
 
@@ -1095,10 +1350,7 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
     private let hostWakeSignal: HostWakeSignal
     private let inputPreemptionSignal: HostPreemptionSignal
     private let displayCommitSignal: DisplayCommitSignal
-    private let performanceTimeline = VMPerformanceTimeline(attributionEnabled:
-        ProcessInfo.processInfo.environment["PINECONE_INTERACTION_TRACE"] == "1")
-    private let schedulingDiagnosticsEnabled =
-        ProcessInfo.processInfo.environment["PINECONE_INTERACTION_TRACE"] == "1"
+    private let performanceTimeline = VMPerformanceTimeline()
     private let uartOutputBuffer: LockedByteBuffer
     private let onUART: @Sendable ([UInt8]) -> Void
     private let lock = NSLock()
@@ -1138,6 +1390,8 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
 
     private var executionProfile = ExecutionProfile.normal
     private var touchDeliverySlicePending = false
+    private let metricsQueue = DispatchQueue(label: "me.gmoran.pinecone.metrics", qos: .utility)
+    private var metricsPending = false
     private var wrotePresentedFrameMetrics = false
     private var shellPromptSeen = false
     private var lastRunSliceObservedWFI = false
@@ -1148,50 +1402,35 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
     private var guestTraceDecoder = GuestGraphicsTraceDecoder()
     private var guestControlConsoleFilter = GuestControlConsoleFilter()
     private var latestHotPCProfile: [[String: String]] = []
-    private var captureHotPCProfile = false
+    private var cacheSavePending = false
+    private var hotPCResetPending = false
     private var uartPromptTail = ""
 #if targetEnvironment(simulator)
     private var lastFramebufferDumpNanoseconds: UInt64 = 0
-    private var postReadyActionsScheduled = false
 #endif
 
     init(
         artifacts: LinuxBootArtifacts,
         diskPersistenceURL: URL?,
+        bootArguments: String,
         onUART: @escaping @Sendable ([UInt8]) -> Void
     ) throws {
+        let profile = LinuxGuestProfile.generic
         let uartOutputBuffer = LockedByteBuffer()
         let fileBackedStorage = try diskPersistenceURL.map(FileBackedVirtIOBlockStorage.init(url:))
+        let virtualCPUCount = Self.virtualCPUCount(for: profile)
         let diskByteCount = fileBackedStorage?.count ?? artifacts.diskImage?.count ?? 0
         let machine = try MachineFactory.makeResearchMachine(
-            memorySize: Self.guestMemorySize,
+            memorySize: Self.guestMemorySize(),
             blockStorageSize: max(1024 * 1024, diskByteCount),
             blockStorage: fileBackedStorage,
-            virtualCPUCount: Self.virtualCPUCount,
-            parallelVCPUExecution:
-                Self.virtualCPUCount > 1 && Self.parallelVCPUExecutionEnabled,
+            virtualCPUCount: virtualCPUCount,
+            parallelCounterTicksPerHostSecond:
+                profile.recommendedCounterTicksPerHostSecond,
+            parallelActiveCounterTicksPerHostSecond:
+                profile.recommendedSMPActiveCounterTicksPerHostSecond,
+            virtioTransport: .mmio,
             publishedDevices: diskByteCount == 0 ? .linuxConsole : .full
-        )
-        let environment = ProcessInfo.processInfo.environment
-        let hotPCProfilingEnabled = environment["PINECONE_HOT_PC_PROFILE"] == "1" ||
-            environment["PINECONE_SIMULATOR_HOT_PC_PROFILE"] == "1"
-        captureHotPCProfile = hotPCProfilingEnabled
-        let detailedMemoryStatisticsEnabled =
-            environment["PINECONE_DETAILED_MEMORY_STATS"] == "1"
-        if let softwareBackend = machine.vm.backend as? SoftwareARM64Backend {
-            softwareBackend.setNativeHotPCProfilingEnabled(hotPCProfilingEnabled)
-            softwareBackend.setNativeDetailedMemoryStatisticsEnabled(
-                detailedMemoryStatisticsEnabled
-            )
-            softwareBackend.setNativeDirectBulkMappingEnabled(
-                environment["PINECONE_DIAGNOSTIC_DISABLE_BULK_MAPPING"] != "1"
-            )
-        }
-        machine.parallelVCPUCluster?.setNativeDirectBulkMappingEnabled(
-            environment["PINECONE_DIAGNOSTIC_DISABLE_BULK_MAPPING"] != "1"
-        )
-        machine.parallelVCPUCluster?.setNativeDetailedMemoryStatisticsEnabled(
-            detailedMemoryStatisticsEnabled
         )
         let networkBridge = LinkLocalVirtIONetworkBackend()
         let graphicsAccelerator = PineconeMetalGraphicsAccelerator()
@@ -1211,16 +1450,12 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             displayCommitSignal?.note(generation: generation)
             hostWakeSignal?.signal()
         }
-        let adapter = LinuxDirectBootAdapter(
+        let result = try LinuxDirectBootAdapter(
             artifacts: artifacts,
-            profile: .generic,
-            bootArguments: linuxConsoleBootArguments()
-        )
-        let result = try adapter.loadWithResult(into: machine.vm)
+            profile: profile,
+            bootArguments: bootArguments
+        ).loadWithResult(into: machine.vm)
         machine.vm.memory.beginConcurrentExecution()
-        if environment["PINECONE_DIAGNOSTIC_SYNCHRONIZE_ALL_RAM"] == "1" {
-            machine.vm.memory.requireFullySynchronizedConcurrentAccess()
-        }
 
         machine.vm.timerCyclesPerInstruction = 1
         machine.vm.wallClockRunBudgetNanoseconds =
@@ -1228,7 +1463,6 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         machine.vm.nativeCheckpointBlockInterval = 4_096
         machine.vm.hostPreemptionGenerationProvider = inputPreemptionSignal.makeGenerationProvider()
         if let backend = machine.vm.backend as? SoftwareARM64Backend {
-            backend.enableBasicBlockExecution = true
             backend.fallbackInterpreterPolicy = .nativeOnly
         }
         machine.parallelVCPUCluster?.configureExecution(
@@ -1264,12 +1498,22 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         stopExecution()
     }
 
+    func requestCacheSave() {
+        lock.lock()
+        cacheSavePending = true
+        lock.unlock()
+        machine.parallelVCPUCluster?.requestSecondaryCacheSave()
+        hostWakeSignal.signal()
+    }
+
     func stopExecution() {
         lock.lock()
+        guard !stopRequested else { lock.unlock(); return }
         stopRequested = true
         applicationExecutionPolicy.cancelAll()
         lock.unlock()
         machine.parallelVCPUCluster?.stop()
+        (machine.vm.backend as? SoftwareARM64Backend)?.saveACECache()
     }
 
     var pc: UInt64 {
@@ -1418,35 +1662,32 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         // point must invalidate even a not-yet-registered pacing wait.
         let generation = hostWakeSignal.currentGeneration
         let now = DispatchTime.now().uptimeNanoseconds
-        let launchPacing = applicationExecutionPolicy.pacingSuppression(at: now)
+        let awaitingFrame = applicationExecutionPolicy.isAwaitingPresentation(at: now)
         let shouldPace = shellPromptSeen && displayContentVisible &&
             !lastRunSliceObservedWFI &&
             pendingInputReadIndex >= pendingInput.count &&
             pendingTouches.isEmpty && pendingKeyboardEvents.isEmpty &&
             !isTouchLatencySensitiveLocked(now: now)
         lock.unlock()
-        let pacingEligible = shouldPace && !networkBridge.hasPendingAsynchronousTraffic
-        let suppressSecondary = unpacedPendingLaunches
-            ? launchPacing.primary : launchPacing.secondary
-        machine.parallelVCPUCluster?.setContinuousExecutionPacing(
-            enabled: pacingEligible && !suppressSecondary
-        )
-        return pacingEligible && !launchPacing.primary ? generation : nil
+        let shouldWait = shouldPace && !awaitingFrame && !networkBridge.hasPendingAsynchronousTraffic
+        machine.parallelVCPUCluster?.setContinuousExecutionPacing(enabled: shouldWait)
+        return shouldWait ? generation : nil
     }
 
     func waitForContinuousExecutionPacing(
         after generation: UInt64, timeoutNanoseconds: UInt64
     ) async {
-        guard schedulingDiagnosticsEnabled else {
-            await hostWakeSignal.wait(after: generation, timeoutNanoseconds: timeoutNanoseconds)
-            return
-        }
+        // A timer on a runnable vCPU is sampled by the interpreter. No
+        // separate host thread will wake this task when that timer expires.
+        let delay = machine.parallelVCPUCluster == nil ? timeoutNanoseconds :
+            min(timeoutNanoseconds, machine.vm.hostTimerWaitNanoseconds ?? timeoutNanoseconds)
+        guard delay > 0 else { return }
         let started = DispatchTime.now().uptimeNanoseconds
-        await hostWakeSignal.wait(after: generation, timeoutNanoseconds: timeoutNanoseconds)
+        await hostWakeSignal.wait(after: generation, timeoutNanoseconds: delay)
         let elapsed = DispatchTime.now().uptimeNanoseconds &- started
         let generationChanged = hostWakeSignal.currentGeneration != generation
         recordPrimaryPacingWait(
-            requested: timeoutNanoseconds, elapsed: elapsed, generationChanged: generationChanged
+            requested: delay, elapsed: elapsed, generationChanged: generationChanged
         )
     }
 
@@ -1478,10 +1719,10 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             result = pendingInputSteps
         } else if isApplicationLaunchLatencySensitiveLocked(now: now) {
             result = pendingInputSteps
-        } else if shellPromptSeen && lastRunSliceObservedWFI &&
+        } else if (shellPromptSeen || interactiveWorkloadReady) && lastRunSliceObservedWFI &&
                     !networkBridge.hasPendingAsynchronousTraffic {
             result = idleSteps
-        } else if shellPromptSeen {
+        } else if shellPromptSeen || interactiveWorkloadReady {
             result = interactiveSteps
         } else {
             result = bootSteps
@@ -1492,10 +1733,19 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
 
     func runSlice(maxSteps: Int) throws -> RunResult {
         try machine.parallelVCPUCluster?.checkForFailure()
+        // Only the runner may access live interpreter state between slices.
+        lock.lock()
+        let saveCache = cacheSavePending
+        let resetProfile = hotPCResetPending
+        cacheSavePending = false
+        hotPCResetPending = false
+        lock.unlock()
+        if saveCache { (machine.vm.backend as? SoftwareARM64Backend)?.saveACECache() }
+        if resetProfile { (machine.vm.backend as? SoftwareARM64Backend)?.resetNativeHotPCProfile() }
         let initialWaitForInterruptCount = machine.vm.waitForInterruptCount
         defer {
             lock.lock()
-            lastRunSliceObservedWFI = machine.vm.virtualCPUCount > 1
+            lastRunSliceObservedWFI = machine.vm.virtualCPUCount > 1 || machine.vm.hostCounterTicksPerSecond != nil
                 ? machine.vm.activeVirtualCPUIsWaitingForInterrupt
                 : machine.vm.waitForInterruptCount != initialWaitForInterruptCount
             lock.unlock()
@@ -1507,15 +1757,10 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         }
         let touches = drainTouches()
         if !touches.isEmpty {
-#if targetEnvironment(simulator)
-            if touches.contains(where: \.isDown),
-               ProcessInfo.processInfo.environment[
-                   "PINECONE_SIMULATOR_RESET_HOT_PC_ON_TOUCH"
-               ] == "1" {
+            if touches.contains(where: { $0.phase == .down }) {
                 (machine.vm.backend as? SoftwareARM64Backend)?
                     .resetNativeHotPCProfile()
             }
-#endif
             let injectionTime = DispatchTime.now().uptimeNanoseconds
             let baselineGeneration = machine.virtioDisplay.displayGeneration ?? 0
             lock.lock()
@@ -1629,7 +1874,8 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         lock.lock()
         let generation = hostWakeSignal.currentGeneration
         let now = DispatchTime.now().uptimeNanoseconds
-        let shouldIdle = shellPromptSeen &&
+        let parallel = machine.parallelVCPUCluster != nil
+        let shouldIdle = (parallel || shellPromptSeen || interactiveWorkloadReady) &&
             lastRunSliceObservedWFI &&
             pendingInputReadIndex >= pendingInput.count &&
             pendingTouches.isEmpty &&
@@ -1637,35 +1883,38 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             !isTouchLatencySensitiveLocked(now: now)
         lock.unlock()
 
-        guard shouldIdle,
-              !networkBridge.hasPendingAsynchronousTraffic,
-              !machine.vm.hasPendingInterruptForAnyVirtualCPU else {
+        guard shouldIdle, !networkBridge.hasPendingAsynchronousTraffic else { return nil }
+        // Independent workers service their own interrupts. Cooperative
+        // execution still needs the host task to service every guest CPU.
+        if parallel {
+            guard machine.vm.interruptController.peekPending(targetVCPU: 0) == nil else { return nil }
+        } else if machine.vm.hasPendingInterruptForAnyVirtualCPU {
             return nil
         }
         return generation
     }
 
     func waitForHostActivity(after generation: UInt64) async {
-        let timerWait = machine.vm.hostTimerWaitNanoseconds ??
-            Self.maximumIdleTimerWaitNanoseconds
+        // During boot a secondary can make progress on the serial console
+        // without raising an interrupt on the primary.
+        let maximumWait = lock.withLock {
+            machine.parallelVCPUCluster != nil && !shellPromptSeen && !interactiveWorkloadReady
+                ? Self.normalWallClockRunBudgetNanoseconds : Self.maximumIdleTimerWaitNanoseconds
+        }
+        let timerWait = machine.vm.hostTimerWaitNanoseconds ?? maximumWait
         await hostWakeSignal.wait(
             after: generation,
-            timeoutNanoseconds: min(
-                timerWait,
-                Self.maximumIdleTimerWaitNanoseconds
-            )
+            timeoutNanoseconds: min(timerWait, maximumWait)
         )
     }
 
     func traceTail() -> String? {
-        guard let last = machine.vm.instructionTrace.last else {
-            return nil
-        }
-        return "\(last.decode) 0x\(String(last.instruction, radix: 16)) at \(Self.hex(last.pc))"
+        guard let last = machine.vm.exceptionTrace.last else { return nil }
+        return "\(last.source.rawValue) return=\(Self.hex(last.returnAddress)) pc=\(Self.hex(pc))"
     }
 
     func persistDiskImageIfNeeded() throws {
-        guard let diskPersistenceURL else {
+        guard diskPersistenceURL != nil else {
             return
         }
 
@@ -1678,20 +1927,13 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         persistenceLock.unlock()
 
         do {
-            try writeDiskImage(to: diskPersistenceURL)
+            try machine.virtioBlock.flushStorage()
         } catch {
             persistenceLock.lock()
             diskPersistenceCompleted = false
             persistenceLock.unlock()
             throw error
         }
-    }
-
-    private func writeDiskImage(to destinationURL: URL) throws {
-        guard destinationURL == diskPersistenceURL else {
-            throw VMError.deviceError("persistent rootfs destination changed while the VM was running")
-        }
-        try machine.virtioBlock.flushStorage()
     }
 
     func executionCounters() -> (native: Int, fallback: Int) {
@@ -1756,25 +1998,26 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             let prefetch = " pf\(snapshot.nativeBatchPrefetchLimit)=\(snapshot.nativeBatchPrefetchHits)/\(snapshot.nativeBatchPrefetchedBlocks)"
             let unusedPrefetch = " pfu=\(snapshot.nativeBatchPrefetchUnused)"
             let decodeWindow = " dw=\(snapshot.nativeDecodeWindowHits)/\(snapshot.nativeDecodeWindowMisses)"
+            let ace = snapshot.ace.map {
+                " ace=\($0.blockVisits)/\($0.plannedBlocks)/\($0.tokenDispatches)/\($0.fusedSteps)"
+            } ?? ""
             trace = superblocks + directLinks + instructionTLB + dataTLB + blockCache +
-                prefetch + unusedPrefetch + decodeWindow
+                prefetch + unusedPrefetch + decodeWindow + ace
         } else {
             trace = ""
         }
         let unsupported = snapshot?.unsupportedInstructions.first.map {
             " unsupported=0x\(String($0.instruction, radix: 16))/\($0.count)"
         } ?? ""
-        let hotSamples = softwareBackend?.nativeHotPCSnapshot(limit: captureHotPCProfile ? 32 : 3) ?? []
-        if captureHotPCProfile {
-            let entries = hotSamples.map { entry in
-                ["vcpu": "0", "pc": Self.hex(entry.pc), "samples": String(entry.samples),
-                 "lr": Self.hex(entry.linkRegister),
-                 "instructions": entry.instructions.map { String(format: "%08x", $0) }.joined(separator: " ")]
-            }
-            lock.lock()
-            latestHotPCProfile = entries
-            lock.unlock()
+        let hotSamples = softwareBackend?.nativeHotPCSnapshot(limit: 32) ?? []
+        let entries = hotSamples.map { entry in
+            ["vcpu": "0", "pc": Self.hex(entry.pc), "samples": String(entry.samples),
+             "lr": Self.hex(entry.linkRegister),
+             "instructions": entry.instructions.map { String(format: "%08x", $0) }.joined(separator: " ")]
         }
+        lock.lock()
+        latestHotPCProfile = entries
+        lock.unlock()
         let hotPCs = hotSamples.prefix(3).map {
                 let words = $0.instructions
                     .map { String(format: "%08x", $0) }
@@ -1796,75 +2039,63 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         let touch = touchPipelineDiagnostics()
         let interruptDiagnostics: String
 #if targetEnvironment(simulator)
-        if ProcessInfo.processInfo.environment["PINECONE_SIMULATOR_DUMP_PERFORMANCE"] == "1" {
-            let controller = machine.vm.interruptController
-            let diagnostics = controller.diagnostics()
-            let pending = diagnostics.pendingLines.contains(33) ? 1 : 0
-            let active = diagnostics.activeLines.contains(33) ? 1 : 0
-            let enabled = diagnostics.enabledLines.contains(33) ? 1 : 0
-            interruptDiagnostics =
-                " uart=rx\(machine.uart.receiveFIFOCount)" +
-                "/raw\(String(machine.uart.rawInterruptStatusValue, radix: 16))" +
-                "/mask\(String(machine.uart.interruptMaskValue, radix: 16))" +
-                "/t\(String(controller.targetMask(line: 33), radix: 16))" +
-                "/p\(pending)/a\(active)/e\(enabled)"
-        } else {
-            interruptDiagnostics = ""
-        }
+        let controller = machine.vm.interruptController
+        let diagnostics = controller.diagnostics()
+        let pending = diagnostics.pendingLines.contains(33) ? 1 : 0
+        let active = diagnostics.activeLines.contains(33) ? 1 : 0
+        let enabled = diagnostics.enabledLines.contains(33) ? 1 : 0
+        interruptDiagnostics =
+            " uart=rx\(machine.uart.receiveFIFOCount)" +
+            "/raw\(String(machine.uart.rawInterruptStatusValue, radix: 16))" +
+            "/mask\(String(machine.uart.interruptMaskValue, radix: 16))" +
+            "/t\(String(controller.targetMask(line: 33), radix: 16))" +
+            "/p\(pending)/a\(active)/e\(enabled)"
 #else
         interruptDiagnostics = ""
 #endif
         let translationDiagnostics: String
 #if targetEnvironment(simulator)
-        if ProcessInfo.processInfo.environment["PINECONE_SIMULATOR_DUMP_PERFORMANCE"] == "1" {
-            let tcr = machine.vm.systemRegisters.rawValue(for: ARM64SystemRegister.tcrEL1)
-            let ttbr0 = machine.vm.systemRegisters.rawValue(for: ARM64SystemRegister.ttbr0EL1)
-            let ttbr1 = machine.vm.systemRegisters.rawValue(for: ARM64SystemRegister.ttbr1EL1)
-            let firstTranslationFault = machine.vm.exceptionTrace.first {
-                $0.source == .translationFault
-            }
-            let firstFaultDiagnostics: String
-            if let firstTranslationFault {
-                let address = firstTranslationFault.faultAddress.map(Self.hex) ?? "none"
-                let status = firstTranslationFault.faultStatusCode
-                    .map { String($0.rawValue) } ?? "none"
-                firstFaultDiagnostics =
-                    " first-fault=\(address)/\(status)" +
-                    "@\(Self.hex(firstTranslationFault.returnAddress))"
-            } else {
-                firstFaultDiagnostics = " first-fault=none"
-            }
-            if let fault = machine.vm.lastException {
-                let faultAddress = fault.faultAddress.map(Self.hex) ?? "none"
-                let status = fault.faultStatusCode.map { String($0.rawValue) } ?? "none"
-                translationDiagnostics =
-                    " tcr=\(Self.hex(tcr)) ttbr0=\(Self.hex(ttbr0))" +
-                    " ttbr1=\(Self.hex(ttbr1)) exception=\(fault.source.rawValue)" +
-                    " ec=\(fault.exceptionClass.rawValue) iss=\(Self.hex(fault.iss))" +
-                    " far=\(faultAddress) fault-status=\(status)" +
-                    " return=\(Self.hex(fault.returnAddress))\(firstFaultDiagnostics)"
-            } else {
-                translationDiagnostics =
-                    " tcr=\(Self.hex(tcr)) ttbr0=\(Self.hex(ttbr0))" +
-                    " ttbr1=\(Self.hex(ttbr1)) exception=none\(firstFaultDiagnostics)"
-            }
+        let tcr = machine.vm.systemRegisters.rawValue(for: ARM64SystemRegister.tcrEL1)
+        let ttbr0 = machine.vm.systemRegisters.rawValue(for: ARM64SystemRegister.ttbr0EL1)
+        let ttbr1 = machine.vm.systemRegisters.rawValue(for: ARM64SystemRegister.ttbr1EL1)
+        let firstTranslationFault = machine.vm.exceptionTrace.first {
+            $0.source == .translationFault
+        }
+        let firstFaultDiagnostics: String
+        if let firstTranslationFault {
+            let address = firstTranslationFault.faultAddress.map(Self.hex) ?? "none"
+            let status = firstTranslationFault.faultStatusCode
+                .map { String($0.rawValue) } ?? "none"
+            firstFaultDiagnostics =
+                " first-fault=\(address)/\(status)" +
+                "@\(Self.hex(firstTranslationFault.returnAddress))"
         } else {
-            translationDiagnostics = ""
+            firstFaultDiagnostics = " first-fault=none"
+        }
+        if let fault = machine.vm.lastException {
+            let faultAddress = fault.faultAddress.map(Self.hex) ?? "none"
+            let status = fault.faultStatusCode.map { String($0.rawValue) } ?? "none"
+            translationDiagnostics =
+                " tcr=\(Self.hex(tcr)) ttbr0=\(Self.hex(ttbr0))" +
+                " ttbr1=\(Self.hex(ttbr1)) exception=\(fault.source.rawValue)" +
+                " ec=\(fault.exceptionClass.rawValue) iss=\(Self.hex(fault.iss))" +
+                " far=\(faultAddress) fault-status=\(status)" +
+                " return=\(Self.hex(fault.returnAddress))\(firstFaultDiagnostics)"
+        } else {
+            translationDiagnostics =
+                " tcr=\(Self.hex(tcr)) ttbr0=\(Self.hex(ttbr0))" +
+                " ttbr1=\(Self.hex(ttbr1)) exception=none\(firstFaultDiagnostics)"
         }
 #else
         translationDiagnostics = ""
 #endif
         let virtualCPUDetails: String
 #if targetEnvironment(simulator)
-        if ProcessInfo.processInfo.environment["PINECONE_SIMULATOR_DUMP_PERFORMANCE"] == "1" {
-            virtualCPUDetails = machine.vm.virtualCPUStates.map { state in
-                let lifecycle = String(state.lifecycle.rawValue.prefix(1))
-                return "\(state.id):\(lifecycle)@\(Self.hex(state.cpu.pc))" +
-                    "/sp\(Self.hex(state.cpu.sp))/el\(state.cpu.currentExceptionLevel)"
-            }.joined(separator: ",")
-        } else {
-            virtualCPUDetails = ""
-        }
+        virtualCPUDetails = machine.vm.virtualCPUStates.map { state in
+            let lifecycle = String(state.lifecycle.rawValue.prefix(1))
+            return "\(state.id):\(lifecycle)@\(Self.hex(state.cpu.pc))" +
+                "/sp\(Self.hex(state.cpu.sp))/el\(state.cpu.currentExceptionLevel)"
+        }.joined(separator: ",")
 #else
         virtualCPUDetails = ""
 #endif
@@ -1915,7 +2146,7 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         }
         noteVisibleDisplayContent(metadata: metadata)
 #if targetEnvironment(simulator)
-        dumpFramebufferForDiagnosticsIfRequested()
+        dumpFramebufferForDiagnostics()
 #endif
         return metadata
     }
@@ -1980,10 +2211,8 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         let shouldWriteMetrics = !wrotePresentedFrameMetrics
         wrotePresentedFrameMetrics = true
         lock.unlock()
-        if shouldWriteMetrics {
-            writePerformanceMetricsIfRequested()
-        } else if recordedInteraction {
-            writePerformanceMetricsIfRequested()
+        if shouldWriteMetrics || recordedInteraction {
+            writePerformanceMetrics()
         }
     }
 
@@ -1992,12 +2221,10 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             .interactiveWorkloadStarted,
             execution: executionMilestoneSnapshot()
         )
-#if targetEnvironment(simulator)
-        if ProcessInfo.processInfo.environment["PINECONE_SIMULATOR_HOT_PC_PROFILE"] == "1" {
-            (machine.vm.backend as? SoftwareARM64Backend)?.resetNativeHotPCProfile()
-        }
-#endif
-        writePerformanceMetricsIfRequested()
+        lock.lock()
+        hotPCResetPending = true
+        lock.unlock()
+        writePerformanceMetrics()
     }
 
     private func noteVisibleDisplayContent(metadata: VirtualFramebufferFrameMetadata) {
@@ -2070,15 +2297,12 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             .firstVisibleFrame,
             execution: executionMilestoneSnapshot()
         ) {
-            writePerformanceMetricsIfRequested()
+            writePerformanceMetrics()
         }
     }
 
 #if targetEnvironment(simulator)
-    private func dumpFramebufferForDiagnosticsIfRequested() {
-        guard ProcessInfo.processInfo.environment["PINECONE_SIMULATOR_DUMP_FRAMEBUFFER"] == "1" else {
-            return
-        }
+    private func dumpFramebufferForDiagnostics() {
         let now = DispatchTime.now().uptimeNanoseconds
         guard lastFramebufferDumpNanoseconds == 0 || now - lastFramebufferDumpNanoseconds >= 2_000_000_000 else {
             return
@@ -2249,13 +2473,11 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         let dropped = droppedTouchEventCount
         // Cumulative host wall-clock waits, not CPU time or per-input attribution.
         // A changed generation is an observation, not proof of the wake cause.
-        let pacing = schedulingDiagnosticsEnabled
-            ? " primaryPacingWaits=\(primaryPacingWaitCount)" +
-                " requestedNs=\(primaryPacingRequestedNanoseconds)" +
-                " elapsedNs=\(primaryPacingElapsedNanoseconds)" +
-                " maxNs=\(primaryPacingMaximumNanoseconds)" +
-                " generationChanged=\(primaryPacingGenerationChanges)"
-            : ""
+        let pacing = " primaryPacingWaits=\(primaryPacingWaitCount)" +
+            " requestedNs=\(primaryPacingRequestedNanoseconds)" +
+            " elapsedNs=\(primaryPacingElapsedNanoseconds)" +
+            " maxNs=\(primaryPacingMaximumNanoseconds)" +
+            " generationChanged=\(primaryPacingGenerationChanges)"
         lock.unlock()
         guard queued > 0 else {
             return ""
@@ -2301,7 +2523,9 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
     }
 
     private func recordShellPromptIfNeeded(_ bytes: [UInt8]) {
-        var schedulePostReadyActions = false
+#if targetEnvironment(simulator)
+        var applicationCommand: String?
+#endif
         lock.lock()
         let guestRecords = guestTraceDecoder.appendRecords(bytes)
         uartPromptTail += String(decoding: bytes, as: UTF8.self)
@@ -2312,7 +2536,7 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             uartPromptTail.contains("arm64viz-root:~#") ||
                 uartPromptTail.contains("arm64viz-root #")
         )
-        let foundWorkloadReady = uartPromptTail.contains("Phosh ready after")
+        let foundWorkloadReady = !interactiveWorkloadReady && uartPromptTail.contains("Phosh ready after")
         if foundPrompt {
             shellPromptSeen = true
             displayContentVisible = false
@@ -2321,15 +2545,7 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         if foundWorkloadReady {
             interactiveWorkloadReady = true
 #if targetEnvironment(simulator)
-            let environment = ProcessInfo.processInfo.environment
-            if !postReadyActionsScheduled && (
-                environment["PINECONE_SIMULATOR_AUTO_UNLOCK"] == "1" ||
-                !(environment["PINECONE_SIMULATOR_POST_READY_COMMAND"] ?? "")
-                    .isEmpty
-            ) {
-                postReadyActionsScheduled = true
-                schedulePostReadyActions = true
-            }
+            applicationCommand = MobileOSHostModel.simulatorApplicationCommand
 #endif
         }
         lock.unlock()
@@ -2348,95 +2564,98 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             if effect == .requested {
                 if performanceTimeline.mark(.applicationLaunchRequested,
                     execution: executionMilestoneSnapshot()) {
-#if targetEnvironment(simulator)
-                    if captureHotPCProfile {
-                        (machine.vm.backend as? SoftwareARM64Backend)?.resetNativeHotPCProfile()
-                    }
-#endif
+                    (machine.vm.backend as? SoftwareARM64Backend)?.resetNativeHotPCProfile()
                 }
             } else if effect == .presented {
                 _ = performanceTimeline.mark(.applicationSurfacePresented,
                     execution: executionMilestoneSnapshot())
             }
         }
-        if !guestRecords.isEmpty { writePerformanceMetricsIfRequested() }
+        if !guestRecords.isEmpty { writePerformanceMetrics() }
         if foundPrompt, performanceTimeline.mark(
             .shellPrompt,
             execution: executionMilestoneSnapshot()
         ) {
-            writePerformanceMetricsIfRequested()
+            writePerformanceMetrics()
         }
         if foundWorkloadReady, performanceTimeline.mark(
             .interactiveWorkloadReady,
             execution: executionMilestoneSnapshot()
         ) {
-            writePerformanceMetricsIfRequested()
+            requestCacheSave()
+            writePerformanceMetrics()
         }
 #if targetEnvironment(simulator)
-        if schedulePostReadyActions {
-            scheduleSimulatorPostReadyActions()
-        }
+        if let applicationCommand { scheduleSimulatorApplication(applicationCommand) }
 #endif
     }
 
 #if targetEnvironment(simulator)
-    private func scheduleSimulatorPostReadyActions() {
+    /// Scripted launches use the ordinary Phosh swipe before the command.
+    private func scheduleSimulatorApplication(_ command: String) {
         let environment = ProcessInfo.processInfo.environment
-        let shouldUnlock = environment["PINECONE_SIMULATOR_AUTO_UNLOCK"] == "1"
-        let postReadyCommand = environment[
-            "PINECONE_SIMULATOR_POST_READY_COMMAND"
-        ].flatMap { $0.isEmpty ? nil : $0 }
         let configuredDelayMilliseconds = environment[
             "PINECONE_SIMULATOR_POST_READY_DELAY_MS"
         ].flatMap { UInt32($0) }
-        let commandDelayMilliseconds = configuredDelayMilliseconds ??
-            (shouldUnlock ? 2_000 : 0)
+        let commandDelayMilliseconds = configuredDelayMilliseconds ?? 2_000
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            if shouldUnlock {
-                let deadline = DispatchTime.now().uptimeNanoseconds + 60_000_000_000
-                var visible = false
-                repeat {
-                    self.lock.lock()
-                    visible = self.displayContentVisible
-                    let stopped = self.stopRequested
-                    self.lock.unlock()
-                    if stopped { return }
-                    if !visible { usleep(100_000) }
-                } while !visible && DispatchTime.now().uptimeNanoseconds < deadline
-                guard visible else { return }
-                usleep(500_000)
-                let x: UInt32 = 240
-                let startY: UInt32 = 940
-                let endY: UInt32 = 64
-                let moveCount: UInt32 = 18
-                self.queueTouch(TouchEvent(x: x, y: startY, isDown: true))
-                for move in 1...moveCount {
-                    usleep(100_000)
-                    let distance = UInt64(startY - endY) * UInt64(move)
-                    let y = startY - UInt32(distance / UInt64(moveCount))
-                    self.queueTouch(TouchEvent(x: x, y: y, isDown: true))
-                }
+            let deadline = DispatchTime.now().uptimeNanoseconds + 60_000_000_000
+            var visible = false
+            repeat {
+                self.lock.lock()
+                visible = self.displayContentVisible
+                let stopped = self.stopRequested
+                self.lock.unlock()
+                if stopped { return }
+                if !visible { usleep(100_000) }
+            } while !visible && DispatchTime.now().uptimeNanoseconds < deadline
+            guard visible else { return }
+            usleep(500_000)
+            let x: UInt32 = 240
+            let startY: UInt32 = 940
+            let endY: UInt32 = 64
+            let moveCount: UInt32 = 18
+            self.queueTouch(TouchEvent(x: x, y: startY, isDown: true))
+            for move in 1...moveCount {
                 usleep(100_000)
-                self.queueTouch(TouchEvent(x: x, y: endY, isDown: false))
+                let distance = UInt64(startY - endY) * UInt64(move)
+                let y = startY - UInt32(distance / UInt64(moveCount))
+                self.queueTouch(TouchEvent(x: x, y: y, isDown: true))
             }
-            guard let postReadyCommand else { return }
+            usleep(100_000)
+            self.queueTouch(TouchEvent(x: x, y: endY, isDown: false))
             if commandDelayMilliseconds > 0 {
                 Thread.sleep(
                     forTimeInterval: Double(commandDelayMilliseconds) / 1_000
                 )
             }
-            self.queueInput(Array((postReadyCommand + "\n").utf8))
+            self.queueInput(Array((command + "\n").utf8))
         }
     }
 #endif
 
-    private func writePerformanceMetricsIfRequested() {
-        let environment = ProcessInfo.processInfo.environment
-        guard environment["PINECONE_WRITE_PERFORMANCE_METRICS"] == "1" ||
-                environment["PINECONE_SIMULATOR_WRITE_PERFORMANCE_METRICS"] == "1",
-        let cacheDirectory = FileManager.default.urls(
+    // Coalesce guest trace bursts. Keep JSON encoding and disk writes off
+    // the interpreter and display threads.
+    private func writePerformanceMetrics() {
+        lock.lock()
+        let scheduled = metricsPending
+        metricsPending = true
+        lock.unlock()
+        guard !scheduled else { return }
+        metricsQueue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.metricsPending = false
+            let stopped = self.stopRequested
+            self.lock.unlock()
+            if !stopped { self.persistPerformanceMetrics() }
+        }
+    }
+
+    private func persistPerformanceMetrics() {
+        guard let cacheDirectory = FileManager.default.urls(
             for: .cachesDirectory,
             in: .userDomainMask
         ).first,
@@ -2449,16 +2668,7 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             "virtioGPU": machine.virtioDisplay.displayPerformanceCounters,
             "metal": graphicsAccelerator?.performanceCounters ?? [:],
         ]
-        report["threadedPrototypePrimary"] =
-            (machine.vm.backend as? SoftwareARM64Backend)?.nativeThreadedPrototypeStatistics
-        report["assemblyExecutorPrimary"] =
-            (machine.vm.backend as? SoftwareARM64Backend)?.nativeAssemblyStatistics
-        report["assemblyExecutorSecondaryByVCPU"] =
-            machine.parallelVCPUCluster?.secondaryAssemblyStatistics ?? [:]
-        report["assemblyCachePrimary"] =
-            (machine.vm.backend as? SoftwareARM64Backend)?.nativeAssemblyCacheDiagnostics
-        report["assemblyCacheSecondaryByVCPU"] =
-            machine.parallelVCPUCluster?.secondaryAssemblyCacheDiagnostics ?? [:]
+        report["counterTicksPerHostSecond"] = machine.vm.hostCounterTicksPerSecond
         lock.lock()
         report["hotPCs"] = latestHotPCProfile
         lock.unlock()

@@ -89,8 +89,8 @@ launch windows and distinct overlapping-presentation matching, remain intact.
 
 ## Diagnostics
 
-With `PINECONE_INTERACTION_TRACE=1` and existing performance reporting enabled
-(for example `PINECONE_DUMP_PERFORMANCE=1`), the host touch summary now includes:
+The host collects touch and pacing diagnostics automatically. The summary
+includes the following counters.
 
 `primaryPacingWaits`, `requestedNs`, `elapsedNs`, `maxNs`, `generationChanged`.
 

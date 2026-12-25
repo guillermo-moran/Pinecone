@@ -1,5 +1,7 @@
 # Phase 1: Validation, Accounting, and Chain Boundaries
 
+> Historical performance evidence. Backend names, flags, and source paths in this report describe a removed experimental implementation. Current execution uses the full-system C interpreter or the native-kernel Kernarium interpreter.
+
 ## Scope and Evidence Status
 
 Analysis only, against the existing dirty worktree at HEAD

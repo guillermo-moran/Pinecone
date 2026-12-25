@@ -1,3 +1,10 @@
+/* Keep the clock centered and leave the ends of the 32px panel clear
+ * for the host controls and the curved cover screen. */
+phosh-top-panel #top-bar {
+  padding-left: 64px;
+  padding-right: 64px;
+}
+
 phosh-lockscreen label {
   color: #ffffff;
   opacity: 1;
@@ -25,6 +32,12 @@ phosh-lockscreen label {
 .phosh-lockscreen-arrow {
   animation: none;
   transition: none;
+}
+
+/* GTK blurs these icon shadows in guest CPU code before Pixman submission.
+ * Keep launch/activity feedback, but avoid two raster blur passes per icon. */
+.phosh-dropicon-shadow {
+  -gtk-icon-shadow: none;
 }
 
 phosh-lockscreen.pinecone-light-lockscreen * {

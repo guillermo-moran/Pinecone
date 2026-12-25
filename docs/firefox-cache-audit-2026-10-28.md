@@ -1,5 +1,7 @@
 # Firefox Code-Cache and Translation Audit
 
+> Historical performance evidence. Backend names, flags, and source paths in this report describe a removed experimental implementation. Current execution uses the full-system C interpreter or the native-kernel Kernarium interpreter.
+
 ## Scope and Evidence
 
 Read-only source/profile audit, October 28, 2026. Native continuation implementation belongs to the other agent. This audit changes only this document; no runtime/test edits, builds, test execution, Simulator actions, or guest actions were performed.

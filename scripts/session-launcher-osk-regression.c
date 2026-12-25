@@ -26,17 +26,23 @@
 #endif
 
 static int osk_access(const char *, int);
+static int mock_remove_ready_file(const char *);
 static pid_t osk_fork(void);
 static int osk_setpriority(int, id_t, int);
 static unsigned int osk_sleep(unsigned int);
+static int prewarm_sleep(const struct timespec *, struct timespec *);
+static int prewarm_open(const char *, int, ...);
 static int osk_execl(const char *, const char *, ...);
 static _Noreturn void osk_exit(int);
 static int osk_mkdir(const char *path, mode_t mode);
 
 #define access osk_access
+#define unlink mock_remove_ready_file
 #define fork osk_fork
 #define setpriority osk_setpriority
 #define sleep osk_sleep
+#define nanosleep prewarm_sleep
+#define open prewarm_open
 #define execl osk_execl
 #define _exit osk_exit
 #define mkdir osk_mkdir
@@ -45,9 +51,12 @@ static int osk_mkdir(const char *path, mode_t mode);
 #include "rootfs/pinecone-session-launcher.c"
 #undef main
 #undef access
+#undef unlink
 #undef fork
 #undef setpriority
 #undef sleep
+#undef nanosleep
+#undef open
 #undef execl
 #undef _exit
 #undef mkdir
@@ -60,6 +69,8 @@ static int osk_mkdir(const char *path, mode_t mode)
     return 0;
 }
 
+static int native_kernel;
+
 static void test_graphics_defaults(void)
 {
     pid_t child = fork();
@@ -70,14 +81,32 @@ static void test_graphics_defaults(void)
         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
         return;
     }
-    unsetenv("PINECONE_WLROOTS_SHM_SNAPSHOT");
+    setenv("PINECONE_PHOSH_LAUNCHER", "0", 1);
+    setenv("PINECONE_PHOSH_LIGHT_LOCKSCREEN", "0", 1);
+    setenv("PINECONE_PHOSH_HOME_PREWARM", "0", 1);
+    setenv("PHOC_DEBUG", "disable-animations", 1);
     configure_environment();
-    assert(strcmp(getenv("PINECONE_WLROOTS_SHM_SNAPSHOT"), "1") == 0);
-    setenv("PINECONE_WLROOTS_SHM_SNAPSHOT", "0", 1);
+    assert(strcmp(getenv("PINECONE_PHOSH_LAUNCHER"), "1") == 0);
+    assert(strcmp(getenv("PINECONE_PHOSH_LIGHT_LOCKSCREEN"), "1") == 0);
+    assert(strcmp(getenv("PINECONE_PHOSH_HOME_PREWARM"), "1") == 0);
+    assert(getenv("PHOC_DEBUG") == NULL);
+    assert(strcmp(getenv("LD_PRELOAD"), "/usr/lib/libpinecone-pixman.so") == 0);
+    native_kernel = 1;
     configure_environment();
-    assert(strcmp(getenv("PINECONE_WLROOTS_SHM_SNAPSHOT"), "0") == 0);
-    unsetenv("PINECONE_WLROOTS_SHM_SNAPSHOT");
-    puts("Graphics defaults: SHM snapshots enabled without launch overrides; diagnostic opt-out preserved");
+    assert(getenv("LD_PRELOAD") == NULL);
+    assert(strcmp(getenv("WLR_RENDERER"), "pixman") == 0);
+
+    FILE *log = tmpfile();
+    assert(log != NULL);
+    int fd = fileno(log);
+    size_t used = session_log_limit - 2;
+    assert(lseek(fd, (off_t)used, SEEK_SET) >= 0);
+    append_log(fd, &used, "hi", 2);
+    assert(used == session_log_limit);
+    append_log(fd, &used, "new", 3);
+    assert(used == 3 && lseek(fd, 0, SEEK_END) == 3);
+    fclose(log);
+    puts("Graphics defaults, animations and log rotation passed");
     exit(0);
 }
 
@@ -90,9 +119,20 @@ static const char *test_executable;
 
 static int osk_access(const char *path, int mode)
 {
-    assert(strcmp(path, "/usr/bin/squeekboard") == 0);
+    if (!strcmp(path, "/.uml-lower") || !strcmp(path, "/dev/ubda")) {
+        assert(mode == F_OK);
+        return native_kernel ? 0 : -1;
+    }
+    assert(strcmp(path, "/usr/bin/squeekboard") == 0 ||
+           strcmp(path, "/usr/bin/gnome-control-center") == 0);
     assert(mode == X_OK);
     return available ? 0 : -1;
+}
+
+static int mock_remove_ready_file(const char *path)
+{
+    assert(available && strcmp(path, settings_ready_path) == 0);
+    return 0;
 }
 
 static pid_t osk_fork(void)
@@ -127,9 +167,35 @@ static unsigned int osk_sleep(unsigned int seconds)
     return 0;
 }
 
+static int prewarm_sleep(const struct timespec *duration, struct timespec *remaining)
+{
+    (void)remaining;
+    assert(priority_calls == 1 && slept == UINT_MAX);
+    slept = duration->tv_sec * 1000 + duration->tv_nsec / 1000000;
+    return 0;
+}
+
+static int prewarm_open(const char *path, int flags, ...)
+{
+    assert(strcmp(path, settings_log) == 0 && (flags & O_APPEND));
+    errno = EACCES;
+    return -1;
+}
+
 static int osk_execl(const char *path, const char *name, ...)
 {
     assert(priority_calls == 1 && slept != UINT_MAX);
+    if (strcmp(path, "/usr/bin/gnome-control-center") == 0) {
+        assert(strcmp(name, "gnome-control-center") == 0);
+        va_list args;
+        va_start(args, name);
+        assert(strcmp(va_arg(args, char *), "--pinecone-prewarm") == 0);
+        assert(va_arg(args, char *) == NULL);
+        va_end(args);
+        exec_calls++;
+        errno = ENOENT;
+        return -1;
+    }
     assert(strcmp(path, "/usr/bin/squeekboard") == 0);
     assert(strcmp(name, "squeekboard") == 0);
     va_list arguments;
@@ -177,6 +243,20 @@ static void reset(void)
     fork_result = 0;
     unsetenv("PINECONE_OSK_POST_READY_DELAY_SECONDS");
     unsetenv("PINECONE_OSK_START_DELAY_SECONDS");
+    unsetenv("PINECONE_SETTINGS_PREWARM_DELAY_MS");
+}
+
+static void run_prewarm_child(int error)
+{
+    reset();
+    priority_error = error;
+    if (setjmp(exited) == 0) {
+        (void)start_settings_prewarm();
+        assert(!"prewarm child returned instead of exec/exit");
+    }
+    assert(priority_calls == 1 && exec_calls == 1);
+    assert(slept == 2500 && exit_status == 127);
+    assert(child_priority == (error ? -5 : 0));
 }
 
 static void run_child(unsigned int expected_delay)
@@ -198,6 +278,7 @@ int main(int argc, char **argv)
     test_graphics_defaults();
     reset();
     available = 0;
+    assert(start_settings_prewarm() == -1);
     assert(start_osk() == -1);
     assert(priority_calls == 0 && exec_calls == 0);
 
@@ -208,9 +289,13 @@ int main(int argc, char **argv)
 
     reset();
     fork_result = 123;
+    assert(start_settings_prewarm() == 123);
     assert(start_osk() == 123);
     assert(priority_calls == 0 && slept == UINT_MAX);
     assert(child_priority == -5);
+
+    run_prewarm_child(0);
+    run_prewarm_child(EPERM);
 
     reset();
     /* Remove the inherited boost without leaving typing at background nice. */

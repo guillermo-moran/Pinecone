@@ -55,6 +55,10 @@ public final class HostWakeSignal: @unchecked Sendable {
     public func signal() {
         lock.lock()
         generation &+= 1
+        guard !waiters.isEmpty else {
+            lock.unlock()
+            return
+        }
         let pending = Array(waiters.values)
         waiters.removeAll(keepingCapacity: true)
         lock.unlock()

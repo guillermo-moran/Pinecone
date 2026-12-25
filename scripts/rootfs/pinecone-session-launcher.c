@@ -52,6 +52,62 @@ static int write_fully(int fd, const void *bytes, size_t count)
     return 0;
 }
 
+enum { session_log_limit = 4 * 1024 * 1024 };
+
+/* Keep the most recent log segment without imposing a file size limit on
+ * unrelated files written by the desktop and its children. */
+static void append_log(int fd, size_t *used, const void *bytes, size_t count)
+{
+    if (count > session_log_limit - *used) {
+        if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) < 0)
+            return;
+        *used = 0;
+    }
+    (void)write_fully(fd, bytes, count);
+    *used += count;
+}
+
+static void redirect_compositor_log(void)
+{
+    int fd = open("/var/log/pinecone/phoc.log",
+        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
+        fatal("open phoc log");
+    int output[2];
+    if (pipe(output) != 0)
+        fatal("pipe phoc log");
+    pid_t drain = fork();
+    if (drain < 0)
+        fatal("fork phoc log");
+    if (drain == 0) {
+        close(output[1]);
+        size_t used = 0;
+        unsigned char buffer[4096];
+        for (;;) {
+            ssize_t count = read(output[0], buffer, sizeof(buffer));
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0)
+                _exit(count < 0);
+            append_log(fd, &used, buffer, (size_t)count);
+        }
+    }
+    close(fd);
+    close(output[0]);
+    if (dup2(output[1], STDOUT_FILENO) < 0 || dup2(output[1], STDERR_FILENO) < 0)
+        fatal("redirect phoc log");
+    close(output[1]);
+}
+
+static int open_settings_log(void)
+{
+    int fd = open(settings_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    struct stat st;
+    if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size >= session_log_limit)
+        (void)ftruncate(fd, 0);
+    return fd;
+}
+
 static void write_exit_status(int fd, int status, int before_ready)
 {
     static const char prefix[] = "pinecone-session: Phosh exited with status ";
@@ -290,23 +346,24 @@ static void configure_environment(void)
     setenv("WLR_BACKENDS", "drm,libinput", 1);
     setenv("WLR_RENDERER", "pixman", 1);
     setenv("WLR_RENDERER_ALLOW_SOFTWARE", "1", 1);
-    setenv("PINECONE_WLROOTS_DMABUF", "1", 0);
-    setenv("PINECONE_WLROOTS_SHM_SNAPSHOT", "1", 0);
     setenv("WLR_LIBINPUT_NO_DEVICES", "1", 1);
-    setenv("WLR_LOG", getenv("PINECONE_WLR_LOG") != NULL ? getenv("PINECONE_WLR_LOG") : "0", 1);
+    setenv("WLR_LOG", "1", 1);
     setenv("XKB_DEFAULT_LAYOUT", "us", 1);
     setenv("LIBSEAT_BACKEND", "noop", 1);
-    setenv("NO_AT_BRIDGE", "1", 1);
-    setenv("GTK_A11Y", "none", 1);
     setenv("_GNOME_SESSION_ACCELERATED", "1", 1);
     setenv("_GNOME_IS_SOFTWARE_RENDERING", "1", 1);
     setenv("_GNOME_SESSION_RENDERER", "pixman", 1);
     setenv("GSK_RENDERER", "cairo", 1);
-    setenv("LD_PRELOAD", "/usr/lib/libpinecone-pixman.so", 1);
-    setenv("PINECONE_PIXMAN_DIAGNOSTICS", "0", 0);
-    setenv("PINECONE_PIXMAN_OPERATOR_MASK", "0x3fff", 0);
+    /* The native UML device speaks standard VirGL. Only the full-system
+     * device understands the custom Pixman batches sent via EXECBUFFER. */
+    if (access("/.uml-lower", F_OK) == 0 && access("/dev/ubda", F_OK) == 0)
+        unsetenv("LD_PRELOAD");
+    else
+        setenv("LD_PRELOAD", "/usr/lib/libpinecone-pixman.so", 1);
     setenv("PINECONE_PHOSH_PROFILE", "1", 1);
-    setenv("PINECONE_PHOSH_LAUNCHER", "1", 0);
+    setenv("PINECONE_PHOSH_LAUNCHER", "1", 1);
+    setenv("PINECONE_PHOSH_LIGHT_LOCKSCREEN", "1", 1);
+    setenv("PINECONE_PHOSH_HOME_PREWARM", "1", 1);
     setenv("PINECONE_PHOSH_APP_MANIFEST", "/usr/share/pinecone/phosh-apps.list", 1);
     setenv("PINECONE_SETTINGS_PREWARM_READY_FILE", settings_ready_path, 0);
     setenv("PHOSH_DEBUG", "fake-builtin", 1);
@@ -314,12 +371,7 @@ static void configure_environment(void)
      * The patched Phoc publishes the latest layout at this deadline and
      * safely consumes a late configure acknowledgement afterward. */
     setenv("PHOC_LAYOUT_TRANSACTION_TIMEOUT_MS", "100", 0);
-    if (getenv("PINECONE_PHOC_ANIMATIONS") == NULL ||
-        strcmp(getenv("PINECONE_PHOC_ANIMATIONS"), "1") != 0) {
-        setenv("PHOC_DEBUG", "disable-animations", 1);
-    } else {
-        unsetenv("PHOC_DEBUG");
-    }
+    unsetenv("PHOC_DEBUG");
 }
 
 static void prepare_input(void)
@@ -359,37 +411,32 @@ static int run_session(void)
     prepare_system_bus();
     prepare_input();
     start_network_manager();
-    (void)setpriority(PRIO_PROCESS, 0, -5);
-
     const char *configuration = access("/etc/phosh/phoc.ini", R_OK) == 0
         ? "/etc/phosh/phoc.ini"
         : "/usr/share/phosh/phoc.ini";
-    int log_fd = open(
-        "/var/log/pinecone/phoc.log",
-        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-        0644
-    );
-    if (log_fd < 0)
-        fatal("open phoc log");
-    if (dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0)
-        fatal("redirect phoc log");
-    close(log_fd);
-
-    char *arguments[11] = {
-        "/usr/bin/dbus-run-session", "--", "/usr/bin/phoc", NULL,
-        "-C", (char *)configuration,
+    redirect_compositor_log();
+    /* Fork the log drain before boosting the compositor and shell. */
+    (void)setpriority(PRIO_PROCESS, 0, -5);
+    char *arguments[] = {
+        "/usr/bin/dbus-run-session", "--", "/usr/local/bin/pinecone-session-command",
+        "/usr/bin/phoc", "-v", "-C", (char *)configuration,
         "-E", "/usr/local/bin/pinecone-phosh-client", NULL
     };
-    if (getenv("PINECONE_PHOC_VERBOSE") != NULL &&
-        strcmp(getenv("PINECONE_PHOC_VERBOSE"), "1") == 0) {
-        arguments[3] = "-v";
-    } else {
-        for (size_t index = 3; index < 9; index++)
-            arguments[index] = arguments[index + 1];
-    }
     execv(arguments[0], arguments);
     fatal("exec dbus-run-session");
     return 1;
+}
+
+/* Preloading must yield to Phoc and Phosh. Both processes later handle
+ * interactive work, so use normal priority for their entire lifetime. */
+static void normalize_helper_priority(const char *warning)
+{
+    if (setpriority(PRIO_PROCESS, 0, 0) == 0)
+        return;
+    const char *description = strerror(errno);
+    (void)write_fully(STDERR_FILENO, warning, strlen(warning));
+    (void)write_fully(STDERR_FILENO, description, strlen(description));
+    (void)write_fully(STDERR_FILENO, "\n", 1);
 }
 
 static pid_t start_osk(void)
@@ -399,19 +446,7 @@ static pid_t start_osk(void)
     pid_t child = fork();
     if (child != 0)
         return child;
-    /* Remove Phosh's inherited nice=-5 boost before OSK initialization.
-     * Keep nice=0 for the keyboard's lifetime: permanently lowering its
-     * priority could penalize touch/typing latency under foreground load.
-     * Use an absolute priority, not a relative increment. */
-    if (setpriority(PRIO_PROCESS, 0, 0) != 0) {
-        static const char warning[] =
-            "pinecone-session: cannot normalize Squeekboard priority: ";
-        const char *description = strerror(errno);
-        (void)write_fully(STDERR_FILENO, warning, sizeof(warning) - 1);
-        (void)write_fully(STDERR_FILENO, description, strlen(description));
-        (void)write_fully(STDERR_FILENO, "\n", 1);
-        /* Scheduling restrictions must not leave the session without an OSK. */
-    }
+    normalize_helper_priority("pinecone-session: cannot normalize Squeekboard priority: ");
     unsigned long delay = 10;
     const char *configured_delay =
         getenv("PINECONE_OSK_POST_READY_DELAY_SECONDS");
@@ -435,17 +470,15 @@ static void sleep_milliseconds(unsigned long milliseconds)
 
 static pid_t start_settings_prewarm(void)
 {
-    const char *enabled = getenv("PINECONE_SETTINGS_PREWARM");
-    if (enabled == NULL || strcmp(enabled, "1") != 0 ||
-        access("/usr/bin/gnome-control-center", X_OK) != 0) {
+    if (access("/usr/bin/gnome-control-center", X_OK) != 0)
         return -1;
-    }
 
     (void)unlink(settings_ready_path);
     pid_t child = fork();
     if (child != 0)
         return child;
 
+    normalize_helper_priority("pinecone-session: cannot normalize Settings priority: ");
     unsigned long delay = 2500;
     const char *configured_delay =
         getenv("PINECONE_SETTINGS_PREWARM_DELAY_MS");
@@ -456,11 +489,7 @@ static pid_t start_settings_prewarm(void)
             delay = parsed;
     }
     sleep_milliseconds(delay);
-    int log_fd = open(
-        settings_log,
-        O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
-        0644
-    );
+    int log_fd = open_settings_log();
     if (log_fd >= 0) {
         (void)dup2(log_fd, STDOUT_FILENO);
         (void)dup2(log_fd, STDERR_FILENO);
@@ -516,6 +545,7 @@ static int run_client(void)
     int announced_ready = 0;
     static const char marker[] = "Phosh ready after";
     size_t marker_progress = 0;
+    size_t log_size = 0;
     unsigned char buffer[4096];
     for (;;) {
         ssize_t count = read(output[0], buffer, sizeof(buffer));
@@ -526,7 +556,7 @@ static int run_client(void)
         }
         if (count == 0)
             break;
-        (void)write_fully(log_fd, buffer, (size_t)count);
+        append_log(log_fd, &log_size, buffer, (size_t)count);
         if (!announced_ready) {
             for (ssize_t index = 0; index < count; index++) {
                 unsigned char byte = buffer[index];
@@ -577,11 +607,7 @@ static int run_settings(void)
             console, launch_marker, sizeof(launch_marker) - 1);
         close(console);
     }
-    int log_fd = open(
-        settings_log,
-        O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
-        0644
-    );
+    int log_fd = open_settings_log();
     if (log_fd < 0)
         fatal("open Settings log");
     if (dup2(log_fd, STDOUT_FILENO) < 0 ||

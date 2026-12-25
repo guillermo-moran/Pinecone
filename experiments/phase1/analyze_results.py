@@ -4,7 +4,7 @@ from pathlib import Path
 import random
 import statistics as st
 import sys
-import measure
+import artifact_tools
 
 
 def interval(values):
@@ -57,7 +57,7 @@ def main():
                                 'paired_baseline_gap_median_ms': st.median(tp[i]-c[i] for i in c),
                                 'paired_effects_ms': effects_ms, 'n': len(effects_ms)})
     effects.sort(key=lambda x: (x['workload'], x['warm'], -x['paired_gap_reduction_median_ms']))
-    measure.write_json(output / 'contrasts.json', {'cohort': status, 'effects': effects,
+    artifact_tools.write_json(output / 'contrasts.json', {'cohort': status, 'effects': effects,
         'uncertainty': 'Seeded percentile bootstrap of median paired round differences; n=11, descriptive only, no multiplicity correction or host-cycle attribution.'})
     for effect in effects:
         if effect['warm']:

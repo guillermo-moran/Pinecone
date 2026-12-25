@@ -2006,7 +2006,8 @@ public final class VirtualVirtIODevice: MMIODevice {
         self.interruptController = interruptController
         self.memory = memory
         self.blockSize = blockSize
-        self.gpu = kind == .gpu ? VirtIOGPUDevice(width: displayWidth, height: displayHeight) : nil
+        self.gpu = kind == .gpu ? VirtIOGPUDevice(width: displayWidth, height: displayHeight,
+            virglRenderer: NativeVirGLRenderer.discover()) : nil
 
         if kind == .block {
             let size = blockStorage?.count ?? max(storageSize, blockSize)
@@ -2016,6 +2017,7 @@ public final class VirtualVirtIODevice: MMIODevice {
         } else {
             self.blockStorage = nil
             self.configSpace = Self.configSpace(for: kind, macAddress: macAddress)
+            if let gpu { Self.writeLE32(gpu.virglCapsetCount, into: &self.configSpace, at: 12) }
         }
     }
 
@@ -2197,6 +2199,13 @@ public final class VirtualVirtIODevice: MMIODevice {
         return gpu?.backingSnapshot(memory: memory)
     }
 
+    public func displayResourceDiagnostics(
+        memory: PhysicalMemory
+    ) -> VirtualGPUResourceDiagnosticsSnapshot? {
+        guard kind == .gpu else { return nil }
+        return gpu?.resourceDiagnostics(memory: memory)
+    }
+
     public var displayDiagnostics: String {
         guard kind == .gpu else { return "" }
         return gpu?.diagnosticsSummary() ?? ""
@@ -2372,6 +2381,21 @@ public final class VirtualVirtIODevice: MMIODevice {
         }
     }
 
+    /// Implements the modern VirtIO PCI ISR capability's read-and-clear
+    /// semantics as one device-locked operation.  Performing the status read
+    /// and acknowledgement as separate MMIO operations leaves a window where
+    /// another vCPU can publish a used buffer and have its interrupt erased by
+    /// the stale acknowledgement.  A lost virtio-gpu completion leaves the
+    /// kernel's display fence unsignaled and eventually wedges atomic commits.
+    func consumePCIInterruptStatus() -> UInt32 {
+        withDeviceLock {
+            let consumed = interruptStatus
+            interruptStatus = 0
+            updateInterruptLine()
+            return consumed
+        }
+    }
+
     public func reset() {
         withDeviceLock { resetNegotiationState() }
     }
@@ -2488,7 +2512,8 @@ public final class VirtualVirtIODevice: MMIODevice {
                 case let .completed(response):
                     command.response = response
                 case .unhandled:
-                    command.response = gpu.process(request: command.request, memory: memory)
+                    command.response = gpu.process(request: command.request, memory: memory,
+                                                   negotiatedFeatures: driverFeatures[0] ?? 0)
                 }
             }
             completed += try retireGPUCommands(memory: memory)
@@ -3325,7 +3350,7 @@ public final class VirtualVirtIODevice: MMIODevice {
     private func deviceFeatures(for selector: UInt32) -> UInt32 {
         switch selector {
         case 0:
-            return kind.lowFeatureBits
+            return kind.lowFeatureBits | (gpu?.supportsVirGL == true ? 1 : 0)
         case 1:
             return Self.version1FeatureSelectorValue
         default:

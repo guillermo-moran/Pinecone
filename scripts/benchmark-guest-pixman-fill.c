@@ -1,6 +1,5 @@
 /* Run inside the emulated Linux guest with libpinecone-pixman preloaded.
- * Compare PINECONE_PIXMAN_CPU_FOREIGN_FILL=0/1 in separate processes.
- * Measures the full synchronous fill, including scratch allocation and waits. */
+ * Measures the full synchronous fill, including synchronization with overlapping resources. */
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -58,8 +57,7 @@ int main(void) {
             }
         }
         mismatched_cases += mismatches != 0;
-        printf("PINECONE_FILL_BENCH mode=%s case=%u width=%d height=%d repeats=%d elapsed_ns=%llu verified=%u\n",
-            getenv("PINECONE_PIXMAN_CPU_FOREIGN_FILL") ? getenv("PINECONE_PIXMAN_CPU_FOREIGN_FILL") : "default",
+        printf("PINECONE_FILL_BENCH mode=1 case=%u width=%d height=%d repeats=%d elapsed_ns=%llu verified=%u\n",
             c, cases[c].width, cases[c].height, repeats, (unsigned long long)elapsed,
             mismatches == 0);
         fflush(stdout);

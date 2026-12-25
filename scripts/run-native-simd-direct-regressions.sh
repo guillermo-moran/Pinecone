@@ -13,7 +13,7 @@ build() {
         -I "$root/Sources/ARM64VizNative" "$@" \
         "$root/scripts/native-simd-direct-regression.c" \
         "$root/Sources/ARM64VizNative/ARM64VizBlockCache.c" \
-        "$root/Sources/ARM64VizNative/ARM64VizGuestMemory.c" \
+        "$root/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Sources/ARM64VizNative/ARM64VizSparseRAM.c" \
         -lm -o "$output"
 }
 

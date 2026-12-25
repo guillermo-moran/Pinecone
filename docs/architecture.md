@@ -1,9 +1,8 @@
 # Architecture
 
-`arm64viz` separates the virtual machine into small, replaceable interfaces.
-The initial implementation is deliberately narrow: it can run a toy guest that
-uses a tiny AArch64 instruction subset and a memory-mapped UART. The same
-interfaces are meant to survive later backends with higher fidelity.
+Pinecone runs Alpine Linux. This diagram shows how the full-system VM boots
+the kernel and presents its devices. The [native kernel](native-kernel.md)
+uses a separate runtime behind the same iOS controls.
 
 ## Core Model
 
@@ -22,37 +21,21 @@ flowchart LR
 
 ## ARM64 VM Architecture
 
-The VM is a composition root. It owns:
+Each vCPU has its own architectural state, instruction cache and execution
+context. `ParallelVCPUCluster` coordinates the secondary workers. They share
+physical memory, devices and interrupt state with the primary CPU.
 
-- A single ARM64 CPU state object with general registers, `sp`, `pc`, and a
-  halted flag.
-- A contiguous RAM aperture with a guest physical base address.
-- An MMIO bus that dispatches reads and writes to range-registered devices.
-- An interrupt controller abstraction.
-- A backend that executes or delegates CPU work.
-
-The current `SoftwareARM64Backend` interprets a small subset:
-
-- `MOVZ` / `MOVK`
-- `ADD` / `SUB` immediate
-- `STRB` unsigned immediate
-- `STR` / `LDR` unsigned immediate for 64-bit values
-- `B` / `BL`
-- `NOP`
-- `HLT`
-
-That is enough for a deterministic toy guest and for testing memory/MMIO
-plumbing.
+`SoftwareARM64Backend` executes guest code through Pinecone's C interpreter.
+The iOS full-system host uses the native-only interpreter policy. Its
+**C interp** counter tracks guest instructions executed in C. The optional
+native Linux kernel has a separate runtime and does not use that counter.
 
 ## Virtual CPU And Memory
 
-`CPUState` is plain `Codable` data so snapshots and tests can inspect it. `X31`
-is treated as the zero register for the implemented data-processing subset.
-The VM routes physical accesses to RAM when the address falls inside
-`PhysicalMemory.range`; otherwise it tries the MMIO bus.
-
-RAM is little-endian and byte-addressable. Multi-byte helpers are intentionally
-implemented in terms of byte operations to keep access behavior easy to audit.
+Guest CPU state includes general registers, PC, SP, status flags and system
+registers. The interpreter translates guest virtual addresses and caches
+translations. The VM routes physical addresses in `PhysicalMemory.range` to
+RAM and dispatches device accesses through the MMIO bus.
 
 ## MMIO Device Framework
 
@@ -86,9 +69,9 @@ TX-ready and RX FIFO events.
 network, input, and display/GPU device IDs. It supports discovery registers,
 feature selectors, queue setup registers, status reset, interrupt status/ack,
 device config space, and disk-image staging into the virtio block backing
-store. Descriptor-ring execution is not implemented yet, so these devices are
-discoverable by open guests but do not yet complete Linux block/network/input or
-display requests.
+store. The guest uses descriptor queues for block I/O, network packets, input
+and graphics. The host publishes completed buffers and signals the appropriate
+interrupts through the virtual interrupt controller.
 
 ## Device Tree And Boot Configuration
 
@@ -96,77 +79,39 @@ display requests.
 device descriptors. It can render a DTS-style text tree for open guests or for
 debugging boot handoff state.
 
-`FlattenedDeviceTree` emits binary FDT blobs for the native Linux handoff path.
+`FlattenedDeviceTree` emits binary FDT blobs for the full-system Linux boot path.
 The generated tree includes `/chosen`, RAM, CPUs, aliases, and the current
 generic MMIO devices. When an initrd is supplied, the encoder adds
 `linux,initrd-start` and `linux,initrd-end`.
 
 ## Adapter Registry And Planning
 
-`BootPlanning.swift` adds a metadata-only planner for the major use cases this
-framework can grow toward:
+The metadata planner recognizes Alpine Linux boot artifacts and keeps the toy
+UART and raw ARM64 adapters for diagnostics. It inspects names and sizes only.
+The proprietary guest boundary rejects restricted package formats before any
+adapter can claim them.
 
-- Toy UART guest.
-- Raw open ARM64 binaries.
-- RTOS and microkernel images.
-- Linux direct boot.
-- AOSP Android without proprietary services or vendor firmware.
-- BSD ARM64 images.
-- Proprietary guest boundary review.
+## Alpine Linux boot
 
-The planner classifies artifact names and sizes only. Restricted package
-suffixes such as `.ipsw`, `.im4p`, `.im4m`, `.img4`, and `.bbfw` are blocked
-before any adapter can claim them.
+The iOS host starts Alpine on launch. It uses the full-system interpreter
+when no native manifest is staged. The [native kernel path](native-kernel.md)
+loads a matching Linux runtime, root filesystem and writable overlay. The
+choice of runtime stays fixed until the next boot.
 
-## Native Linux And postmarketOS Preparation
+On the full-system path, `LinuxDirectBootAdapter` loads the ARM64 kernel
+`Image`, stages the initramfs, generates or accepts a binary device tree,
+and sets `x0` to its address. The kernel enters masked EL1h. The initramfs
+mounts the writable virtio block device as the Alpine root filesystem.
 
-`LinuxDirectBootAdapter` is the owned Linux boot-preparation path. It does not
-launch QEMU. It loads an open ARM64 Linux `Image`, optionally stages an initrd,
-optionally stages a disk image into the virtio block device, generates or
-accepts a caller-supplied binary FDT, resets the VM to the kernel entry point,
-and sets `x0` to the FDT address per the ARM64 Linux handoff convention.
+Pinecone runs two parallel vCPUs by default. The GIC routes interrupts to
+waiting CPUs, and timer deadlines bound idle waits. The host observes
+`ttyAMA0` for the Alpine shell prompt, runs `start-pinecone-phosh` and
+switches to the display when Phosh reports readiness. The terminal and
+display controls remain available while the guest runs.
 
-The adapter enters the guest in masked EL1h. The current software backend is
-not yet a Linux-capable CPU implementation, but it now covers the first tranche
-of early ARM64 branch, PC-relative addressing, stack-pointer arithmetic, pair
-load/store, and barrier instructions. It also models deterministic EL1 system
-registers and a first 4 KB stage-1 page-table walker for translated
-instruction/data access. First-level synchronous exception routing now covers
-`SVC`, instruction/data aborts, `ESR_EL1`/`FAR_EL1`/`ELR_EL1`/`SPSR_EL1`, and
-`ERET`. The interrupt slice now covers masked/unmasked EL1 IRQ vectoring, timer
-IRQ assertion, minimal GIC MMIO enable/ack/EOI behavior, PL011-style UART
-interrupt status/mask/clear registers, discoverable virtio-mmio devices, and
-basic MMU access-flag/read-only/execute-never faults. The remaining execution
-work is Linux-grade interrupt priority/nesting behavior, richer MMU attributes,
-TLB maintenance, PL011 FIFO/control fidelity, and virtio descriptor-ring
-execution for block, network, input, and display devices.
-
-`run-linux-trace` is the first diagnostic milestone for this path. It prepares
-the same Linux/postmarketOS handoff, enables a bounded instruction trace inside
-`VirtualMachine`, runs the owned software backend, and reports the CPU state,
-recent fetched instructions, recent routed exceptions, and the backend feature
-that likely blocks the next step.
-
-## Guest Runtime
-
-Pinecone boots ARM64 Alpine Linux and Phosh. The former JavaScript MobileOS
-prototype, simulated kernel/shell, image format, and CLI commands have been
-removed. Guest processes, filesystems, and applications run inside Linux;
-the Swift iOS layer hosts the VM and presents its console and display.
-
-## iOS Hardware Test Host
-
-`Apps/iOS/MobileOSHost` is a SwiftUI app that links the local `ARM64VizCore`
-package and prepares the native Linux/postmarketOS handoff inside an ordinary
-iOS app process. It is intended to test the VM and boot-preparation code on
-iPhone hardware while staying inside the app sandbox:
-
-- Linux direct-boot adapter state.
-- Generated FDT address and size.
-- Kernel entry and `x0` handoff register.
-- Remaining backend work for Linux execution.
-
-It does not replace the device OS or participate in the iPhone boot chain.
+`run-linux-trace` exercises the same direct boot adapter from the CLI. It
+can stop at a serial marker and report CPU state, device activity and recent
+exceptions. Use a separate writable copy of the disk for each run.
 
 ## Snapshot And Debug Tooling
 

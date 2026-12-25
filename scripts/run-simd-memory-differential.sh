@@ -22,7 +22,7 @@ clang -std=c11 -O2 \
     "$project_dir/scripts/simd-memory-differential-main.c" \
     "$project_dir/Sources/ARM64VizNative/ARM64VizNative.c" \
     "$project_dir/Sources/ARM64VizNative/ARM64VizBlockCache.c" \
-    "$project_dir/Sources/ARM64VizNative/ARM64VizGuestMemory.c" \
+    "$project_dir/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$project_dir/Sources/ARM64VizNative/ARM64VizSparseRAM.c" \
     "$work_dir/simd-memory-differential-cases.S" \
     -lm \
     -o "$work_dir/simd-memory-differential"

@@ -465,6 +465,32 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(backend.swiftFallbackSingleInstructionSteps, 0)
     }
 
+    func testNativeSingleInstructionCLREXClearsReservationWithoutFallback() throws {
+        let backend = SoftwareARM64Backend()
+        backend.enableBasicBlockExecution = false
+        backend.fallbackInterpreterPolicy = .nativeOnly
+        let machine = try MachineFactory.makeResearchMachine(backend: backend)
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        try machine.vm.loadBinary(littleEndianWords([
+            0xd503_3f5f, // clrex
+            0xd440_0000  // hlt #0
+        ]), at: entry)
+        machine.vm.reset(entryPoint: entry)
+        machine.vm.cpu.exclusiveReservationAddress = 0x12_340
+        machine.vm.cpu.exclusiveReservationSize = 8
+        machine.vm.cpu.exclusiveReservationGeneration = 99
+
+        let result = try machine.vm.run(maxSteps: 2)
+
+        XCTAssertEqual(result.stopReason, .maxSteps(2))
+        XCTAssertTrue(machine.vm.cpu.halted)
+        XCTAssertNil(machine.vm.cpu.exclusiveReservationAddress)
+        XCTAssertNil(machine.vm.cpu.exclusiveReservationSize)
+        XCTAssertNil(machine.vm.cpu.exclusiveReservationGeneration)
+        XCTAssertEqual(backend.nativeSingleInstructionSteps, 2)
+        XCTAssertEqual(backend.swiftFallbackSingleInstructionSteps, 0)
+    }
+
     func testMMIOBusRejectsOverlappingDevices() throws {
         let bus = MMIOBus()
         let first = VirtualUART(name: "uart-a", base: 0x1000)
@@ -551,7 +577,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendCachesDecodedInstructions() throws {
         let backend = SoftwareARM64Backend()
-        backend.collectCacheStatistics = true
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let program = littleEndianWords([
@@ -574,7 +599,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendExecutesDecodedBasicBlocksWhenTracingIsDisabled() throws {
         let backend = SoftwareARM64Backend()
-        backend.collectCacheStatistics = true
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let program = littleEndianWords([
@@ -736,7 +760,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendRetainsSinglePageBasicBlocksAcrossRuns() throws {
         let backend = SoftwareARM64Backend()
-        backend.collectCacheStatistics = true
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         var words: [UInt32] = []
@@ -783,7 +806,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendUsesFastRAMForUnsignedImmediateLoadStores() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let dataAddress = entry + 0x100
@@ -816,7 +838,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendServicesNativeMMIOWithoutUnsupportedExit() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let program = littleEndianWords([
@@ -932,7 +953,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendUsesNativeCoreForPostConsoleIntegerHotspots() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let program = littleEndianWords([
@@ -972,7 +992,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendCollapsesNativeStorePairFillLoop() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let target = entry + 0x1000
@@ -1014,7 +1033,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendUsesNativeCoreForSignedAndRegisterOffsetLoadStores() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let dataAddress = entry + 0x100
@@ -1050,7 +1068,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendUsesNativeCoreForPairLoadStores() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let dataAddress = entry + 0x200
@@ -1307,6 +1324,31 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertTrue(backend.nativeIneligibleGadgetCounts.isEmpty, "\(backend.nativeIneligibleGadgetCounts)")
         XCTAssertGreaterThanOrEqual(backend.nativeBasicBlockExecutions, 1)
         XCTAssertGreaterThanOrEqual(backend.nativeBasicBlockSteps, 2)
+    }
+
+    func testCRC32CInstructions() throws {
+        let backend = SoftwareARM64Backend()
+        backend.fallbackInterpreterPolicy = .nativeOnly
+        let machine = try MachineFactory.makeResearchMachine(backend: backend)
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        try machine.vm.loadBinary(littleEndianWords([
+            0x9acb_5d49, // crc32cx w9, w10, x11
+            0x1acc_5129, // crc32cb w9, w9, w12
+            0xd440_0000
+        ]), at: entry)
+        machine.vm.reset(entryPoint: entry)
+        machine.vm.enableInstructionTrace(capacity: 3)
+        machine.vm.cpu.x[10] = 0xffff_ffff
+        machine.vm.cpu.x[11] = 0x3837_3635_3433_3231 // "12345678"
+        machine.vm.cpu.x[12] = 0x39 // "9"
+
+        let result = try machine.vm.run(maxSteps: 5)
+
+        XCTAssertEqual(result.stopReason, .halted)
+        XCTAssertEqual(machine.vm.cpu.x[9], 0x1cf9_6d7c)
+        XCTAssertEqual(machine.vm.instructionTrace[0].decode, "crc32cx")
+        XCTAssertEqual(machine.vm.instructionTrace[1].decode, "crc32cb")
+        XCTAssertTrue(backend.nativeIneligibleGadgetCounts.isEmpty)
     }
 
     func testNativeCorePreservesLinuxPrimaryPlaneMaskSequence() throws {
@@ -2718,6 +2760,176 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(try reopened.read(at: 96 * 1024, count: 32), Array(repeating: 0x5a, count: 32))
     }
 
+#if os(macOS)
+    func testFileBackedVirtIOBlockStorageZeroKeepsLargeImageSparse() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let imageURL = directory.appendingPathComponent("disk.raw")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let imageSize = 16 * 1024 * 1024
+        let holeOffset = 2 * 1024 * 1024
+        let holeSize = 12 * 1024 * 1024
+        try Data(repeating: 0x5a, count: imageSize).write(to: imageURL)
+        let allocatedBefore = try XCTUnwrap(
+            imageURL.resourceValues(forKeys: [.fileAllocatedSizeKey]).fileAllocatedSize
+        )
+
+        do {
+            let storage = try FileBackedVirtIOBlockStorage(url: imageURL)
+            try storage.zero(at: holeOffset, count: holeSize)
+            try storage.flush()
+            XCTAssertEqual(
+                try storage.read(at: holeOffset, count: holeSize),
+                Array(repeating: 0, count: holeSize)
+            )
+        }
+
+        let uncachedImageURL = URL(fileURLWithPath: imageURL.path)
+        let allocatedAfter = try XCTUnwrap(
+            uncachedImageURL.resourceValues(forKeys: [.fileAllocatedSizeKey]).fileAllocatedSize
+        )
+        XCTAssertEqual(
+            try FileManager.default.attributesOfItem(atPath: imageURL.path)[.size] as? Int,
+            imageSize
+        )
+        XCTAssertLessThan(allocatedAfter, allocatedBefore)
+    }
+#endif
+
+    func testResearchMachinePublishesSecondaryBlockDevice() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let imageURL = directory.appendingPathComponent("disk.img")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(repeating: 0, count: 64 * 1024).write(to: imageURL)
+
+        let storage = try FileBackedVirtIOBlockStorage(url: imageURL)
+        let machine = try MachineFactory.makeResearchMachine(
+            secondaryBlockStorage: storage
+        )
+
+        let secondary = try XCTUnwrap(machine.virtioSecondaryBlock)
+        XCTAssertEqual(secondary.range.start, ARM64VizMachineLayout.virtioSecondaryBlockBase)
+        XCTAssertEqual(secondary.storageByteCount, storage.count)
+        XCTAssertTrue(machine.vm.bootDevices.contains { descriptor in
+            descriptor.name == "virtio_mmio5"
+                && descriptor.base == ARM64VizMachineLayout.virtioSecondaryBlockBase
+                && descriptor.interrupts == [0, 41, 4]
+        })
+    }
+
+    func testResearchMachinePublishesModernVirtIOPCIEndpoints() throws {
+        let secondaryStorage = InMemoryVirtIOBlockStorage(count: 64 * 1024)
+        let machine = try MachineFactory.makeResearchMachine(
+            secondaryBlockStorage: secondaryStorage,
+            virtioTransport: .pci
+        )
+        let ecam = ARM64VizMachineLayout.pciECAMBase
+
+        XCTAssertNotNil(machine.pciHost)
+        XCTAssertEqual(machine.virtioPCITransports.count, 6)
+        XCTAssertEqual(
+            try machine.vm.readPhysical(ecam + (1 << 15), width: .word),
+            0x1042_1af4
+        )
+        XCTAssertEqual(
+            try machine.vm.readPhysical(ecam + (2 << 15), width: .word),
+            0x1042_1af4
+        )
+        XCTAssertEqual(
+            try machine.vm.readPhysical(ecam + (5 << 15), width: .word),
+            0x1050_1af4
+        )
+        XCTAssertEqual(
+            try machine.vm.readPhysical(ecam + (1 << 15) + 0x34, width: .byte),
+            0x40
+        )
+        XCTAssertEqual(
+            try machine.vm.readPhysical(ecam + (1 << 15) + 0x40, width: .word),
+            0x0110_5009
+        )
+
+        let barRegister = ecam + (1 << 15) + 0x10
+        XCTAssertEqual(
+            try machine.vm.readPhysical(barRegister, width: .word),
+            ARM64VizMachineLayout.pciMMIOBase
+        )
+        try machine.vm.writePhysical(barRegister, width: .word, value: UInt64(UInt32.max))
+        XCTAssertEqual(
+            try machine.vm.readPhysical(barRegister, width: .word),
+            0xffff_c000
+        )
+        try machine.vm.writePhysical(
+            barRegister,
+            width: .word,
+            value: ARM64VizMachineLayout.pciMMIOBase
+        )
+
+        let pciDescriptor = try XCTUnwrap(machine.vm.bootDevices.first {
+            $0.compatible.contains("pci-host-ecam-generic")
+        })
+        XCTAssertEqual(pciDescriptor.base, ARM64VizMachineLayout.pciECAMBase)
+        XCTAssertNotNil(pciDescriptor.properties["interrupt-map"])
+        XCTAssertFalse(machine.vm.bootDevices.contains {
+            $0.compatible.contains("virtio,mmio")
+        })
+    }
+
+    func testVirtIOPCIBlockTransportExecutesDescriptorChain() throws {
+        let machine = try MachineFactory.makeResearchMachine(
+            blockStorageSize: 4096,
+            virtioTransport: .pci
+        )
+        let bar = ARM64VizMachineLayout.pciMMIOBase
+        let descriptorTable: GuestAddress = 0x4010_0000
+        let availableRing: GuestAddress = 0x4010_1000
+        let usedRing: GuestAddress = 0x4010_2000
+        let header: GuestAddress = 0x4010_3000
+        let data: GuestAddress = 0x4010_4000
+        let status: GuestAddress = 0x4010_5000
+        var disk = [UInt8](repeating: 0, count: 4096)
+        for index in 0..<512 {
+            disk[512 + index] = UInt8(index & 0xff)
+        }
+        try machine.virtioBlock.replaceStorage(disk, notifyConfigChange: false)
+
+        try machine.vm.writePhysical(bar + 0x16, width: .halfword, value: 0)
+        XCTAssertEqual(
+            try machine.vm.readPhysical(bar + 0x18, width: .halfword),
+            256
+        )
+        try machine.vm.writePhysical(bar + 0x16, width: .halfword, value: 1)
+        XCTAssertEqual(
+            try machine.vm.readPhysical(bar + 0x18, width: .halfword),
+            0
+        )
+        try machine.vm.writePhysical(bar + 0x16, width: .halfword, value: 0)
+        try machine.vm.writePhysical(bar + 0x18, width: .halfword, value: 8)
+        try machine.vm.writePhysical(bar + 0x20, width: .doubleword, value: descriptorTable)
+        try machine.vm.writePhysical(bar + 0x28, width: .doubleword, value: availableRing)
+        try machine.vm.writePhysical(bar + 0x30, width: .doubleword, value: usedRing)
+        try machine.vm.writePhysical(bar + 0x1c, width: .halfword, value: 1)
+
+        try writeVirtioBlockHeader(machine: machine, at: header, requestType: 0, sector: 1)
+        try writeVirtioDescriptor(machine: machine, at: descriptorTable, index: 0, address: header, length: 16, flags: 1, next: 1)
+        try writeVirtioDescriptor(machine: machine, at: descriptorTable, index: 1, address: data, length: 512, flags: 3, next: 2)
+        try writeVirtioDescriptor(machine: machine, at: descriptorTable, index: 2, address: status, length: 1, flags: 2, next: 0)
+        try machine.vm.memory.write16(1, at: availableRing + 2)
+        try machine.vm.memory.write16(0, at: availableRing + 4)
+        machine.vm.memory.beginConcurrentExecution()
+        try machine.vm.writePhysical(bar + 0x1000, width: .halfword, value: 0)
+
+        XCTAssertEqual(machine.virtioBlock.completedBlockRequests, 1)
+        XCTAssertEqual(try machine.vm.memory.read8(at: status), 0)
+        XCTAssertEqual(try machine.vm.memory.read16(at: usedRing + 2), 1)
+        XCTAssertEqual(try machine.vm.memory.read8(at: data + 255), 255)
+        XCTAssertEqual(try machine.vm.readPhysical(bar + 0x2000, width: .byte), 1)
+        XCTAssertEqual(try machine.vm.readPhysical(bar + 0x2000, width: .byte), 0)
+    }
+
     func testMappedBlockStorageRejectsInvalidRangesAndSkipsEmptyVectorSegments() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -3984,13 +4196,12 @@ final class ARM64VizCoreTests: XCTestCase {
                 kernelImage: kernel,
                 initrd: initrd,
                 diskImage: disk
-            ),
-            profile: .postmarketOS
+            )
         )
 
         let result = try adapter.loadWithResult(into: machine.vm)
 
-        XCTAssertEqual(result.configuration.machineName, "arm64viz-postmarketos")
+        XCTAssertEqual(result.configuration.machineName, "arm64viz-linux-direct")
         XCTAssertEqual(machine.vm.cpu.pc, result.layout.kernelLoadAddress)
         XCTAssertEqual(machine.vm.cpu.x[0], result.layout.fdtLoadAddress)
         XCTAssertEqual(machine.vm.cpu.x[1], 0)
@@ -4006,6 +4217,44 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertTrue(String(decoding: result.deviceTreeBlob, as: UTF8.self).contains("virtio,mmio"))
         XCTAssertFalse(result.layout.usedSuppliedDeviceTree)
         XCTAssertTrue(result.layout.bootArguments.contains("root=/dev/vda"))
+    }
+
+    func testAlpineBootStagesTwoCPUsWithPSCIAndSerialConsole() throws {
+        let profile = LinuxGuestProfile.generic
+        XCTAssertEqual(profile.recommendedVirtualCPUCount, 2)
+        XCTAssertEqual(profile.recommendedCounterTicksPerHostSecond, 24_000_000)
+        XCTAssertEqual(profile.recommendedSMPActiveCounterTicksPerHostSecond, 24_000_000)
+        let machine = try MachineFactory.makeResearchMachine(
+            memorySize: 32 * 1024 * 1024,
+            virtualCPUCount: profile.recommendedVirtualCPUCount
+        )
+        let result = try LinuxDirectBootAdapter(
+            artifacts: LinuxBootArtifacts(kernelImage: [0x00])
+        ).loadWithResult(into: machine.vm)
+
+        XCTAssertEqual(result.layout.profile, .generic)
+        XCTAssertNil(result.layout.initrdLoadAddress)
+        XCTAssertTrue(result.layout.bootArguments.contains("console=ttyAMA0"))
+        XCTAssertTrue(result.layout.bootArguments.contains("root=/dev/vda"))
+        let fdt = String(decoding: result.deviceTreeBlob, as: UTF8.self)
+        XCTAssertTrue(fdt.contains("cpu@0"))
+        XCTAssertTrue(fdt.contains("cpu@1"))
+        XCTAssertFalse(fdt.contains("cpu@2"))
+        XCTAssertTrue(fdt.contains("enable-method"))
+        XCTAssertTrue(fdt.contains("psci"))
+        XCTAssertFalse(fdt.contains("fstab"))
+    }
+
+    func testAlpineBootPreservesExplicitCommandLine() throws {
+        let machine = try MachineFactory.makeResearchMachine()
+        let arguments = "console=ttyAMA0 rdinit=/init console=tty0 rootwait"
+        let result = try LinuxDirectBootAdapter(
+            artifacts: LinuxBootArtifacts(kernelImage: [0], initrd: [0x42]),
+            bootArguments: arguments
+        ).loadWithResult(into: machine.vm)
+
+        XCTAssertEqual(result.layout.bootArguments, arguments)
+        XCTAssertTrue(String(decoding: result.deviceTreeBlob, as: UTF8.self).contains(arguments))
     }
 
     func testInstructionTraceRecordsUnsupportedInstruction() throws {
@@ -6054,6 +6303,34 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(machine.vm.instructionTrace[0].decode, "umaxp-vector")
     }
 
+    func testSIMDUnsignedMinPairwise() throws {
+        let machine = try MachineFactory.makeResearchMachine()
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        try machine.vm.loadBinary(littleEndianWords([
+            0x6e22_ac20, // uminp v0.16b, v1.16b, v2.16b
+            0xd440_0000
+        ]), at: entry)
+        machine.vm.reset(entryPoint: entry)
+        machine.vm.enableInstructionTrace(capacity: 2)
+        machine.vm.cpu.v[1] = ARM64VectorRegister(
+            low: 0x0406_0307_0208_0109,
+            high: 0x0d0c_feff_000b_0a05
+        )
+        machine.vm.cpu.v[2] = ARM64VectorRegister(
+            low: 0x0d0e_0f10_1112_1314,
+            high: 0x0506_0708_090a_0b0c
+        )
+
+        let result = try machine.vm.run(maxSteps: 4)
+
+        XCTAssertEqual(result.stopReason, .halted)
+        XCTAssertEqual(machine.vm.cpu.v[0], ARM64VectorRegister(
+            low: 0x0cfe_0005_0403_0201,
+            high: 0x0507_090b_0d0f_1113
+        ))
+        XCTAssertEqual(machine.vm.instructionTrace[0].decode, "uminp-vector")
+    }
+
     func testSIMDScalarPairwiseAddSupportsSettingsPathWithoutFallback() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
@@ -6163,6 +6440,35 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(machine.vm.cpu.v[3], ARM64VectorRegister(low: 0x7fff_ffff, high: 0xffff_ffff_8000_0000))
         XCTAssertEqual(machine.vm.instructionTrace[0].decode, "sshll-s-to-d")
         XCTAssertEqual(machine.vm.instructionTrace[2].decode, "sshll2-s-to-d")
+    }
+
+    func testSIMDPolynomialMultiply() throws {
+        let machine = try MachineFactory.makeResearchMachine()
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        let program = littleEndianWords([
+            0x0e23_e210, // pmull v16.8h, v16.8b, v3.8b
+            0x4e25_e083, // pmull2 v3.8h, v4.16b, v5.16b
+            0xd440_0000
+        ])
+
+        try machine.vm.loadBinary(program, at: entry)
+        machine.vm.reset(entryPoint: entry)
+        machine.vm.cpu.v[16] = ARM64VectorRegister(low: 0x0807_0605_0403_0201, high: 0)
+        machine.vm.cpu.v[3] = ARM64VectorRegister(low: 0x1110_0f0e_0d0c_0b0a, high: 0)
+        machine.vm.cpu.v[4] = ARM64VectorRegister(low: 0, high: 0x1817_1615_1413_1211)
+        machine.vm.cpu.v[5] = ARM64VectorRegister(low: 0, high: 0x2827_2625_2423_2221)
+
+        let result = try machine.vm.run(maxSteps: 5)
+
+        XCTAssertEqual(result.stopReason, .halted)
+        XCTAssertEqual(
+            machine.vm.cpu.v[16],
+            ARM64VectorRegister(low: 0x0034_0014_0016_000a, high: 0x0088_0070_0022_0036)
+        )
+        XCTAssertEqual(
+            machine.vm.cpu.v[3],
+            ARM64VectorRegister(low: 0x02d0_0255_0264_0231, high: 0x03c0_0285_02b4_02e1)
+        )
     }
 
     func testSIMDAddVectorSupportsBusyBoxProcessPath() throws {
@@ -6359,6 +6665,62 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(machine.vm.cpu.v[16], ARM64VectorRegister(low: 0x1122_3344_5566_7788, high: 0))
         XCTAssertEqual(machine.vm.instructionTrace[0].decode, "str-d-unsigned-immediate")
         XCTAssertEqual(machine.vm.instructionTrace[1].decode, "ldr-d-unsigned-immediate")
+    }
+
+    func testNativeSIMDFPScalarLoadDoesNotClobberAliasedBaseRegister() throws {
+        let backend = SoftwareARM64Backend()
+        backend.fallbackInterpreterPolicy = .nativeOnly
+        let machine = try MachineFactory.makeResearchMachine(backend: backend)
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        let dataBase = entry + 0x1000
+        let program = littleEndianWords([
+            0xbd40_2421, // ldr s1, [x1, #0x24]
+            0xd440_0000
+        ])
+
+        try machine.vm.loadBinary(program, at: entry)
+        try machine.vm.memory.write32(0x4e80_0000, at: dataBase + 0x24)
+        machine.vm.reset(entryPoint: entry)
+        machine.vm.cpu.x[1] = dataBase
+
+        let result = try machine.vm.run(maxSteps: 3)
+
+        XCTAssertEqual(result.stopReason, .halted)
+        XCTAssertEqual(machine.vm.cpu.x[1], dataBase)
+        XCTAssertEqual(machine.vm.cpu.v[1], ARM64VectorRegister(low: 0x4e80_0000, high: 0))
+        XCTAssertGreaterThanOrEqual(
+            backend.nativeBasicBlockSteps + backend.nativeSingleInstructionSteps,
+            2
+        )
+        XCTAssertEqual(backend.swiftFallbackSingleInstructionSteps, 0)
+    }
+
+    func testNativeSIMDFPLiteralLoadWritesVectorRegisterWithoutClobberingGeneralRegister() throws {
+        let backend = SoftwareARM64Backend()
+        backend.fallbackInterpreterPolicy = .nativeOnly
+        let machine = try MachineFactory.makeResearchMachine(backend: backend)
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        let sentinel: UInt64 = 0x1234_5678_9abc_def0
+        let program = littleEndianWords([
+            0x1c00_0041, // ldr s1, [pc, #8]
+            0xd440_0000,
+            0x4e80_0000
+        ])
+
+        try machine.vm.loadBinary(program, at: entry)
+        machine.vm.reset(entryPoint: entry)
+        machine.vm.cpu.x[1] = sentinel
+
+        let result = try machine.vm.run(maxSteps: 3)
+
+        XCTAssertEqual(result.stopReason, .halted)
+        XCTAssertEqual(machine.vm.cpu.x[1], sentinel)
+        XCTAssertEqual(machine.vm.cpu.v[1], ARM64VectorRegister(low: 0x4e80_0000, high: 0))
+        XCTAssertGreaterThanOrEqual(
+            backend.nativeBasicBlockSteps + backend.nativeSingleInstructionSteps,
+            2
+        )
+        XCTAssertEqual(backend.swiftFallbackSingleInstructionSteps, 0)
     }
 
     func testSIMDMoveInvertedImmediateSupportsBusyBoxVectorFill() throws {
@@ -7106,7 +7468,6 @@ final class ARM64VizCoreTests: XCTestCase {
     func testNativeMemorySessionRetainsTLBAcrossRunsAndHonorsHostInvalidation() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let table0 = ARM64VizMachineLayout.ramBase + 0x1000
         let table1 = ARM64VizMachineLayout.ramBase + 0x2000
@@ -7171,7 +7532,6 @@ final class ARM64VizCoreTests: XCTestCase {
     func testNativeFastTLBIsInvalidatedWhenIRQEntersEL1() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let table0 = ARM64VizMachineLayout.ramBase + 0x1000
         let table1 = ARM64VizMachineLayout.ramBase + 0x2000
@@ -7448,6 +7808,63 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(backend.swiftFallbackSingleInstructionSteps, 0)
     }
 
+    func testNativeDataAbortAfterRetiredPrefixKeepsFaultingStorePC() throws {
+        let backend = SoftwareARM64Backend()
+        backend.fallbackInterpreterPolicy = .nativeOnly
+        let machine = try MachineFactory.makeResearchMachine(backend: backend)
+        let table0 = ARM64VizMachineLayout.ramBase + 0x1000
+        let table1 = ARM64VizMachineLayout.ramBase + 0x2000
+        let table2 = ARM64VizMachineLayout.ramBase + 0x3000
+        let table3 = ARM64VizMachineLayout.ramBase + 0x4000
+        let codeVirtual: GuestAddress = 0x1000
+        let dataVirtual: GuestAddress = 0x4e80_0000
+        let vectorBase: GuestAddress = 0x3000
+        let codePhysical = ARM64VizMachineLayout.toyEntryPoint
+        let vectorPhysical = codePhysical + 0x1000
+        let program = littleEndianWords([
+            0xaa00_03f7, // mov x23, x0
+            0xb900_2026, // str w6, [x1, #0x20]
+            0xaa05_03f8, // mov x24, x5
+            0xd440_0000
+        ])
+        let vector = littleEndianWords([
+            encodeMRS(rt: 3, key: ARM64SystemRegister.esrEL1),
+            encodeMRS(rt: 4, key: ARM64SystemRegister.farEL1),
+            encodeMRS(rt: 5, key: ARM64SystemRegister.elrEL1),
+            0xd440_0000
+        ])
+
+        try machine.vm.memory.write64(table1 | 0x3, at: table0)
+        try machine.vm.memory.write64(table2 | 0x3, at: table1)
+        try machine.vm.memory.write64(table3 | 0x3, at: table2)
+        try machine.vm.memory.write64(codePhysical | 0x403, at: table3 + 8)
+        try machine.vm.memory.write64(vectorPhysical | 0x403, at: table3 + 24)
+        try machine.vm.loadBinary(program, at: codePhysical)
+        try machine.vm.loadBinary(vector, at: vectorPhysical + 0x200)
+        machine.vm.reset(entryPoint: codeVirtual)
+        machine.vm.cpu.pstate = ARM64PState.el1hMasked
+        machine.vm.cpu.x[1] = dataVirtual
+        machine.vm.cpu.x[6] = 0x7fff_ffff
+        try writeSystemRegister(ARM64SystemRegister.ttbr0EL1, value: table0, into: machine.vm)
+        try writeSystemRegister(ARM64SystemRegister.tcrEL1, value: 16, into: machine.vm)
+        try writeSystemRegister(ARM64SystemRegister.vbarEL1, value: vectorBase, into: machine.vm)
+        try writeSystemRegister(ARM64SystemRegister.sctlrEL1, value: 1, into: machine.vm)
+
+        let result = try machine.vm.run(maxSteps: 8)
+
+        XCTAssertEqual(result.stopReason, .halted)
+        XCTAssertEqual(machine.vm.cpu.x[4], dataVirtual + 0x20)
+        XCTAssertEqual(machine.vm.cpu.x[5], codeVirtual + 4)
+        XCTAssertEqual(result.lastException?.returnAddress, codeVirtual + 4)
+        XCTAssertEqual(result.lastException?.faultAddress, dataVirtual + 0x20)
+        XCTAssertEqual(result.lastException?.access, .dataWrite)
+        XCTAssertGreaterThanOrEqual(
+            backend.nativeBasicBlockSteps + backend.nativeSingleInstructionSteps,
+            2
+        )
+        XCTAssertEqual(backend.swiftFallbackSingleInstructionSteps, 0)
+    }
+
     func testInstructionAbortVectorSelfLoopStopsWithTelemetry() throws {
         let machine = try MachineFactory.makeResearchMachine()
         machine.vm.reset(entryPoint: 0x1000)
@@ -7660,6 +8077,61 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(machine.vm.cpu.pc, codeVirtual + 4)
     }
 
+    func testMMUTopByteIgnoreUsesTTBR0ForTaggedUserAddress() throws {
+        let machine = try MachineFactory.makeResearchMachine()
+        let table0 = ARM64VizMachineLayout.ramBase + 0x5000
+        let table1 = ARM64VizMachineLayout.ramBase + 0x6000
+        let table2 = ARM64VizMachineLayout.ramBase + 0x7000
+        let table3 = ARM64VizMachineLayout.ramBase + 0x8000
+        let taggedVirtual: GuestAddress = 0xb400_0000_0000_1000
+        let physical = ARM64VizMachineLayout.toyEntryPoint
+
+        try machine.vm.memory.write64(table1 | 0x3, at: table0)
+        try machine.vm.memory.write64(table2 | 0x3, at: table1)
+        try machine.vm.memory.write64(table3 | 0x3, at: table2)
+        try machine.vm.memory.write64(physical | 0x403, at: table3 + 8)
+        try writeSystemRegister(ARM64SystemRegister.ttbr0EL1, value: table0, into: machine.vm)
+        try writeSystemRegister(ARM64SystemRegister.ttbr1EL1, value: table3, into: machine.vm)
+        try writeSystemRegister(
+            ARM64SystemRegister.tcrEL1,
+            value: 16 | (UInt64(1) << 37),
+            into: machine.vm
+        )
+        try writeSystemRegister(ARM64SystemRegister.sctlrEL1, value: 1, into: machine.vm)
+
+        XCTAssertEqual(
+            try ARM64Stage1Translator.translate(
+                virtualAddress: taggedVirtual,
+                access: .dataRead,
+                vm: machine.vm
+            ),
+            physical
+        )
+    }
+
+    func testMMUStartsAtLevelOneFor39BitTTBR1AddressSpace() throws {
+        let machine = try MachineFactory.makeResearchMachine()
+        let level1 = ARM64VizMachineLayout.ramBase + 0x5000
+        let level2 = ARM64VizMachineLayout.ramBase + 0x6000
+        let level3 = ARM64VizMachineLayout.ramBase + 0x7000
+        let codeVirtual: GuestAddress = 0xffff_ffc0_0000_1000
+        let codePhysical = ARM64VizMachineLayout.toyEntryPoint
+
+        try machine.vm.memory.write64(level2 | 0x3, at: level1 + 0x100 * 8)
+        try machine.vm.memory.write64(level3 | 0x3, at: level2)
+        try machine.vm.memory.write64(codePhysical | 0x403, at: level3 + 8)
+        try machine.vm.loadBinary(littleEndianWords([0xd440_0000]), at: codePhysical)
+        machine.vm.reset(entryPoint: codeVirtual)
+        try writeSystemRegister(ARM64SystemRegister.ttbr1EL1, value: level1, into: machine.vm)
+        try writeSystemRegister(ARM64SystemRegister.tcrEL1, value: UInt64(25 << 16), into: machine.vm)
+        try writeSystemRegister(ARM64SystemRegister.sctlrEL1, value: 1, into: machine.vm)
+
+        let result = try machine.vm.run(maxSteps: 4)
+
+        XCTAssertEqual(result.stopReason, .halted)
+        XCTAssertEqual(machine.vm.cpu.pc, codeVirtual + 4)
+    }
+
     func testSnapshotRestoresCPUAndUARTOutput() throws {
         let machine = try MachineFactory.makeResearchMachine()
         _ = try ToyUARTGuestAdapter(message: "snap\n").load(into: machine.vm)
@@ -7778,10 +8250,18 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(artifact.kind, .restrictedPackage)
     }
 
+    func testBootArtifactClassifierRecognizesBundledAlpineArtifacts() {
+        XCTAssertEqual(BootArtifactClassifier.classify(name: "Image"), .arm64KernelImage)
+        XCTAssertEqual(BootArtifactClassifier.classify(name: "initramfs-minimal-ttyinit.cpio"), .initrd)
+        XCTAssertEqual(BootArtifactClassifier.classify(name: "out/rootfs.ext4"), .rootFilesystem)
+        XCTAssertEqual(BootArtifactClassifier.classify(name: "disk.img"), .diskImage)
+    }
+
     func testBootAdapterRegistryPlansLinuxDirectBoot() {
         let artifacts = [
             BootArtifactDescriptor(name: "Image", byteCount: 4096),
-            BootArtifactDescriptor(name: "initrd.cpio.gz", byteCount: 1024)
+            BootArtifactDescriptor(name: "initrd.cpio.gz", byteCount: 1024),
+            BootArtifactDescriptor(name: "rootfs.ext4", byteCount: 4096)
         ]
 
         let plans = BootAdapterRegistry.plans(for: artifacts)
@@ -7789,7 +8269,8 @@ final class ARM64VizCoreTests: XCTestCase {
 
         XCTAssertEqual(linuxPlan?.matchesArtifacts, true)
         XCTAssertEqual(linuxPlan?.canLaunchNow, false)
-        XCTAssertEqual(linuxPlan?.warnings, ["adapter can prepare VM state; full guest execution awaits Linux-grade MMU/device/interrupt completeness"])
+        XCTAssertEqual(linuxPlan?.adapter.optionalArtifactKinds.contains(.rootFilesystem), true)
+        XCTAssertEqual(plans.filter { $0.matchesArtifacts }.map { $0.adapter.identifier }, ["linux-direct"])
     }
 
     func testBootAdapterRegistryExcludesRemovedJavaScriptOS() {

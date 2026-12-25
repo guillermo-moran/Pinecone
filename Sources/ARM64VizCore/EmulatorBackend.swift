@@ -1,3 +1,4 @@
+import ARM64Interpreter
 import ARM64VizNative
 import Foundation
 
@@ -9,8 +10,6 @@ public enum ARM64FallbackInterpreterPolicy {
 
 public final class SoftwareARM64Backend: VirtualMachineBackend {
     public let name = "software-aarch64-subset"
-    public var collectPerformanceTimings = false
-    public var collectCacheStatistics = false
     public var enableBasicBlockExecution = true
     public var fallbackInterpreterPolicy: ARM64FallbackInterpreterPolicy = .diagnosticsOnly
     public private(set) var decodedInstructionCacheHits = 0
@@ -75,159 +74,103 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
     private let nativeInstructionCache = NativeInstructionCache()
     private let decodedBasicBlockCache = DecodedBasicBlockCache()
     private let decodedBasicBlockFrontCache = DecodedBasicBlockFrontCache()
-    private let nativeBlockCache: OpaquePointer?
-    private let nativeExecutionContext: OpaquePointer?
+    private let engine = NativeEngine()
+    private var nativeBlockCache: OpaquePointer? { engine.cache }
+    private var nativeExecutionContext: OpaquePointer? { engine.context }
     private var nativeMemorySession: NativeMemorySession?
-    private var nativeDetailedMemoryStatisticsEnabled = false
-    private var nativeDirectBulkMappingEnabled = true
     private var decodedBasicBlockKeysByCodePage: [GuestAddress: Set<BasicBlockCacheKey>] = [:]
     private var codeCacheGeneration: UInt64 = 0
     private let maxBasicBlockInstructions = 32
     private let nativeChainBlockLimit: UInt64 = 262_144
     private let decodeScratch = DecodeScratch(capacity: 32)
-    private let assemblyDiagnosticsLock = NSLock()
-    private var publishedAssemblyCacheDiagnostics: [String: UInt64] = [:]
-    private var assemblyCacheDiagnosticsEnabled = false
-    private var lastAssemblyCachePublication: UInt64 = 0
-    public init() {
-        nativeBlockCache = avz_native_block_cache_create()
-        nativeExecutionContext = avz_native_execution_context_create()
-        let assemblyOverride = ProcessInfo.processInfo.environment["PINECONE_ASSEMBLY_EXECUTOR"]
-#if os(iOS)
-        // The device-test configuration must also apply when launched outside Xcode.
-        let assemblyEnabled = assemblyOverride.map { $0 == "1" } ?? true
-#else
-        let assemblyEnabled = assemblyOverride == "1"
+    /// Reports the allocation result. All full-system vCPUs request a planner.
+    public let aceEnabled: Bool
+    private let aceCachePath: String
+    private var savedBlockVisits: UInt64 = 0
+
+    public convenience init() {
+        self.init(virtualCPUIndex: 0)
+    }
+
+    private static let defaultACECacheDirectory: URL = {
+        let files = FileManager.default
+        var namespace = "alpine"
+#if os(macOS)
+        // Benchmark kernels and the instruction oracle must not displace the
+        // Alpine guest working set. Other hosts also get a distinct namespace.
+        switch ProcessInfo.processInfo.processName {
+        case "arm64viz":
+            switch CommandLine.arguments.dropFirst().first {
+            case "benchmark-native": namespace = "benchmark"
+            case "diff-linux-blocks": namespace = "comparison"
+            case "run-linux-trace", "prepare-linux": break
+            default: namespace = "diagnostics"
+            }
+        default:
+            namespace = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+        }
 #endif
-        setNativeAssemblyExecutorEnabled(assemblyEnabled)
-        setNativeAssemblyChainingEnabled(
-            assemblyEnabled && ProcessInfo.processInfo.environment["PINECONE_ASSEMBLY_CHAINING"] == "1"
-        )
-        setNativeAssemblyBoundedEnabled(
-            assemblyEnabled && ProcessInfo.processInfo.environment["PINECONE_ASSEMBLY_BOUNDED"] == "1"
-        )
-        let diagnostics = ProcessInfo.processInfo.environment["PINECONE_ASSEMBLY_CACHE_DIAGNOSTICS"]
-        configureAssemblyCacheDiagnostics(enabled: diagnostics == "1" || diagnostics == "time",
-                                          timing: diagnostics == "time")
-#if os(iOS)
-        // Older threaded experiments remain explicit alternatives, not a second executor.
-        setNativeThreadedPrototypeEnabled(
-            !assemblyEnabled && ProcessInfo.processInfo.environment["PINECONE_THREADED_PROTOTYPE"] == "1"
-        )
-        setNativeThreadedMemoryEnabled(
-            ProcessInfo.processInfo.environment["PINECONE_THREADED_MEMORY"] == "1"
-        )
+        let component = "me.gmoran.pinecone/ACE/\(namespace)"
+        let temporary = files.temporaryDirectory.appendingPathComponent(component, isDirectory: true)
+        if let directory = files.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(component, isDirectory: true) {
+            do {
+                try files.createDirectory(at: directory, withIntermediateDirectories: true)
+                if files.isWritableFile(atPath: directory.path) { return directory }
+            } catch {
+                // Sandboxed CLI launches can only write to their temporary directory.
+            }
+        }
+        return temporary
+    }()
+
+    init(virtualCPUIndex: Int, cacheDirectory: URL = SoftwareARM64Backend.defaultACECacheDirectory) {
+        let context = engine.context
+        aceEnabled = avz_native_execution_context_ace_statistics(context).cache_bytes != 0
+        let files = FileManager.default
+        var destination = cacheDirectory.appendingPathComponent("vcpu\(virtualCPUIndex).plans")
+#if os(macOS)
+        // Offline comparisons give each trial a separate snapshot destination.
+        if let path = ProcessInfo.processInfo.environment["PINECONE_ACE_CACHE"], !path.isEmpty,
+           ProcessInfo.processInfo.processName == "arm64viz" {
+            let url = URL(fileURLWithPath: path)
+            if files.isWritableFile(atPath: url.deletingLastPathComponent().path) {
+                destination = virtualCPUIndex == 0 ? url : url.appendingPathExtension("vcpu\(virtualCPUIndex)")
+            }
+        }
 #endif
+        aceCachePath = destination.path
+        do {
+            try files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        } catch {
+            FileHandle.standardError.write(Data("ACE snapshot directory unavailable (\(error)).\n".utf8))
+        }
+        if !aceEnabled {
+            FileHandle.standardError.write(Data("ACE could not allocate a plan cache for vCPU \(virtualCPUIndex).\n".utf8))
+        } else if files.fileExists(atPath: aceCachePath),
+                  avz_native_execution_context_load_ace_cache(context, aceCachePath) == 0 {
+            FileHandle.standardError.write(Data("ACE could not restore \(aceCachePath). Starting with a cold cache.\n".utf8))
+        }
     }
 
-    public func setNativeThreadedPrototypeEnabled(_ enabled: Bool) {
-        avz_native_execution_context_set_threaded_prototype(nativeExecutionContext, enabled ? 1 : 0)
-    }
-
-    public func setNativeAssemblyExecutorEnabled(_ enabled: Bool) {
-        avz_native_execution_context_set_assembly_executor(nativeExecutionContext, enabled ? 1 : 0)
-    }
-
-    public var nativeAssemblyStatistics: [String: UInt64] {
-        let counters = avz_native_execution_context_assembly_statistics(nativeExecutionContext)
-        let chains = avz_native_execution_context_assembly_chain_statistics(nativeExecutionContext)
-        return ["enabled": counters.enabled, "blocks": counters.blocks, "steps": counters.steps,
-                "boundaries": counters.boundaries, "faults": counters.faults,
-                "chainEnabled": chains.enabled, "chainRuns": chains.runs,
-                "chainVisits": chains.visits, "chainSteps": chains.steps,
-                "boundedEnabled": chains.bounded_enabled, "boundedRuns": chains.bounded_runs,
-                "boundedVisits": chains.bounded_visits, "boundedSteps": chains.bounded_steps]
-    }
-
-    /// Configure before starting the vCPU; no executor default is changed.
-    public func setNativeAssemblyChainingEnabled(_ enabled: Bool) {
-        avz_native_execution_context_set_assembly_chaining(nativeExecutionContext, enabled ? 1 : 0)
-    }
-
-    /// Requires assembly and chaining; configure before starting the vCPU.
-    public func setNativeAssemblyBoundedEnabled(_ enabled: Bool) {
-        avz_native_execution_context_set_assembly_bounded(nativeExecutionContext, enabled ? 1 : 0)
-    }
-
-    /// Call only before starting the vCPU or on its owning execution thread.
-    /// A diagnostic window does not clear or rewarm the decoded/program caches.
+    /// Call from the vCPU owner between slices or after its worker has stopped.
+    /// Each atomic snapshot contains complete plans validated against raw guest
+    /// words. A short-lived idle CPU must not overwrite a useful warm cache.
     @discardableResult
-    public func configureAssemblyCacheDiagnostics(enabled: Bool, timing: Bool = false) -> Bool {
-        let flags = enabled ? UInt32(timing ? AVZ_CACHE_DIAGNOSTICS_PREPARATION_TIME : AVZ_CACHE_DIAGNOSTICS_COUNTS) : 0
-        let accepted = avz_native_block_cache_diagnostics_begin(nativeBlockCache, flags) != 0
-        assemblyCacheDiagnosticsEnabled = enabled && accepted
-        publishAssemblyCacheDiagnostics(force: true)
-        return accepted
-    }
-
-    /// Thread-safe copy; the cache itself is never inspected by the consumer.
-    public var nativeAssemblyCacheDiagnostics: [String: UInt64] {
-        assemblyDiagnosticsLock.lock()
-        defer { assemblyDiagnosticsLock.unlock() }
-        return publishedAssemblyCacheDiagnostics
-    }
-
-    // Owner-thread only, including forced publications at test boundaries.
-    func publishAssemblyCacheDiagnostics(force: Bool = false) {
-        guard force || assemblyCacheDiagnosticsEnabled else { return }
-        let now = DispatchTime.now().uptimeNanoseconds
-        guard force || now &- lastAssemblyCachePublication >= 1_000_000_000 else { return }
-        lastAssemblyCachePublication = now
-        let c = avz_native_block_cache_diagnostics_snapshot(nativeBlockCache)
-        let snapshot: [String: UInt64] = [
-            "compiled": UInt64(c.compiled), "enabled": UInt64(c.enabled),
-            "timingEnabled": UInt64(c.timing_enabled), "capacity": UInt64(c.program_capacity),
-            "programByteBudget": c.program_byte_budget,
-            "protectedByteBudget": c.protected_byte_budget,
-            "protectedProgramBytes": c.protected_program_bytes,
-            "promotions": c.promotions, "protectedDemotions": c.protected_demotions,
-            "budgetEvictions": c.budget_evictions, "budgetRejections": c.budget_rejections,
-            "maxRetirementsPerAdmission": c.max_retirements_per_admission,
-            "peakAdmissionRetirements": c.peak_admission_retirements,
-            "publishedHostNanoseconds": now,
-            "requests": c.requests, "invalidRequests": c.invalid_requests,
-            "staleRequests": c.stale_requests, "hits": c.program_hits, "misses": c.program_misses,
-            "negativeHits": c.negative_hits, "semanticRejections": c.semantic_rejections,
-            "preparations": c.preparation_attempts, "allocations": c.program_allocations,
-            "nullPreparations": c.preparation_null_results,
-            "unsupportedPreparations": c.unsupported_preparations,
-            "memoryDeniedPreparations": c.memory_denied_preparations,
-            "admissions": c.admissions, "repreparations": c.positive_repreparations,
-            "evictions": c.positive_evictions, "evictionsWithFreeSlots": c.evictions_with_free_slots,
-            "reusedEvictions": c.reused_positive_evictions,
-            "evictedHits": c.evicted_program_hits, "entryReleases": c.entry_releases,
-            "clearReleases": c.clear_releases, "transientReleases": c.transient_releases,
-            "timedPreparations": c.preparation_timed_samples,
-            "preparationNanoseconds": c.preparation_ns, "maxPreparationNanoseconds": c.preparation_max_ns,
-            "clockFailures": c.preparation_clock_failures,
-            "allocatedProgramBytes": c.allocated_program_bytes,
-            "ownedPrograms": c.cache_owned_programs, "ownedProgramBytes": c.cache_owned_program_bytes,
-            "peakOwnedPrograms": c.peak_cache_owned_programs,
-            "peakOwnedProgramBytes": c.peak_cache_owned_program_bytes,
-            "peakPreparationLiveBytes": c.peak_preparation_live_bytes,
-            "cacheStorageBytes": c.cache_storage_bytes, "slotStorageBytes": c.assembly_slot_storage_bytes
-        ]
-        assemblyDiagnosticsLock.lock()
-        publishedAssemblyCacheDiagnostics = snapshot
-        assemblyDiagnosticsLock.unlock()
-    }
-
-    public func setNativeThreadedMemoryEnabled(_ enabled: Bool) {
-        avz_native_execution_context_set_threaded_memory(nativeExecutionContext, enabled ? 1 : 0)
-    }
-
-    public var nativeThreadedPrototypeStatistics: [String: UInt64] {
-        let counters = avz_native_execution_context_threaded_statistics(nativeExecutionContext)
-        return ["enabled": counters.enabled, "blocks": counters.blocks, "steps": counters.steps,
-                "memoryEnabled": counters.memory_enabled,
-                "memoryBoundaries": counters.memory_boundaries,
-                "memoryFaults": counters.memory_faults]
+    public func saveACECache() -> Bool {
+        guard aceEnabled else { return false }
+        let visits = avz_native_execution_context_ace_statistics(nativeExecutionContext).block_visits
+        guard visits != savedBlockVisits else { return true }
+        guard avz_native_execution_context_save_ace_cache(nativeExecutionContext, aceCachePath) != 0,
+              avz_native_execution_context_save_ace_profile(nativeExecutionContext, aceCachePath + ".profile") != 0
+        else { return false }
+        savedBlockVisits = visits
+        return true
     }
 
     deinit {
+        saveACECache()
         nativeMemorySession = nil
-        avz_native_execution_context_destroy(nativeExecutionContext)
-        avz_native_block_cache_destroy(nativeBlockCache)
     }
 
     public func invalidateTranslationCache(for vm: VirtualMachine) {
@@ -292,6 +235,12 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             ineligibleGadgets = []
         }
         let blockCacheStatistics = avz_native_block_cache_statistics(nativeBlockCache)
+        var aceStats = avz_native_execution_context_ace_statistics(nativeExecutionContext)
+        let tokenExecutions = withUnsafeBytes(of: &aceStats.token_counts) { bytes in
+            Dictionary(uniqueKeysWithValues: bytes.bindMemory(to: UInt64.self).enumerated().compactMap {
+                (id, count) -> (String, UInt64)? in count == 0 ? nil : (String(id), count)
+            })
+        }
         return ARM64BackendPerformanceSnapshot(
             decodedBasicBlockExecutions: decodedBasicBlockExecutions,
             decodedBasicBlockSteps: decodedBasicBlockSteps,
@@ -347,7 +296,38 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             nativeBatchPrefetchLimit: blockCacheStatistics.batch_prefetch_limit,
             nativeIneligibleGadgets: ineligibleGadgets,
             decodedFallbackGadgets: fallbackGadgets,
-            unsupportedInstructions: unsupported
+            unsupportedInstructions: unsupported,
+            ace: aceEnabled ? .init(
+                blockVisits: aceStats.block_visits,
+                plannedBlocks: aceStats.planned_blocks,
+                tokenDispatches: aceStats.token_dispatches,
+                fusedSteps: aceStats.fused_steps,
+                loopIterations: aceStats.loop_iterations,
+                profiledBlocks: aceStats.profiled_blocks,
+                cacheLookups: aceStats.cache_lookups,
+                cacheHits: aceStats.cache_hits,
+                constructions: aceStats.constructions,
+                promotions: aceStats.promotions,
+                demotions: aceStats.demotions,
+                evictions: aceStats.evictions,
+                cacheBytes: aceStats.cache_bytes,
+                cacheAdmissionSkips: aceStats.cache_admission_skips,
+                constructionNanoseconds: aceStats.construction_ns,
+                scalarSamples: aceStats.scalar_samples,
+                fusedSamples: aceStats.fused_samples,
+                scalarSampleNanoseconds: aceStats.scalar_sample_ns,
+                fusedSampleNanoseconds: aceStats.fused_sample_ns,
+                timingDemotions: aceStats.timing_demotions,
+                hintHits: aceStats.hint_hits,
+                negativeHintHits: aceStats.negative_hint_hits,
+                lookupSamples: aceStats.lookup_samples,
+                lookupNanoseconds: aceStats.lookup_ns,
+                missSamples: aceStats.miss_samples,
+                missLookupNanoseconds: aceStats.miss_lookup_ns,
+                missBlockSamples: aceStats.miss_block_samples,
+                missBlockNanoseconds: aceStats.miss_block_ns,
+                tokenExecutions: tokenExecutions
+            ) : nil
         )
     }
 
@@ -395,33 +375,6 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
 
     public func resetNativeHotPCProfile() {
         avz_native_execution_context_reset_hot_pc_profile(nativeExecutionContext)
-    }
-
-    public func setNativeHotPCProfilingEnabled(_ enabled: Bool) {
-        avz_native_execution_context_set_hot_pc_profiling(
-            nativeExecutionContext,
-            enabled ? 1 : 0
-        )
-    }
-
-    public func setNativeDetailedMemoryStatisticsEnabled(_ enabled: Bool) {
-        nativeDetailedMemoryStatisticsEnabled = enabled
-        if let session = nativeMemorySession {
-            avz_native_memory_fast_path_set_detailed_statistics_enabled(
-                session.fastPath,
-                enabled ? 1 : 0
-            )
-        }
-    }
-
-    public func setNativeDirectBulkMappingEnabled(_ enabled: Bool) {
-        nativeDirectBulkMappingEnabled = enabled
-        if let session = nativeMemorySession {
-            avz_native_memory_fast_path_set_direct_bulk_mapping_enabled(
-                session.fastPath,
-                enabled ? 1 : 0
-            )
-        }
     }
 
     public func invalidateCodeCache(physicalAddress: GuestAddress, byteCount: UInt64) {
@@ -507,7 +460,6 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
     }
 
     public func run(vm: VirtualMachine, maxSteps: Int) throws -> RunResult {
-        defer { publishAssemblyCacheDiagnostics() }
         var steps = 0
         var nextDeadlineCheckStep = 256
         let ownsRunDeadline = vm.currentRunDeadlineNanoseconds == nil
@@ -564,7 +516,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             if canUseDecodedBasicBlocks(vm),
                let block = try cachedDecodedBasicBlock(for: vm),
                block.instructions.count <= maxSteps - steps {
-                if let nativeOutcome = executeNativeBasicBlockIfPossible(
+                if let nativeOutcome = try executeNativeBasicBlockIfPossible(
                     block,
                     vm: vm,
                     maxSteps: maxSteps - steps
@@ -722,6 +674,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         let key: BasicBlockCacheKey
         let instructions: [DecodedBlockInstruction]
         let nativeInstructions: [AVZNativeInstruction]
+        let nativeSemanticCandidates: [UInt8]
         let physicalRanges: [CodeCachePhysicalRange]
         let nativeEligible: Bool
         let usesVectorState: Bool
@@ -737,6 +690,20 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             self.key = key
             self.instructions = instructions
             self.nativeInstructions = nativeInstructions
+            self.nativeSemanticCandidates = nativeInstructions.withUnsafeBufferPointer { buffer in
+                guard let baseAddress = buffer.baseAddress else {
+                    return []
+                }
+                return buffer.indices.map { index in
+                    avz_native_classify_semantic_candidate(
+                        baseAddress,
+                        buffer.count,
+                        index,
+                        index == 0 ? 1 : 0,
+                        0
+                    )
+                }
+            }
             self.physicalRanges = physicalRanges
             self.nativeEligible = nativeEligible
             self.usesVectorState = usesVectorState
@@ -1938,8 +1905,11 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
 
             let pageOffset = virtualAddress & 0xfff
             let virtualPage = virtualAddress & ~UInt64(0xfff)
-            let usesTTBR1 = (virtualAddress >> 63) == 1
             let tcr = vm.translationTCR_EL1
+            let usesTTBR1 = ARM64Stage1Translator.usesTTBR1(
+                virtualAddress: virtualAddress,
+                tcr: tcr
+            )
             let ttbr = usesTTBR1 ? vm.translationTTBR1_EL1 : vm.translationTTBR0_EL1
             let key = NativePageCacheKey(
                 virtualPage: virtualPage,
@@ -1974,7 +1944,10 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             tcr: UInt64,
             ttbr: UInt64
         ) throws -> GuestAddress {
-            let usesTTBR1 = (virtualAddress >> 63) == 1
+            let usesTTBR1 = ARM64Stage1Translator.usesTTBR1(
+                virtualAddress: virtualAddress,
+                tcr: tcr
+            )
             let sizeOffset = usesTTBR1 ? 16 : 0
             let tsz = Int((tcr >> UInt64(sizeOffset)) & 0x3f)
             let inputAddressSize = 64 - tsz
@@ -2002,7 +1975,10 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                 virtualAddress: effectiveVA,
                 originalVirtualAddress: virtualAddress,
                 access: access,
-                tableBase: tableBase
+                tableBase: tableBase,
+                startLevel: ARM64Stage1Translator.initial4KBLookupLevel(
+                    inputAddressSize: inputAddressSize
+                )
             )
         }
 
@@ -2010,11 +1986,12 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             virtualAddress: GuestAddress,
             originalVirtualAddress: GuestAddress,
             access: GuestMemoryAccessKind,
-            tableBase: GuestAddress
+            tableBase: GuestAddress,
+            startLevel: Int
         ) throws -> GuestAddress {
             var currentTable = tableBase
 
-            for level in 0...3 {
+            for level in startLevel...3 {
                 let shift = 39 - (level * 9)
                 let index = (virtualAddress >> UInt64(shift)) & 0x1ff
                 let descriptorAddress = currentTable + index * 8
@@ -2302,14 +2279,8 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             avz_native_memory_fast_path_destroy(fastPath)
             return nil
         }
-        avz_native_memory_fast_path_set_detailed_statistics_enabled(
-            fastPath,
-            nativeDetailedMemoryStatisticsEnabled ? 1 : 0
-        )
-        avz_native_memory_fast_path_set_direct_bulk_mapping_enabled(
-            fastPath,
-            nativeDirectBulkMappingEnabled ? 1 : 0
-        )
+        avz_native_memory_fast_path_set_detailed_statistics_enabled(fastPath, 1)
+        avz_native_memory_fast_path_set_direct_bulk_mapping_enabled(fastPath, 1)
         memoryContext.fastPath = fastPath
         avz_native_memory_fast_path_set_instruction_translator(
             fastPath,
@@ -2381,6 +2352,15 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
     ) -> Int {
         guard requestedSteps > 0 else {
             return 0
+        }
+        // Parallel vCPUs use a shared host-monotonic counter. The native
+        // service boundary already refreshes that clock every 1,024 retired
+        // instructions and exits when a timer IRQ becomes due. Converting a
+        // host-clock tick distance back into an instruction allowance here is
+        // both dimensionally wrong and can collapse execution to one-step
+        // bursts around a deadline.
+        if vm.nativeCounterClock != nil {
+            return requestedSteps
         }
         guard vm.timerCyclesPerInstruction > 0 else {
             return requestedSteps
@@ -2483,16 +2463,12 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
 
     private func cachedDecodedBasicBlock(for vm: VirtualMachine, key: BasicBlockCacheKey) throws -> DecodedBasicBlock? {
         if let block = decodedBasicBlockFrontCache.block(for: key) {
-            if collectCacheStatistics {
-                decodedBasicBlockCacheHits &+= 1
-            }
+            decodedBasicBlockCacheHits &+= 1
             return block
         }
         if let block = decodedBasicBlockCache.block(for: key) {
             decodedBasicBlockFrontCache.store(block)
-            if collectCacheStatistics {
-                decodedBasicBlockCacheHits &+= 1
-            }
+            decodedBasicBlockCacheHits &+= 1
             return block
         }
 
@@ -2505,9 +2481,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         }
         decodedBasicBlockFrontCache.store(block)
         indexCodePages(for: block)
-        if collectCacheStatistics {
-            decodedBasicBlockCacheMisses &+= 1
-        }
+        decodedBasicBlockCacheMisses &+= 1
         return block
     }
 
@@ -2518,16 +2492,12 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         memoryContext: NativeMemoryContext
     ) throws -> DecodedBasicBlock? {
         if let block = decodedBasicBlockFrontCache.block(for: key) {
-            if collectCacheStatistics {
-                decodedBasicBlockCacheHits &+= 1
-            }
+            decodedBasicBlockCacheHits &+= 1
             return block
         }
         if let block = decodedBasicBlockCache.block(for: key) {
             decodedBasicBlockFrontCache.store(block)
-            if collectCacheStatistics {
-                decodedBasicBlockCacheHits &+= 1
-            }
+            decodedBasicBlockCacheHits &+= 1
             return block
         }
 
@@ -2540,9 +2510,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         }
         decodedBasicBlockFrontCache.store(block)
         indexCodePages(for: block)
-        if collectCacheStatistics {
-            decodedBasicBlockCacheMisses &+= 1
-        }
+        decodedBasicBlockCacheMisses &+= 1
         return block
     }
 
@@ -2706,7 +2674,9 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
 
     private func nativeInstructionUsesVectorState(_ kind: UInt16) -> Bool {
         switch Int(kind) {
-        case AVZ_NATIVE_OP_SIMD_MOVE_VECTOR_ELEMENT_TO_GENERAL,
+        case AVZ_NATIVE_OP_SIMD_FP_LOAD_LITERAL,
+             AVZ_NATIVE_OP_SIMD_SATURATING_MULTIPLY_HIGH,
+             AVZ_NATIVE_OP_SIMD_MOVE_VECTOR_ELEMENT_TO_GENERAL,
              AVZ_NATIVE_OP_FP_SCALAR_GENERAL_MOVE,
              AVZ_NATIVE_OP_FP_SCALAR_REGISTER_MOVE,
              AVZ_NATIVE_OP_FP_SCALAR_IMMEDIATE_MOVE,
@@ -2745,6 +2715,8 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
              AVZ_NATIVE_OP_SIMD_TABLE_LOOKUP,
              AVZ_NATIVE_OP_SIMD_PERMUTE_TWO_VECTOR,
              AVZ_NATIVE_OP_SIMD_ADD_VECTOR,
+             AVZ_NATIVE_OP_SIMD_HALVING_ADD_SUBTRACT,
+             AVZ_NATIVE_OP_SIMD_SHA256,
              AVZ_NATIVE_OP_SIMD_COMPARE_EQUAL_VECTOR,
              AVZ_NATIVE_OP_SIMD_COUNT_SET_BITS,
              AVZ_NATIVE_OP_SIMD_COUNT_LEADING_ZEROS,
@@ -2777,7 +2749,8 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         switch Int(kind) {
         case AVZ_NATIVE_OP_LOAD_ACQUIRE_STORE_RELEASE,
              AVZ_NATIVE_OP_LOAD_STORE_EXCLUSIVE,
-             AVZ_NATIVE_OP_LOAD_STORE_EXCLUSIVE_PAIR:
+             AVZ_NATIVE_OP_LOAD_STORE_EXCLUSIVE_PAIR,
+             AVZ_NATIVE_OP_LSE_ATOMIC:
             return true
         default:
             return false
@@ -3125,7 +3098,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                         return NativeBurstLoopResult.yielded
                     }
 
-                    var blockKey = AVZNativeBlockKey(
+                    let blockKey = AVZNativeBlockKey(
                         pc: 0,
                         sctlr_el1: vm.translationSCTLR_EL1,
                         tcr_el1: vm.translationTCR_EL1,
@@ -3155,34 +3128,19 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                         nextDeadlineCheckStep: nextDeadlineCheckStep,
                         hostPreemptionGeneration: hostPreemptionGeneration
                     )
-                    let nativeStart = collectPerformanceTimings ? DispatchTime.now().uptimeNanoseconds : 0
-                    let result = avz_native_execution_context_run_cached_chain_checkpointed_fast_memory(
-                        nativeExecutionContext,
-                        nativeBlockCache,
-                        &blockKey,
-                        UInt64(nativeStepLimit),
-                        UInt64(maxSteps - totalSteps),
-                        nativeChainBlockLimit,
-                        max(1, vm.nativeCheckpointBlockInterval),
-                        nativeChainCheckpoint,
-                        Unmanaged.passUnretained(checkpoint).toOpaque(),
-                        avz_native_fast_fetch_instruction,
-                        UnsafeMutableRawPointer(fastMemoryContext),
-                        avz_native_fast_memory_read,
-                        avz_native_fast_memory_write,
-                        avz_native_fast_memory_can_access,
-                        avz_native_fast_memory_fill,
-                        avz_native_fast_read_system_register,
-                        avz_native_fast_write_system_register,
-                        avz_native_fast_execute_system_instruction,
-                        avz_native_fast_exception_return,
-                        avz_native_fast_synchronous_exception,
-                        avz_native_fast_wait,
-                        UnsafeMutableRawPointer(fastMemoryContext)
+                    let nativeStart = DispatchTime.now().uptimeNanoseconds
+                    let result = engine.run(
+                        key: blockKey,
+                        memory: fastMemoryContext,
+                        initialStepLimit: UInt64(nativeStepLimit),
+                        maxSteps: UInt64(maxSteps - totalSteps),
+                        maxBlocks: nativeChainBlockLimit,
+                        checkpointInterval: max(1, vm.nativeCheckpointBlockInterval),
+                        checkpoint: nativeChainCheckpoint,
+                        checkpointContext: Unmanaged.passUnretained(checkpoint).toOpaque(),
+                        systemCallbacks: true
                     )
-                    if collectPerformanceTimings {
-                        nativeBasicBlockNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- nativeStart
-                    }
+                    nativeBasicBlockNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- nativeStart
                     nativeDirectLinkHits += Int(clamping: result.direct_link_hits)
                     nativeDirectLinkMisses += Int(clamping: result.direct_link_misses)
                     nativeSuperblockHits += Int(clamping: result.superblock_hits)
@@ -3197,16 +3155,19 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                     nextDeadlineCheckStep = checkpoint.nextDeadlineCheckStep
                     stopReason = checkpoint.stopReason
                     translationFault = checkpoint.translationFault ?? memoryContext.translationFault
+                    if result.status == UInt32(AVZ_NATIVE_STATUS_RESOURCE_FAILURE) {
+                        throw VMError.deviceError("native C code cache could not allocate host storage")
+                    }
                     if checkpoint.blockedPinnedDeviceAccess {
                         return NativeBurstLoopResult.blockedPinnedDeviceAccess
                     }
                     if translationFault != nil {
                         return NativeBurstLoopResult.yielded
                     }
-                    if result.status == UInt32(AVZ_TP_STATUS_MEMORY_FAULT) {
+                    if result.status == UInt32(AVZ_NATIVE_STATUS_MEMORY_FAULT) {
                         // A helper may already have touched MMIO. Never retry an
                         // unclassified failed access through another executor.
-                        throw VMError.deviceError("native threaded memory access failed at PC 0x\(String(avz_native_execution_context_pc(nativeExecutionContext), radix: 16))")
+                        throw VMError.deviceError("native C memory access failed at PC 0x\(String(avz_native_execution_context_pc(nativeExecutionContext), radix: 16))")
                     }
                     if result.blocks == 0, let fault = memoryContext.translationFault {
                         translationFault = fault
@@ -3404,7 +3365,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         _ block: DecodedBasicBlock,
         vm: VirtualMachine,
         maxSteps: Int
-    ) -> NativeBasicBlockExecutionOutcome? {
+    ) throws -> NativeBasicBlockExecutionOutcome? {
         guard maxSteps > 0,
               block.nativeEligible,
               vm.cpu.pc == block.key.pc,
@@ -3428,7 +3389,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             return nil
         }
 
-        let nativeStart = collectPerformanceTimings ? DispatchTime.now().uptimeNanoseconds : 0
+        let nativeStart = DispatchTime.now().uptimeNanoseconds
         guard let memorySession = memorySession(for: vm) else {
             return nil
         }
@@ -3440,34 +3401,38 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             recordNativeMemoryStatistics(memorySession.takeStatisticsDelta())
         }
         let result = block.nativeInstructions.withUnsafeBufferPointer { instructionBuffer in
-            registers.withUnsafeMutableBufferPointer { registerBuffer in
-                runNativeDecodedBlock(
-                    instructions: instructionBuffer,
-                    basePC: block.key.pc,
-                    maxSteps: nativeStepLimit,
-                    registers: registerBuffer,
-                    vectorLows: &vectorLows,
-                    vectorHighs: &vectorHighs,
-                    usesVectorState: block.usesVectorState,
-                    sp: &sp,
-                    pc: &pc,
-                    pstate: &pstate,
-                    exclusiveAddress: &exclusiveAddress,
-                    exclusiveGeneration: &exclusiveGeneration,
-                    exclusiveSize: &exclusiveSize,
-                    exclusiveValid: &exclusiveValid,
-                    halted: &halted,
-                    memoryContext: memoryContext
-                )
+            block.nativeSemanticCandidates.withUnsafeBufferPointer { semanticCandidateBuffer in
+                registers.withUnsafeMutableBufferPointer { registerBuffer in
+                    runNativeDecodedBlock(
+                        instructions: instructionBuffer,
+                        semanticCandidates: semanticCandidateBuffer,
+                        basePC: block.key.pc,
+                        maxSteps: nativeStepLimit,
+                        registers: registerBuffer,
+                        vectorLows: &vectorLows,
+                        vectorHighs: &vectorHighs,
+                        usesVectorState: block.usesVectorState,
+                        sp: &sp,
+                        pc: &pc,
+                        pstate: &pstate,
+                        exclusiveAddress: &exclusiveAddress,
+                        exclusiveGeneration: &exclusiveGeneration,
+                        exclusiveSize: &exclusiveSize,
+                        exclusiveValid: &exclusiveValid,
+                        halted: &halted,
+                        memoryContext: memoryContext
+                    )
+                }
             }
         }
-        if collectPerformanceTimings {
-            nativeBasicBlockNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- nativeStart
-        }
+        nativeBasicBlockNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- nativeStart
 
         let executedSteps = Int(result.steps)
         let nativeTranslationFault = memoryContext.translationFault
         let accountedSteps = executedSteps + (nativeTranslationFault == nil ? 0 : 1)
+        if result.status == UInt32(AVZ_NATIVE_STATUS_RESOURCE_FAILURE) {
+            throw VMError.deviceError("native C code cache could not allocate host storage")
+        }
         guard accountedSteps > 0 else {
             if result.status == AVZ_NATIVE_STATUS_UNSUPPORTED {
                 nativeBasicBlockUnsupportedExits += 1
@@ -3575,6 +3540,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
 
     private func runNativeDecodedBlock(
         instructions: UnsafeBufferPointer<AVZNativeInstruction>,
+        semanticCandidates: UnsafeBufferPointer<UInt8>? = nil,
         basePC: GuestAddress,
         maxSteps: Int,
         registers: UnsafeMutableBufferPointer<UInt64>,
@@ -3633,9 +3599,10 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         if usesVectorState {
             result = vectorLows.withUnsafeMutableBufferPointer { vectorLowBuffer in
                 vectorHighs.withUnsafeMutableBufferPointer { vectorHighBuffer in
-                    avz_native_run_threaded_decoded_block_full_registers_with_exclusive(
+                    avz_native_run_threaded_decoded_block_full_registers_with_exclusive_and_semantic_candidates(
                         instructions.baseAddress,
                         instructions.count,
+                        semanticCandidates?.baseAddress,
                         basePC,
                         UInt64(maxSteps),
                         registers.baseAddress,
@@ -3666,9 +3633,10 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                 }
             }
         } else {
-            result = avz_native_run_threaded_decoded_block_full_registers_with_exclusive(
+            result = avz_native_run_threaded_decoded_block_full_registers_with_exclusive_and_semantic_candidates(
                 instructions.baseAddress,
                 instructions.count,
+                semanticCandidates?.baseAddress,
                 basePC,
                 UInt64(maxSteps),
                 registers.baseAddress,
@@ -4090,6 +4058,15 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                 return 1
             }
             let blockSize = UInt64(4) << UInt64(dczid & 0xf)
+            if let fastPath = nativeContext.fastPath {
+                return avz_native_fast_memory_fill(
+                    UnsafeMutableRawPointer(fastPath),
+                    operand & ~(blockSize - 1),
+                    blockSize,
+                    0,
+                    8
+                )
+            }
             do {
                 return try nativeContext.fillRAM(
                     operand & ~(blockSize - 1),
@@ -4218,14 +4195,12 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         vm: VirtualMachine,
         startingStep: Int
     ) throws -> BasicBlockExecutionOutcome {
-        let fallbackStart = collectPerformanceTimings ? DispatchTime.now().uptimeNanoseconds : 0
+        let fallbackStart = DispatchTime.now().uptimeNanoseconds
         decodedBasicBlockExecutions += 1
         var executedSteps = 0
         defer {
             decodedBasicBlockSteps += executedSteps
-            if collectPerformanceTimings {
-                decodedBasicBlockNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- fallbackStart
-            }
+            decodedBasicBlockNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- fallbackStart
         }
 
         for entry in block.instructions {
@@ -4259,11 +4234,9 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
     }
 
     private func executeSingleInstructionCycle(_ vm: VirtualMachine, stepNumber: Int) throws -> RunStopReason? {
-        let instructionStart = collectPerformanceTimings ? DispatchTime.now().uptimeNanoseconds : 0
+        let instructionStart = DispatchTime.now().uptimeNanoseconds
         defer {
-            if collectPerformanceTimings {
-                singleInstructionNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- instructionStart
-            }
+            singleInstructionNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- instructionStart
         }
         let pcBeforeInstruction = vm.cpu.pc
         let pstateBeforeInstruction = vm.cpu.pstate
@@ -4304,10 +4277,6 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         }
         _ = cachedDecodedInstruction(for: instruction)
 
-        if (instruction & 0xffff_f0ff) == 0xd503_305f {
-            return false
-        }
-
         let cachedNative = cachedNativeInstruction(for: instruction)
         guard cachedNative.supported else {
             return false
@@ -4327,7 +4296,12 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         var halted: UInt8 = vm.cpu.halted ? 1 : 0
         let sharedMemorySession: NativeMemorySession?
         let memoryContext: NativeMemoryContext
-        if nativeInstructionRequiresSharedExclusiveMemory(cachedNative.nativeInstruction.kind) {
+        let isDCZVA = cachedNative.nativeInstruction.kind == AVZ_NATIVE_OP_SYSTEM_INSTRUCTION &&
+            (instruction & 0xffff_ffe0) == 0xd50b_7420
+        // DC ZVA writes guest memory and must use the tracked native session so
+        // its fast fill preserves translation faults and write observation.
+        if nativeInstructionRequiresSharedExclusiveMemory(cachedNative.nativeInstruction.kind) ||
+            isDCZVA {
             guard let session = memorySession(for: vm) else {
                 return false
             }
@@ -4375,6 +4349,9 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             }
         }
 
+        if result.status == UInt32(AVZ_NATIVE_STATUS_RESOURCE_FAILURE) {
+            throw VMError.deviceError("native C code cache could not allocate host storage")
+        }
         guard result.steps > 0 || memoryContext.translationFault != nil else {
             if result.status == UInt32(AVZ_NATIVE_STATUS_UNSUPPORTED), result.unsupported_instruction != 0 {
                 recordUnsupportedInstruction(result.unsupported_instruction)
@@ -4687,7 +4664,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             return
         }
 
-        if (instruction & 0x7fe0_c000) == 0x1ac0_0000 {
+        if (instruction & 0x7fe0_0000) == 0x1ac0_0000 {
             try executeDataProcessingTwoSource(vm, instruction: instruction)
             return
         }
@@ -4716,6 +4693,12 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                 is64Bit: ((instruction >> 31) & 0x1) == 1
             )
             return
+        }
+
+        if isLSEAtomicRMWEncoding(instruction) ||
+            isLSECompareExchangeEncoding(instruction) ||
+            isLSECompareExchangePairEncoding(instruction) {
+            throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
         }
 
         if (instruction & 0x3fa0_0000) == 0x0820_0000 {
@@ -5107,6 +5090,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         case systemRegisterWrite
         case pcRelativeAddress(page: Bool)
         case loadLiteral
+        case simdFPLoadLiteral(bytes: Int)
         case compareAndBranch
         case testAndBranch
         case conditionalCompareRegister
@@ -5130,6 +5114,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         case addSubExtendedRegister
         case moveWide
         case addSubImmediate
+        case nativeLSEAtomic
         case loadStoreExclusivePair
         case loadStoreExclusive
         case loadAcquireStoreRelease
@@ -5204,6 +5189,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             case .advancePC,
                  .pcRelativeAddress,
                  .loadLiteral,
+                 .simdFPLoadLiteral,
                  .compareAndBranch,
                  .testAndBranch,
                  .conditionalCompareRegister,
@@ -5227,6 +5213,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                  .addSubExtendedRegister,
                  .moveWide,
                  .addSubImmediate,
+                 .nativeLSEAtomic,
                  .loadStoreExclusivePair,
                  .loadStoreExclusive,
                  .loadAcquireStoreRelease,
@@ -5336,6 +5323,10 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             return BasicBlockGadget(name: "load-literal") { backend, vm, instruction, _ in
                 try backend.executeLoadLiteralFast(vm, instruction: instruction)
             }
+        case let .simdFPLoadLiteral(bytes):
+            return BasicBlockGadget(name: "simd-fp-load-literal") { backend, vm, instruction, _ in
+                try backend.executeSIMDFPLoadLiteralFast(vm, instruction: instruction, bytes: bytes)
+            }
         case .compareAndBranch:
             return BasicBlockGadget(name: "compare-and-branch", terminatesBlock: true) { backend, vm, instruction, _ in
                 backend.executeCompareAndBranch(vm, instruction: instruction)
@@ -5433,6 +5424,10 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                     setFlags: ((instruction >> 29) & 0x1) == 1,
                     is64Bit: ((instruction >> 31) & 0x1) == 1
                 )
+            }
+        case .nativeLSEAtomic:
+            return BasicBlockGadget(name: "native-lse-atomic") { _, _, instruction, pc in
+                throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
             }
         case .fpScalarGeneralMove:
             return BasicBlockGadget(name: "fp-general-move") { backend, vm, instruction, _ in
@@ -5814,6 +5809,42 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         }
     }
 
+    private func executeSIMDFPLoadLiteralFast(
+        _ vm: VirtualMachine,
+        instruction: UInt32,
+        bytes: Int
+    ) throws {
+        let pc = vm.cpu.pc
+        let rt = Int(instruction & 0x1f)
+        let offset = signExtend((instruction >> 5) & 0x7ffff, bits: 19) << 2
+        let address = addSignedOffset(pc, offset)
+
+        do {
+            switch bytes {
+            case 4:
+                vm.cpu.v[rt] = ARM64VectorRegister(
+                    low: try readGuestFastOrFallback(vm, address: address, width: .word),
+                    high: 0
+                )
+            case 8:
+                vm.cpu.v[rt] = ARM64VectorRegister(
+                    low: try readGuestFastOrFallback(vm, address: address, width: .doubleword),
+                    high: 0
+                )
+            case 16:
+                vm.cpu.v[rt] = ARM64VectorRegister(
+                    low: try readGuestFastOrFallback(vm, address: address, width: .doubleword),
+                    high: try readGuestFastOrFallback(vm, address: address + 8, width: .doubleword)
+                )
+            default:
+                throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
+            }
+            vm.cpu.pc = pc + 4
+        } catch let fault as ARM64TranslationFault {
+            routeTranslationFault(vm, fault: fault, returnAddress: pc)
+        }
+    }
+
     private func executeStoreUnsignedImmediateFast(
         _ vm: VirtualMachine,
         instruction: UInt32,
@@ -5881,6 +5912,9 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
 
     private func executeLoadStoreSignedImmediateFast(_ vm: VirtualMachine, instruction: UInt32) throws {
         let pc = vm.cpu.pc
+        guard !isLSEAtomicRMWEncoding(instruction) else {
+            throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
+        }
         let size = Int((instruction >> 30) & 0x3)
         let opcode = (instruction >> 22) & 0x3
         let imm9 = signExtend((instruction >> 12) & 0x1ff, bits: 9)
@@ -6112,18 +6146,14 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
     @inline(__always)
     private func cachedDecodedInstruction(for instruction: UInt32) -> DecodedInstruction? {
         if let decoded = decodedInstructionCache.decoded(for: instruction) {
-            if collectCacheStatistics {
-                decodedInstructionCacheHits &+= 1
-            }
+            decodedInstructionCacheHits &+= 1
             return decoded
         }
         guard let decoded = decodeInstruction(instruction) else {
             return nil
         }
         decodedInstructionCache.store(decoded, for: instruction)
-        if collectCacheStatistics {
-            decodedInstructionCacheMisses &+= 1
-        }
+        decodedInstructionCacheMisses &+= 1
         return decoded
     }
 
@@ -6138,6 +6168,29 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         let supported = avz_native_decode_instruction(instruction, &nativeInstruction) != 0
         nativeInstructionCache.store(nativeInstruction, supported: supported, for: instruction)
         return (nativeInstruction, supported)
+    }
+
+    @inline(__always)
+    private func isLSEAtomicRMWEncoding(_ instruction: UInt32) -> Bool {
+        (instruction & 0x3f20_0c00) == 0x3820_0000
+    }
+
+    @inline(__always)
+    private func isLSECompareExchangeEncoding(_ instruction: UInt32) -> Bool {
+        (instruction & 0x3fa0_7c00) == 0x08a0_7c00
+    }
+
+    @inline(__always)
+    private func isLSECompareExchangePairEncoding(_ instruction: UInt32) -> Bool {
+        (instruction & 0x3fa0_7c00) == 0x0820_7c00
+    }
+
+    @inline(__always)
+    private func isSupportedNativeLSEEncoding(_ instruction: UInt32) -> Bool {
+        if isLSECompareExchangeEncoding(instruction) {
+            return true
+        }
+        return isLSEAtomicRMWEncoding(instruction) && ((instruction >> 12) & 0xf) <= 8
     }
 
     private func decodeInstruction(_ instruction: UInt32) -> DecodedInstruction? {
@@ -6174,7 +6227,12 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             break
         }
 
-        if (instruction & 0x3b00_0000) == 0x1800_0000 { return .loadLiteral }
+        if (instruction & 0x3f00_0000) == 0x1c00_0000 {
+            let opcode = Int((instruction >> 30) & 0x3)
+            guard opcode != 3 else { return nil }
+            return .simdFPLoadLiteral(bytes: 4 << opcode)
+        }
+        if (instruction & 0x3f00_0000) == 0x1800_0000 { return .loadLiteral }
         if (instruction & 0x7e00_0000) == 0x3400_0000 { return .compareAndBranch }
         if (instruction & 0x7e00_0000) == 0x3600_0000 { return .testAndBranch }
         if (instruction & 0x3fe0_0c10) == 0x3a40_0000 { return .conditionalCompareRegister }
@@ -6195,11 +6253,15 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         if (instruction & 0xffe0_fc00) == 0x9b40_7c00 { return .signedMultiplyHigh }
         if (instruction & 0xffe0_fc00) == 0x9bc0_7c00 { return .unsignedMultiplyHigh }
         if (instruction & 0x5fe0_0000) == 0x5ac0_0000 { return .dataProcessingOneSource }
-        if (instruction & 0x7fe0_c000) == 0x1ac0_0000 { return .dataProcessingTwoSource }
+        if (instruction & 0x7fe0_0000) == 0x1ac0_0000 { return .dataProcessingTwoSource }
         if (instruction & 0x1f20_0000) == 0x0b00_0000 { return .addSubShiftedRegister }
         if (instruction & 0x1f20_0000) == 0x0b20_0000 { return .addSubExtendedRegister }
         if (instruction & 0x1f80_0000) == 0x1280_0000 { return .moveWide }
         if (instruction & 0x1f00_0000) == 0x1100_0000 { return .addSubImmediate }
+        if isLSECompareExchangePairEncoding(instruction) { return nil }
+        if isLSEAtomicRMWEncoding(instruction) || isLSECompareExchangeEncoding(instruction) {
+            return isSupportedNativeLSEEncoding(instruction) ? .nativeLSEAtomic : nil
+        }
         if (instruction & 0x3fa0_0000) == 0x0820_0000 { return .loadStoreExclusivePair }
         if (instruction & 0x3fa0_7c00) == 0x0800_7c00 { return .loadStoreExclusive }
         if (instruction & 0x3fa0_fc00) == 0x0880_fc00 { return .loadAcquireStoreRelease }
@@ -6373,6 +6435,8 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             executePCRelativeAddress(vm, instruction: instruction, page: page)
         case .loadLiteral:
             try executeLoadLiteral(vm, instruction: instruction)
+        case let .simdFPLoadLiteral(bytes):
+            try executeSIMDFPLoadLiteral(vm, instruction: instruction, bytes: bytes)
         case .compareAndBranch:
             executeCompareAndBranch(vm, instruction: instruction)
         case .testAndBranch:
@@ -6425,6 +6489,8 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                 setFlags: ((instruction >> 29) & 0x1) == 1,
                 is64Bit: ((instruction >> 31) & 0x1) == 1
             )
+        case .nativeLSEAtomic:
+            throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
         case .loadStoreExclusivePair:
             try executeLoadStoreExclusivePair(vm, instruction: instruction)
         case .loadStoreExclusive:
@@ -6670,6 +6736,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
     private func executeWaitForInterrupt(_ vm: VirtualMachine) -> Bool {
         vm.recordWaitForInterrupt()
         vm.cpu.pc += 4
+        vm.synchronizeExternalCounter()
         if vm.interruptController.peekPending(targetVCPU: vm.activeVCPUID) == nil {
             _ = vm.fastForwardGenericTimerToNextDeadline()
         }
@@ -6871,6 +6938,42 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                 writeRegister(vm, rt, signExtendLoaded(value, bits: 32))
             case 3:
                 break
+            default:
+                throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
+            }
+            vm.cpu.pc = pc + 4
+        } catch let fault as ARM64TranslationFault {
+            routeTranslationFault(vm, fault: fault, returnAddress: pc)
+        }
+    }
+
+    private func executeSIMDFPLoadLiteral(
+        _ vm: VirtualMachine,
+        instruction: UInt32,
+        bytes: Int
+    ) throws {
+        let pc = vm.cpu.pc
+        let rt = Int(instruction & 0x1f)
+        let offset = signExtend((instruction >> 5) & 0x7ffff, bits: 19) << 2
+        let address = addSignedOffset(pc, offset)
+
+        do {
+            switch bytes {
+            case 4:
+                vm.cpu.v[rt] = ARM64VectorRegister(
+                    low: try vm.readGuest(address, width: .word),
+                    high: 0
+                )
+            case 8:
+                vm.cpu.v[rt] = ARM64VectorRegister(
+                    low: try vm.readGuest(address, width: .doubleword),
+                    high: 0
+                )
+            case 16:
+                vm.cpu.v[rt] = ARM64VectorRegister(
+                    low: try vm.readGuest(address, width: .doubleword),
+                    high: try vm.readGuest(address + 8, width: .doubleword)
+                )
             default:
                 throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
             }
@@ -7343,6 +7446,21 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             writeRegister(vm, rd, signedDivide(readRegister(vm, rn), by: readRegister(vm, rm), bits: bits))
             vm.cpu.pc = pc + 4
             return
+        case 0x10...0x17:
+            let byteCount = 1 << Int(opcode & 0x3)
+            guard (byteCount == 8) == is64Bit else {
+                throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
+            }
+            let polynomial: UInt32 = opcode >= 0x14 ? 0x82f6_3b78 : 0xedb8_8320
+            let checksum = crc32(
+                accumulator: UInt32(truncatingIfNeeded: readRegister(vm, rn)),
+                value: readRegister(vm, rm),
+                byteCount: byteCount,
+                polynomial: polynomial
+            )
+            writeRegister(vm, rd, UInt64(checksum))
+            vm.cpu.pc = pc + 4
+            return
         case 0x08:
             shiftType = 0
         case 0x09:
@@ -7357,6 +7475,22 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
 
         writeRegister(vm, rd, shiftedRegisterValue(source, shiftType: shiftType, amount: amount, bits: bits))
         vm.cpu.pc = pc + 4
+    }
+
+    private func crc32(
+        accumulator: UInt32,
+        value: UInt64,
+        byteCount: Int,
+        polynomial: UInt32
+    ) -> UInt32 {
+        var checksum = accumulator
+        for byteIndex in 0..<byteCount {
+            checksum ^= UInt32((value >> UInt64(byteIndex * 8)) & 0xff)
+            for _ in 0..<8 {
+                checksum = (checksum >> 1) ^ ((checksum & 1) == 0 ? 0 : polynomial)
+            }
+        }
+        return checksum
     }
 
     private func signedDivide(_ dividend: UInt64, by divisor: UInt64, bits: Int) -> UInt64 {
@@ -7952,21 +8086,34 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         let rn = Int((instruction >> 5) & 0x1f)
         let ra = Int((instruction >> 10) & 0x1f)
         let rm = Int((instruction >> 16) & 0x1f)
-        let subtractAddend = ((instruction >> 15) & 0x1) == 1
-        let negateResult = ((instruction >> 21) & 0x1) == 1
+        let scalarByElement = (instruction & 0xff00_b400) == 0x5f00_1000
+        let subtractAddend = scalarByElement
+            ? ((instruction >> 14) & 0x1) == 1
+            : ((instruction >> 15) & 0x1) == 1
+        let negateResult = !scalarByElement && ((instruction >> 21) & 0x1) == 1
         let isDouble = ((instruction >> 22) & 0x1) == 1
+        let sourceLane = isDouble
+            ? Int((instruction >> 11) & 0x1)
+            : Int(((instruction >> 11) & 0x1) << 1 | ((instruction >> 21) & 0x1))
+        let accumulatorRegister = scalarByElement ? rd : ra
 
         if isDouble {
             let lhs = Double(bitPattern: vm.cpu.v[rn].low)
-            let rhs = Double(bitPattern: vm.cpu.v[rm].low)
-            let accumulator = Double(bitPattern: vm.cpu.v[ra].low)
+            let rhsBits = scalarByElement
+                ? readVectorElement(vm.cpu.v[rm], lane: sourceLane, elementBits: 64)
+                : vm.cpu.v[rm].low
+            let rhs = Double(bitPattern: rhsBits)
+            let accumulator = Double(bitPattern: vm.cpu.v[accumulatorRegister].low)
             let addend = subtractAddend ? -accumulator : accumulator
             let result = addend.addingProduct(lhs, rhs)
             vm.cpu.v[rd] = ARM64VectorRegister(low: (negateResult ? -result : result).bitPattern, high: 0)
         } else {
             let lhs = Float(bitPattern: UInt32(truncatingIfNeeded: vm.cpu.v[rn].low))
-            let rhs = Float(bitPattern: UInt32(truncatingIfNeeded: vm.cpu.v[rm].low))
-            let accumulator = Float(bitPattern: UInt32(truncatingIfNeeded: vm.cpu.v[ra].low))
+            let rhsBits = scalarByElement
+                ? readVectorElement(vm.cpu.v[rm], lane: sourceLane, elementBits: 32)
+                : vm.cpu.v[rm].low
+            let rhs = Float(bitPattern: UInt32(truncatingIfNeeded: rhsBits))
+            let accumulator = Float(bitPattern: UInt32(truncatingIfNeeded: vm.cpu.v[accumulatorRegister].low))
             let addend = subtractAddend ? -accumulator : accumulator
             let result = addend.addingProduct(lhs, rhs)
             vm.cpu.v[rd] = ARM64VectorRegister(
@@ -8485,6 +8632,35 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         let rn = Int((instruction >> 5) & 0x1f)
         let rm = Int((instruction >> 16) & 0x1f)
         let size = Int((instruction >> 22) & 0x3)
+        if (instruction & 0xbf20_fc00) == 0x0e20_e000 {
+            guard size == 0 || size == 3 else {
+                throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
+            }
+            let sourceBits = size == 0 ? 8 : 64
+            let sourceLaneBase = ((instruction >> 30) & 0x1) == 1 ? 64 / sourceBits : 0
+            var result = ARM64VectorRegister()
+            if sourceBits == 64 {
+                let lhs = readVectorElement(vm.cpu.v[rn], lane: sourceLaneBase, elementBits: 64)
+                let rhs = readVectorElement(vm.cpu.v[rm], lane: sourceLaneBase, elementBits: 64)
+                let product = carrylessMultiply(lhs, rhs)
+                result.low = product.low
+                result.high = product.high
+            } else {
+                for lane in 0..<8 {
+                    let lhs = readVectorElement(vm.cpu.v[rn], lane: sourceLaneBase + lane, elementBits: 8)
+                    let rhs = readVectorElement(vm.cpu.v[rm], lane: sourceLaneBase + lane, elementBits: 8)
+                    writeVectorElement(
+                        &result,
+                        lane: lane,
+                        elementBits: 16,
+                        value: carrylessMultiply(lhs, rhs).low
+                    )
+                }
+            }
+            vm.cpu.v[rd] = result
+            vm.cpu.pc = pc + 4
+            return
+        }
         guard size <= 2 else {
             throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
         }
@@ -8514,6 +8690,18 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         }
         vm.cpu.v[rd] = result
         vm.cpu.pc = pc + 4
+    }
+
+    private func carrylessMultiply(_ lhs: UInt64, _ rhs: UInt64) -> (low: UInt64, high: UInt64) {
+        var low: UInt64 = 0
+        var high: UInt64 = 0
+        for bit in 0..<64 where ((rhs >> UInt64(bit)) & 1) != 0 {
+            low ^= lhs << UInt64(bit)
+            if bit != 0 {
+                high ^= lhs >> UInt64(64 - bit)
+            }
+        }
+        return (low, high)
     }
 
     private func executeSIMDNarrowHigh(_ vm: VirtualMachine, instruction: UInt32) throws {
@@ -8730,6 +8918,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
         let rm = Int((instruction >> 16) & 0x1f)
         let elementBits = 8 << Int((instruction >> 22) & 0x3)
         let vectorBits = ((instruction >> 30) & 1) == 1 ? 128 : 64
+        let selectMinimum = ((instruction >> 11) & 1) == 1
         guard elementBits <= 32 else {
             throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
         }
@@ -8741,8 +8930,10 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             let left1 = readVectorElement(vm.cpu.v[rn], lane: lane * 2 + 1, elementBits: elementBits)
             let right0 = readVectorElement(vm.cpu.v[rm], lane: lane * 2, elementBits: elementBits)
             let right1 = readVectorElement(vm.cpu.v[rm], lane: lane * 2 + 1, elementBits: elementBits)
-            writeVectorElement(&result, lane: lane, elementBits: elementBits, value: max(left0, left1))
-            writeVectorElement(&result, lane: halfLanes + lane, elementBits: elementBits, value: max(right0, right1))
+            let left = selectMinimum ? min(left0, left1) : max(left0, left1)
+            let right = selectMinimum ? min(right0, right1) : max(right0, right1)
+            writeVectorElement(&result, lane: lane, elementBits: elementBits, value: left)
+            writeVectorElement(&result, lane: halfLanes + lane, elementBits: elementBits, value: right)
         }
         vm.cpu.v[rd] = result
         vm.cpu.pc = pc + 4
@@ -8829,6 +9020,9 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
 
     private func executeLoadStoreSignedImmediate(_ vm: VirtualMachine, instruction: UInt32) throws {
         let pc = vm.cpu.pc
+        guard !isLSEAtomicRMWEncoding(instruction) else {
+            throw VMError.unsupportedInstruction(instruction: instruction, pc: pc)
+        }
         let size = Int((instruction >> 30) & 0x3)
         let opcode = (instruction >> 22) & 0x3
         let imm9 = signExtend((instruction >> 12) & 0x1ff, bits: 9)
@@ -9719,7 +9913,11 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
     }
 
     private func isSIMDMultiplyLong(_ instruction: UInt32) -> Bool {
-        (instruction & 0x9f20_fc00) == 0x0e20_c000 && ((instruction >> 22) & 0x3) <= 2
+        if (instruction & 0xbf20_fc00) == 0x0e20_e000 {
+            let size = (instruction >> 22) & 0x3
+            return size == 0 || size == 3
+        }
+        return (instruction & 0x9f20_fc00) == 0x0e20_c000 && ((instruction >> 22) & 0x3) <= 2
     }
 
     private func isSIMDNarrowHigh(_ instruction: UInt32) -> Bool {
@@ -9780,7 +9978,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
     }
 
     private func isSIMDUnsignedMaxPairwise(_ instruction: UInt32) -> Bool {
-        (instruction & 0xbf20_fc00) == 0x2e20_a400 && ((instruction >> 22) & 3) != 3
+        (instruction & 0xbf20_f400) == 0x2e20_a400 && ((instruction >> 22) & 3) != 3
     }
 
     private func isSIMDTableLookup(_ instruction: UInt32) -> Bool {
@@ -9953,7 +10151,8 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
     }
 
     private func isFPScalarFusedMultiplyAdd(_ instruction: UInt32) -> Bool {
-        (instruction & 0xff80_0000) == 0x1f00_0000
+        (instruction & 0xff80_0000) == 0x1f00_0000 ||
+            (instruction & 0xff00_b400) == 0x5f00_1000
     }
 
     private func isFPScalarUnary(_ instruction: UInt32) -> Bool {

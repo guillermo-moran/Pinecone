@@ -1,0 +1,12 @@
+#!/bin/sh
+# Probe AT-SPI on the actual session bus. The service file alone does not
+# guarantee activation. Bound the probe before GTK tries its 120 s timeout.
+if [ -x /usr/libexec/at-spi-bus-launcher ] &&
+   [ -r /usr/share/dbus-1/services/org.a11y.Bus.service ] &&
+   dbus-send --session --print-reply --reply-timeout=1000 --dest=org.a11y.Bus \
+     /org/a11y/bus org.a11y.Bus.GetAddress >/dev/null 2>&1; then
+  unset NO_AT_BRIDGE GTK_A11Y
+else
+  export NO_AT_BRIDGE=1 GTK_A11Y=none
+fi
+exec "$@"

@@ -1,5 +1,7 @@
 # Simulator Executor Benchmark
 
+> Historical performance evidence. Backend names, flags, and source paths in this report describe a removed experimental implementation. Current execution uses the full-system C interpreter or the native-kernel Kernarium interpreter.
+
 Measured October 28-29, 2026. No runtime code or guest packages changed for this
 comparison. This is an Apple M2 / iOS Simulator measurement, not an iPhone result.
 

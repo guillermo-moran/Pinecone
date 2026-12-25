@@ -121,12 +121,12 @@ raise SystemExit(int(os.environ.get("TEST_LAUNCH_STATUS", "0")))
 
     def test_preserves_graphics_session_environment(self):
         result = self.capture_run(LD_PRELOAD="/fixture/libpinecone-pixman.so",
-                                  GSK_RENDERER="cairo", PINECONE_PIXMAN_OPERATOR_MASK="0x3fff")
+                                  GSK_RENDERER="cairo", PINECONE_SETTINGS_PREWARM_DELAY_MS="2500")
         self.assertEqual(result.returncode, 0, result.stderr)
         env = json.loads(self.capture.read_text())["env"]
         self.assertEqual(env["LD_PRELOAD"], "/fixture/libpinecone-pixman.so")
         self.assertEqual(env["GSK_RENDERER"], "cairo")
-        self.assertEqual(env["PINECONE_PIXMAN_OPERATOR_MASK"], "0x3fff")
+        self.assertEqual(env["PINECONE_SETTINGS_PREWARM_DELAY_MS"], "2500")
 
     def test_options_and_unsupported_urls_rejected(self):
         for url in ("--no-remote", "-profile", "javascript:alert(1)", "data:text/html,x", ""):

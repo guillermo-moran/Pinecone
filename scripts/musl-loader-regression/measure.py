@@ -74,13 +74,6 @@ def main():
             for loader in loaders[::1 if iteration % 2 == 0 else -1]:
                 command = [loader, "--library-path", work + ":/lib:/usr/lib",
                            str(root / "check")]
-                if iteration == 0:
-                    for disabled in (None, "0", "yes"):
-                        env.pop("PINECONE_MUSL_STARTUP_STATS", None)
-                        if disabled is not None:
-                            env["PINECONE_MUSL_STARTUP_STATS"] = disabled
-                        assert not run(command, env=env).stderr
-                env["PINECONE_MUSL_STARTUP_STATS"] = "1"
                 stats = parse_stats(run(command, env=env).stderr)
                 if iteration:
                     samples[loader].append(stats)

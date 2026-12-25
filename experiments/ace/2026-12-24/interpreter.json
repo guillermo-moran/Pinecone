@@ -1,0 +1,42 @@
+{
+  "build": "Apple Clang 21, macOS arm64, SwiftPM release, C -O3. Testing disabled for all timed CLI builds.",
+  "source": "Working tree on top of 356bb0c, 2026-12-24",
+  "variants": {
+    "original": "Pre-edit working sources",
+    "updated": "Integrated default build"
+  },
+  "executableSHA256": {
+    "original": "d0707df03ad00c0aae9e91fe490d21d42cd0b0a788f64daac9f358802e6b85f9",
+    "updated": "56fa0262de7c9d945da3a504cf51452a6f944b5d5b3ea924a5da84c1d955c9fb"
+  },
+  "linux": {
+    "marker": "Run /init",
+    "budgetMs": 7000,
+    "vcpus": 2,
+    "memoryMiB": 512,
+    "image": "artifacts/linux-shell/out/Image",
+    "initrd": "artifacts/linux-shell/out/initramfs-minimal-ttyinit.cpio",
+    "bootArguments": "console=ttyAMA0 earlycon=pl011,mmio32,0x9000000 rdinit=/init loglevel=7",
+    "maxSteps": 300000000,
+    "minimalDevices": true,
+    "wallClockBudgetMs": 20,
+    "original": {
+      "stopReason": "total-wall-clock-budget",
+      "elapsedMs": [7004, 7002],
+      "secondarySteps": [0, 0]
+    },
+    "updated": {
+      "stopReason": "uartOutputContains(Run /init)",
+      "elapsedMs": [1341, 621],
+      "secondarySteps": [10489213, 9117621]
+    }
+  },
+  "checks": {
+    "executionCases": 153239,
+    "hardwareCases": 144405,
+    "executionDigest": "79f73e2d56c2ce20",
+    "mappedBoundaries": 1647,
+    "validationGroups": 12
+  },
+  "runOrder": "Linux control runs came from the preceding release comparison. The updated Linux trials ran after the last ACE adjustments."
+}

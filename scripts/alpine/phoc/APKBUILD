@@ -3,7 +3,7 @@
 maintainer="team/phosh <newbie13xd@gmail.com>"
 pkgname=phoc
 pkgver=0.57.0
-pkgrel=8
+pkgrel=13
 pkgdesc="wlroots based Phone compositor for the Phosh shell"
 arch="all"
 url="https://gitlab.gnome.org/World/Phosh/phoc"
@@ -19,7 +19,7 @@ _wlrootsmakedepends="
 	glslang
 	hwdata-dev
 	libcap-dev
-	libdisplay-info-dev
+	libdisplay-info-dev=0.4.0-r0
 	libseat-dev
 	libxcb-dev
 	xcb-util-image-dev
@@ -54,6 +54,8 @@ source="
 	wlroots-pinecone-dmabuf.patch.embed
 	wlroots-pinecone-ownership.patch.embed
 	wlroots-pinecone-shm-snapshot.patch.embed
+	wlroots-pinecone-wakeup.patch.embed
+	wlroots-pinecone-resize.patch.embed
 	"
 replaces="wlroots-phosh"
 builddir="$srcdir/$pkgname-$pkgver"
@@ -69,6 +71,10 @@ prepare() {
 	patch -Np1 < "$srcdir"/wlroots-pinecone-ownership.patch.embed \
 		-d subprojects/wlroots-0.20.x
 	patch -Np1 < "$srcdir"/wlroots-pinecone-shm-snapshot.patch.embed \
+		-d subprojects/wlroots-0.20.x
+	patch -Np1 < "$srcdir"/wlroots-pinecone-wakeup.patch.embed \
+		-d subprojects/wlroots-0.20.x
+	patch -Np1 < "$srcdir"/wlroots-pinecone-resize.patch.embed \
 		-d subprojects/wlroots-0.20.x
 }
 
@@ -100,9 +106,11 @@ schemas() {
 sha512sums="
 c3dfb5e951422ccedcc1740b788a4c9dbc517ec7c0901967298a77dc5a35b4ca4556fe97b02085868779adddb1b86539224f2c3c6277ff5264315ada54b322a3  phoc-0.57.0.tar.xz
 edc159fe5cb84bbdc3fc91c766b052d2716bbc43a0410f08fea18db9ac4fa36151828214e0a89c95d152612cc817bcc3928c10e4c2a3537cd0135acf90ab86cb  phoc-pinecone-layout.patch
-9faf16220dd2e48212d515acee5a01af235ae54c9031113b0eb99b00de0126fee64aae867dccceda43e2005f43f6a7aabe642a1cd0fbd93404989b60c7e44387  phoc-pinecone-interactions.patch
-3d6f04c77b8c005e5bd18efc35e323451c3e55c6cbf3be35adb20e1323b2edbec15df44e10da87e06f20e573492b0803dd705b1521e782c1cc3684462db72ef2  wlroots-pinecone-0.20.2.patch.embed
+aa28df5a4aca2c31aff05f4bd2894d0b67283b688516c78ef93dd23c831f3eb1c3edd6676e07a023bf49199812dee8b78c291ab64e2e619e392bf8cb9553835c  phoc-pinecone-interactions.patch
+394e2c05603b393a62705b6c410d43998d0e5ddb92efe9e1eb67802e5174ad9d50bf62248b00ce8307259cdefae4255c5b20a1181dac1783cf6081993dd954fe  wlroots-pinecone-0.20.2.patch.embed
 df08a4eaa3100e43d58051d694651a8660699460a539a535e889918466896d29357136188e1cf98998355e80c8bec4078c94a638abdc7c05c84426b3a66b515b  wlroots-pinecone-dmabuf.patch.embed
 e84376c11d095e5b096214c40cdd9c9938c1f8f7effd5844b077739a8e06265b41051bd37fa345b4cdb3a050ef9688ad5ff3f85109ec1d8510a3263687d56da0  wlroots-pinecone-ownership.patch.embed
-68a124a0daa27e9add0d8f0a5dd3f6455dfc2fb04a12e5678018117adff315c175b7e7339356d2e6b785692a9861b1d28e7a0d7208b80f03520859781c511b98  wlroots-pinecone-shm-snapshot.patch.embed
+faa21b08dee44264cd8cb6ecaf99a0623cc42ffd102469e9176d225167e70cd54ec2f380aac57f80c6b27a4167da1a27972a50ea801f79aa2d16ba087cfdd8d9  wlroots-pinecone-shm-snapshot.patch.embed
+529381c0e47b00b3152faf1473d256ff761ec3464b02a5235d64f61f932b7135df97940e94597d95f7aae3bb566b5ce56a645b98c105ac7ef978b9ae38f4e627  wlroots-pinecone-wakeup.patch.embed
+6e9c084a2b1896a29a50797e4ab1283e36618d86bdfbbbdb898734fdf08a09643612c6c2e9ea0457df8172dce27585870ca2e94c606b41efa66214b27e7e1ff3  wlroots-pinecone-resize.patch.embed
 "

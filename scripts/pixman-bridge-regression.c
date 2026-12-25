@@ -380,8 +380,6 @@ static pixman_bool_t test_cpu_fill(uint32_t *bits, int stride, int bpp,
 
 static void test_foreign_fills(void) {
     reset_device();
-    int saved_policy = pinecone_cpu_foreign_fill;
-    pinecone_cpu_foreign_fill = 1;
     pixman_bool_t (*saved_fill)(uint32_t *, int, int, int, int, int, int, uint32_t) = real_fill;
     real_fill = test_cpu_fill;
     uint32_t pixels[8 * 5];
@@ -467,13 +465,11 @@ static void test_foreign_fills(void) {
     assert(cpu_fill_calls == 11 && exec_count == 2);
     for (unsigned i = 0; i < 40; ++i) assert(pixels[i] == 0x70133729);
     pinecone_forget_mapping_locked(pixels);
-    pinecone_cpu_foreign_fill = 0;
     assert(pixman_fill(pixels, 8, 32, 0, 0, 8, 5, 1));
     assert(cpu_fill_calls == 12 && exec_count == 2);
     for (unsigned i = 0; i < 40; ++i) assert(pixels[i] == 1);
     assert(pinecone_copyback_bytes == copied && snapshot_creates == creates);
     real_fill = saved_fill;
-    pinecone_cpu_foreign_fill = saved_policy;
     mock_device = 0;
     puts("Pixman raw fills: direct CPU writes preserve padding/alpha and fences; opaque registered destinations stay accelerated without scratch copies");
 }
@@ -1530,8 +1526,6 @@ static void test_solid_color_encoding(void) {
 
 static void test_small_composite_policy(void) {
     struct pinecone_image_state solid = { .is_solid = 1 }, mask = {0};
-    int saved = pinecone_cpu_small_composite;
-    pinecone_cpu_small_composite = 1;
     assert(!pinecone_render_pass_depth && !pinecone_thread_batch.command_count);
 #define SMALL(op, src, m, fmt, mf, w, h) \
     pinecone_prefer_cpu_composite_locked(op, src, m, fmt, mf, w, h)
@@ -1557,11 +1551,9 @@ static void test_small_composite_policy(void) {
     pinecone_thread_batch.command_count = 1;
     assert(!SMALL(3, &solid, NULL, PINECONE_FORMAT_A8R8G8B8, 0, 1, 1));
     pinecone_thread_batch.command_count = 0;
-    pinecone_cpu_small_composite = 0;
-    assert(!SMALL(3, &solid, NULL, PINECONE_FORMAT_A8R8G8B8, 0, 1, 1));
-    pinecone_cpu_small_composite = saved;
+    assert(SMALL(3, &solid, NULL, PINECONE_FORMAT_A8R8G8B8, 0, 1, 1));
 #undef SMALL
-    puts("Pixman small-composite policy: bounded simple OVER only, no render-pass/batch splits, explicit opt-out");
+    puts("Pixman small-composite policy: bounded simple OVER only, no render-pass/batch splits");
 }
 
 static void unexpected_cpu_composite(pixman_op_t op, pixman_image_t *s,

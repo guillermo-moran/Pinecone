@@ -101,7 +101,16 @@
  #include "render.h"
  #include "seat.h"
  #include "server.h"
-@@ -64,6 +66,7 @@
+@@ -55,6 +57,8 @@
+   GSList *frame_callbacks; /* (element-type: PhocOutputFrameCallbackInfo) */
+   gint    frame_callback_next_id;
+   gint64  last_frame_us;
++  guint   repaint_id;
++  gint64  ready_us, dispatch_us;
+ 
+   PhocOutputCutouts  *cutouts;
+   struct wlr_texture *cutouts_texture;
+@@ -64,6 +68,7 @@
  
    struct wl_listener    damage;
    struct wl_listener    frame;
@@ -109,7 +118,7 @@
    struct wl_listener    needs_frame;
    struct wl_listener    request_state;
  
-@@ -294,6 +297,7 @@
+@@ -294,6 +299,7 @@
  
    wl_list_init (&priv->damage.link);
    wl_list_init (&priv->frame.link);
@@ -117,16 +126,17 @@
    wl_list_init (&priv->needs_frame.link);
    wl_list_init (&priv->request_state.link);
    wl_list_init (&self->commit.link);
-@@ -351,6 +355,8 @@
+@@ -351,6 +357,9 @@
    wl_list_remove (&priv->request_state.link);
    wl_list_remove (&priv->damage.link);
    wl_list_remove (&priv->frame.link);
 +  wl_list_remove (&priv->trace_present.link);
++  g_clear_handle_id (&priv->repaint_id, g_source_remove);
 +  pinecone_trace_destroy(self);
    wl_list_remove (&priv->needs_frame.link);
    wl_list_remove (&self->commit.link);
    wl_list_remove (&self->output_destroy.link);
-@@ -485,7 +491,16 @@
+@@ -485,7 +494,18 @@
  
    wlr_presentation_surface_scanned_out_on_output (wlr_surface, wlr_output);
  
@@ -136,7 +146,9 @@
 +  pinecone_trace_submit(self);
 +  pinecone_trace_commit(self);
 +  bool committed = wlr_output_commit_state (wlr_output, pending);
-+  if (!committed) {
++  if (committed)
++    pinecone_trace_committed (self, priv->ready_us, priv->dispatch_us);
++  else {
 +    pinecone_trace_abort(self);
 +    pinecone_trace_begin(self, wlr_output->commit_seq + 1);
 +  }
@@ -144,7 +156,7 @@
  }
  
  
-@@ -559,7 +574,7 @@
+@@ -559,7 +579,7 @@
    PhocServer *server = phoc_server_get_default ();
    PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
    struct wlr_output *wlr_output = self->wlr_output;
@@ -153,15 +165,16 @@
    pixman_region32_t buffer_damage;
    PhocRenderContext render_context;
    struct wlr_buffer *buffer;
-@@ -577,5 +592,7 @@
+@@ -576,6 +596,8 @@
+ 
    if (!needs_frame)
      return;
- 
-+  pinecone_trace_begin(self, wlr_output->commit_seq + 1);
 +
++  pinecone_trace_begin(self, wlr_output->commit_seq + 1);
+ 
    if (G_UNLIKELY (priv->gamma_lut_changed))
      phoc_output_set_gamma_lut (self, &pending);
-@@ -616,6 +633,7 @@
+@@ -616,6 +638,7 @@
  
    pixman_region32_fini (&buffer_damage);
  
@@ -169,13 +182,14 @@
    if (!wlr_render_pass_submit (render_pass)) {
      /* Rerender in case of failure */
      wlr_damage_ring_add_whole (&priv->damage_ring);
-@@ -626,10 +644,14 @@
+@@ -626,10 +649,15 @@
    wlr_output_state_set_buffer (&pending, buffer);
    wlr_buffer_unlock (buffer);
  
 +  pinecone_trace_commit(self);
    if (!wlr_output_commit_state (wlr_output, &pending))
      goto out;
++  pinecone_trace_committed (self, priv->ready_us, priv->dispatch_us);
 +  trace_committed = true;
  
   out:
@@ -184,20 +198,63 @@
    wlr_output_state_finish (&pending);
  
    flags = phoc_server_get_debug_flags (server);
-@@ -641,4 +663,12 @@
+@@ -639,11 +667,26 @@
+ 
+ 
  static void
+-phoc_output_handle_frame (struct wl_listener *listener, void *data)
+-{
+-  PhocOutputPrivate *priv = wl_container_of (listener, priv, frame);
+-  PhocOutput *self = PHOC_OUTPUT_SELF (priv);
 +phoc_output_trace_present (struct wl_listener *listener, void *data)
 +{
 +  PhocOutputPrivate *priv = wl_container_of(listener, priv, trace_present);
 +  struct wlr_output_event_present *event = data;
-+  pinecone_trace_present(PHOC_OUTPUT_SELF(priv), event->commit_seq, event->presented);
++  pinecone_trace_present_at (PHOC_OUTPUT_SELF (priv), event->commit_seq, event->presented,
++                             (gint64) event->when.tv_sec * G_USEC_PER_SEC + event->when.tv_nsec / 1000);
 +}
 +
++static gboolean
++phoc_output_repaint (gpointer data)
++{
++  PhocOutput *self = PHOC_OUTPUT (data);
++  PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
+   struct timespec now;
++
++  priv->repaint_id = 0;
++  if (!self->wlr_output->enabled || self->wlr_output->frame_pending)
++    return G_SOURCE_REMOVE;
++
++  priv->dispatch_us = g_get_monotonic_time ();
+ 
+   /* Process all registered frame callbacks */
+   GSList *l = priv->frame_callbacks;
+@@ -683,6 +726,24 @@
+   /* Need to redraw until all debug damage faded out */
+   if (priv->debug_damage)
+     wlr_output_schedule_frame (self->wlr_output);
++
++  return G_SOURCE_REMOVE;
++}
++
++
 +static void
- phoc_output_handle_frame (struct wl_listener *listener, void *data)
- {
-   PhocOutputPrivate *priv = wl_container_of (listener, priv, frame);
-@@ -1042,6 +1072,8 @@
++phoc_output_handle_frame (struct wl_listener *listener, void *data)
++{
++  PhocOutputPrivate *priv = wl_container_of (listener, priv, frame);
++
++  /* Finish dispatching ready input, client buffers and releases before
++   * repainting. A normal-priority one-shot shares Wayland's priority so
++   * continuous client traffic cannot starve a ready output. */
++  if (priv->repaint_id)
++    return;
++  priv->ready_us = g_get_monotonic_time ();
++  priv->repaint_id = g_idle_add_full (G_PRIORITY_DEFAULT, phoc_output_repaint,
++                                      PHOC_OUTPUT_SELF (priv), NULL);
+ }
+ 
+ 
+@@ -1042,6 +1103,8 @@
    wl_signal_add (&self->wlr_output->events.destroy, &self->output_destroy);
  
    self->commit.notify = phoc_output_handle_commit;
@@ -206,9 +263,166 @@
    wl_signal_add (&self->wlr_output->events.commit, &self->commit);
  
    priv->damage.notify = phoc_output_handle_damage;
---- a/src/pinecone-trace.h
+@@ -1119,6 +1182,7 @@
+   PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
+   PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
+ 
++  g_clear_handle_id (&priv->repaint_id, g_source_remove);
+   self->wlr_output->data = NULL;
+   self->wlr_output = NULL;
+ 
+--- a/src/layer-shell-effects.c
++++ b/src/layer-shell-effects.c
+@@ -70,6 +70,7 @@
+     /* Slide in/out animation */
+     guint    anim_id;
+     float    anim_t;
++    gint64   anim_begin_us;
+     int32_t  anim_duration;
+     int32_t  anim_start;
+     int32_t  anim_end;
+@@ -1124,8 +1125,35 @@
+     break;
+   }
+ 
+-  done = (drag_surface->drag.anim_dir == ANIM_DIR_IN && margin <= drag_surface->drag.anim_end) ||
+-    (drag_surface->drag.anim_dir == ANIM_DIR_OUT && margin >= drag_surface->drag.anim_end);
++  /* Use elapsed time since the slide request. Time spent in callbacks,
++   * layout or a delayed flip counts towards the same animation. */
++  const int32_t previous = (int32_t) margin;
++  const gint64 elapsed = g_get_monotonic_time () - drag_surface->drag.anim_begin_us;
++  drag_surface->drag.anim_t = drag_surface->drag.anim_duration > 0 ?
++    CLAMP ((double) elapsed / drag_surface->drag.anim_duration, 0.0, 1.0) : 1.0;
++  distance = ((double) drag_surface->drag.anim_end - drag_surface->drag.anim_start) *
++    phoc_easing_ease (PHOC_EASING_EASE_OUT_CUBIC, drag_surface->drag.anim_t);
++  margin = drag_surface->drag.anim_t >= 1.0 ? drag_surface->drag.anim_end :
++    (int32_t) (drag_surface->drag.anim_start + distance);
++  done = margin == drag_surface->drag.anim_end;
++
++  if (margin != previous) {
++    int zone = wlr_layer_surface->current.exclusive_zone;
++    /* A positive exclusive zone offsets the margin one for one. Only
++     * this surface and its children move while that reservation is stable. */
++    bool local = zone > 0 && (gint64) zone + previous == drag_surface->current.exclusive &&
++      margin < drag_surface->current.exclusive;
++
++    if (local)
++      phoc_output_damage_from_layer_surface (output, layer_surface, TRUE);
++    apply_margin (drag_surface, margin);
++    phoc_layer_shell_arrange (output);
++    if (local)
++      phoc_output_damage_from_layer_surface (output, layer_surface, TRUE);
++    else
++      phoc_output_damage_whole (output);
++    zphoc_draggable_layer_surface_v1_send_dragged (drag_surface->resource, (int32_t) margin);
++  }
+ 
+   if (done) {
+     g_debug ("Ending animation for %p, margin: %f", drag_surface, margin);
+@@ -1140,34 +1168,14 @@
+     default:
+       g_assert_not_reached ();
+     }
+-    margin = drag_surface->drag.anim_end;
+     zphoc_draggable_layer_surface_v1_send_drag_end (drag_surface->resource, drag_surface->drag.last_state);
+     apply_state (drag_surface, PHOC_DRAGGABLE_SURFACE_STATE_NONE);
+     drag_surface->drag.anim_id = 0;
+-  } else {
+-    gint64 now = g_get_monotonic_time ();
+-
+-    drag_surface->drag.anim_t += ((float)(now - last_frame)) / drag_surface->drag.anim_duration;
+-    if (drag_surface->drag.anim_t > 1.0)
+-      drag_surface->drag.anim_t = 1.0;
+-
+-    distance = (drag_surface->drag.anim_end - drag_surface->drag.anim_start) *
+-      phoc_easing_ease (PHOC_EASING_EASE_OUT_CUBIC, drag_surface->drag.anim_t);
+-    switch (drag_surface->drag.anim_dir) {
+-    case ANIM_DIR_OUT:
+-    case ANIM_DIR_IN:
+-      margin = drag_surface->drag.anim_start + distance;
+-      break;
+-    default:
+-      g_assert_not_reached ();
+-    }
+-    zphoc_draggable_layer_surface_v1_send_dragged (drag_surface->resource, (int32_t)margin);
+-  }
+-
+-  apply_margin (drag_surface, margin);
+-  phoc_layer_shell_arrange (output);
+-  /* FIXME: way too much damage */
+-  phoc_output_damage_whole (output);
++  }
++
++  /* Let the shell process the endpoint while this frame is rendered. */
++  if (done || margin != previous)
++    wl_client_flush (wl_resource_get_client (drag_surface->resource));
+ 
+   return done ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
+ }
+@@ -1207,14 +1215,15 @@
+     break;
+   }
+ 
++  drag_surface->drag.anim_begin_us = g_get_monotonic_time ();
+   drag_surface->drag.anim_t = 0;
+   drag_surface->drag.anim_start = margin;
+   drag_surface->drag.anim_dir = anim_dir;
+   drag_surface->drag.anim_end = (anim_dir == ANIM_DIR_OUT) ?
+     drag_surface->current.unfolded : drag_surface->current.folded;
+-  drag_surface->drag.anim_duration = SLIDE_ANIM_DURATION_MS * 1000 *
+-    cbrt (ABS (drag_surface->drag.anim_end - drag_surface->drag.anim_start) /
+-          (float) ABS (drag_surface->current.unfolded - drag_surface->current.folded));
++  double span = fabs ((double) drag_surface->current.unfolded - drag_surface->current.folded);
++  drag_surface->drag.anim_duration = span > 0 ? SLIDE_ANIM_DURATION_MS * 1000 *
++    cbrt (fabs ((double) drag_surface->drag.anim_end - margin) / span) : 0;
+ 
+   apply_state (drag_surface, PHOC_DRAGGABLE_SURFACE_STATE_ANIMATING);
+ 
+--- a/src/server.c
++++ b/src/server.c
+@@ -15,6 +15,7 @@
+ #include "render-private.h"
+ #include "seat.h"
+ #include "server-private.h"
++#include "pinecone-trace.h"
+ #include "surface.h"
+ #include "utils.h"
+ #include "xdg-dialog.h"
+@@ -153,6 +154,7 @@
+ 
+   wl_event_loop_dispatch_idle (loop);
+   wl_display_flush_clients (source->display);
++  pinecone_trace_prepared ();
+ 
+   return FALSE;
+ }
+@@ -165,7 +167,22 @@
+   WaylandEventSource *source = (WaylandEventSource *)base;
+   struct wl_event_loop *loop = wl_display_get_event_loop (source->display);
+ 
+-  wl_event_loop_dispatch (loop, 0);
++  /* Flush replies before a queued repaint can hold up clients. Give
++   * another ready batch one turn, without starving other GLib sources
++   * or repeatedly dispatching the same busy descriptor. */
++  const gint64 start = g_get_monotonic_time ();
++  for (unsigned batch = 0; batch < 2; batch++) {
++    GPollFD fd = { .fd = wl_event_loop_get_fd (loop), .events = G_IO_IN };
++
++    pinecone_trace_dispatch_begin ();
++    int status = wl_event_loop_dispatch (loop, 0);
++    wl_display_flush_clients (source->display);
++    pinecone_trace_dispatch_end ();
++
++    if (status < 0 || batch || g_get_monotonic_time () - start >= 1000 ||
++        g_poll (&fd, 1, 0) <= 0 || !(fd.revents & G_IO_IN))
++      break;
++  }
+ 
+   return TRUE;
+ }
+--- /dev/null
 +++ b/src/pinecone-trace.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,31 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +#pragma once
 +#include <stdint.h>
@@ -230,12 +444,19 @@
 +void pinecone_trace_app(void *output, const char *app_id);
 +void pinecone_trace_submit(void *output);
 +void pinecone_trace_commit(void *output);
-+void pinecone_trace_present(void *output, uint32_t sequence, int presented);
++void pinecone_trace_committed(void *output, gint64 ready, gint64 dispatch);
++void pinecone_trace_present_at(void *output, uint32_t sequence, int presented, gint64 flip);
++static inline void pinecone_trace_present(void *output, uint32_t sequence, int presented) {
++  pinecone_trace_present_at(output, sequence, presented, 0);
++}
 +void pinecone_trace_abort(void *output);
 +void pinecone_trace_destroy(void *output);
---- a/src/pinecone-trace.c
++void pinecone_trace_prepared(void);
++void pinecone_trace_dispatch_begin(void);
++void pinecone_trace_dispatch_end(void);
+--- /dev/null
 +++ b/src/pinecone-trace.c
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,272 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +#include "pinecone-trace.h"
 +#include <fcntl.h>
@@ -252,8 +473,8 @@
 +  uint32_t sequence;
 +  uint64_t epoch, id;
 +  PineconeTraceTouch input;
-+  gint64 render, submit, commit;
-+  gint64 render_cpu, submit_cpu, commit_cpu;
++  gint64 render, submit, commit, ready, dispatch, returned;
++  gint64 render_cpu, submit_cpu, commit_cpu, returned_cpu;
 +  unsigned count;
 +  char apps[8][96];
 +};
@@ -279,11 +500,28 @@
 +  if (g_once_init_enter(&initialized)) {
 +    control_fd = open("/dev/ttyAMA0", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
 +    epoch = MAX((uint64_t)g_get_monotonic_time(), 1);
-+    if (g_strcmp0(g_getenv("PINECONE_INTERACTION_TRACE"), "1") == 0)
-+      trace_fd = open("/dev/ttyAMA0", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
++    /* Keep the trace descriptor separate so control survives trace failure. */
++    trace_fd = open("/dev/ttyAMA0", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
 +    g_once_init_leave(&initialized, 1);
 +  }
 +  return trace_fd >= 0 && records < 8192;
++}
++
++/* Shared by the single Wayland GSource. Record the most recent prepare
++ * and completed batch separately, since two batches may share a poll. */
++static gint64 prepared, entered, previous_exit;
++
++void pinecone_trace_prepared(void) {
++  if (pinecone_trace_enabled()) prepared = g_get_monotonic_time();
++}
++
++void pinecone_trace_dispatch_begin(void) {
++  if (pinecone_trace_enabled()) entered = g_get_monotonic_time();
++}
++
++void pinecone_trace_dispatch_end(void) {
++  if (entered) previous_exit = g_get_monotonic_time();
++  entered = 0;
 +}
 +
 +static void emit(const char *line, size_t length) {
@@ -401,12 +639,22 @@
 +  if (last_control_output == output) last_control_output = NULL;
 +}
 +
-+void pinecone_trace_present(void *output, uint32_t sequence, int presented) {
++void pinecone_trace_committed(void *output, gint64 ready, gint64 dispatch) {
++  // A backend may have delivered the present event inside commit_state.
++  if (!active || active->output != output || !active->commit) return;
++  active->returned = g_get_monotonic_time();
++  active->returned_cpu = pinecone_trace_enabled() ? thread_cpu_us() : -1;
++  active->ready = ready;
++  active->dispatch = dispatch;
++}
++
++void pinecone_trace_present_at(void *output, uint32_t sequence, int presented, gint64 flip) {
 +  struct trace_frame *frame = NULL;
 +  for (unsigned i = 0; i < G_N_ELEMENTS(frames); ++i)
 +    if (frames[i].output == output && frames[i].sequence == sequence) { frame = &frames[i]; break; }
 +  if (!frame) return;
 +  gint64 now = g_get_monotonic_time();
++  const gint64 present_cpu = pinecone_trace_enabled() ? thread_cpu_us() : -1;
 +  if (!presented) { retire(frame, "notPresented"); return; }
 +  if (control_fd >= 0 && frame->count &&
 +      (last_control_output != output || now - last_control >= G_USEC_PER_SEC ||
@@ -437,6 +685,28 @@
 +      ",\"submitUs\":%" G_GINT64_FORMAT ",\"commitUs\":%" G_GINT64_FORMAT
 +      ",\"sequence\":%u,", frame->epoch, frame->id, (uint64_t)(uintptr_t)output,
 +      now, frame->render, frame->submit, frame->commit, sequence);
++    if (frame->ready > 0 && frame->ready <= frame->dispatch && frame->dispatch <= frame->render &&
++        frame->returned >= frame->commit && frame->returned <= now && n > 0 && (size_t)n < sizeof(line))
++      n += snprintf(line + n, sizeof(line) - (size_t)n,
++        "\"readyUs\":%" G_GINT64_FORMAT ",\"dispatchUs\":%" G_GINT64_FORMAT
++        ",\"commitReturnUs\":%" G_GINT64_FORMAT ",",
++        frame->ready, frame->dispatch, frame->returned);
++    if (frame->returned && entered >= frame->returned && entered <= now &&
++        n > 0 && (size_t)n < sizeof(line)) {
++      n += snprintf(line + n, sizeof(line) - (size_t)n, "\"eventInUs\":%" G_GINT64_FORMAT ",", entered);
++      if (prepared >= frame->returned && prepared <= entered && n > 0 && (size_t)n < sizeof(line))
++        n += snprintf(line + n, sizeof(line) - (size_t)n, "\"preparedUs\":%" G_GINT64_FORMAT ",", prepared);
++      if (previous_exit >= frame->returned && previous_exit <= entered && n > 0 && (size_t)n < sizeof(line))
++        n += snprintf(line + n, sizeof(line) - (size_t)n, "\"eventExitUs\":%" G_GINT64_FORMAT ",", previous_exit);
++    }
++    if (frame->returned && frame->returned_cpu >= 0 && present_cpu >= frame->returned_cpu &&
++        n > 0 && (size_t)n < sizeof(line))
++      n += snprintf(line + n, sizeof(line) - (size_t)n,
++        "\"commitReturnCPUUs\":%" G_GINT64_FORMAT ",\"presentCPUUs\":%" G_GINT64_FORMAT ",",
++        frame->returned_cpu, present_cpu);
++    // Only expose an event timestamp in the same monotonic interval.
++    if (flip >= frame->commit && flip <= now && n > 0 && (size_t)n < sizeof(line))
++      n += snprintf(line + n, sizeof(line) - (size_t)n, "\"flipUs\":%" G_GINT64_FORMAT ",", flip);
 +    if (frame->render_cpu >= 0 && frame->submit_cpu >= frame->render_cpu &&
 +        frame->commit_cpu >= frame->submit_cpu && n > 0 && (size_t)n < sizeof(line))
 +      n += snprintf(line + n, sizeof(line) - (size_t)n,

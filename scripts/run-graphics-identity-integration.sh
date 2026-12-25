@@ -9,10 +9,10 @@ trap 'rm -rf "$module_cache"' EXIT
 # Reuse the parent's existing Swift build; do not start SwiftPM or an app build.
 # This is preliminary evidence only until the parent rebuilds current sources.
 test -f "$BUILD/Modules/ARM64VizCore.swiftmodule"
-cc -O3 -I "$ROOT/Sources/ARM64VizNative/include" -c \
-    "$ROOT/Sources/ARM64VizNative/ARM64VizFramebuffer.c" -o "$WORK/framebuffer.o"
-native=()
-for object in "$BUILD/ARM64VizNative.build/"*.o; do
+cc -O3 -I "$ROOT/Sources/ARM64VizDevices/include" -c \
+    "$ROOT/Sources/ARM64VizDevices/ARM64VizFramebuffer.c" -o "$WORK/framebuffer.o"
+native=("$BUILD/ARM64VizNative.build/"*.o "$BUILD/ARM64Interpreter.build/"*.swift.o)
+for object in "$BUILD/ARM64VizDevices.build/"*.o; do
     if [[ "$(basename "$object")" != ARM64VizFramebuffer.c.o ]]; then native+=("$object"); fi
 done
 frameworks="$(xcode-select -p)/Platforms/MacOSX.platform/Developer/Library/Frameworks"
@@ -20,7 +20,7 @@ test_libraries="$(xcode-select -p)/Platforms/MacOSX.platform/Developer/usr/lib"
 swiftc -O -module-cache-path "$module_cache" \
     -F "$frameworks" -Xlinker -rpath -Xlinker "$frameworks" \
     -I "$test_libraries" -L "$test_libraries" -Xlinker -rpath -Xlinker "$test_libraries" \
-    -I "$BUILD/Modules" -I "$BUILD/ARM64VizNative.build" \
+    -I "$BUILD/Modules" -I "$BUILD/ARM64VizNative.build" -I "$BUILD/ARM64VizDevices.build" \
     "$ROOT/Tests/ARM64VizCoreTests/GraphicsIdentityTests.swift" \
     "$ROOT/Tests/ARM64VizCoreTests/GPUCommandConcurrencyTests.swift" \
     "$ROOT/scripts/graphics-identity-integration-main.swift" \

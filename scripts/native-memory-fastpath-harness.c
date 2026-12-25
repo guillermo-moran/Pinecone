@@ -531,6 +531,49 @@ static void run_workers(const char *mode, unsigned threads, int shared,
     avz_guest_memory_destroy(memory);
 }
 
+/* Cold-fill page certificates must retain the final RAM extent, discard
+ * pointers when backing changes, and decline unaligned physical-page bases. */
+static void certified_ram_pages(void) {
+    Context context = {.memory = avz_guest_memory_create(4096 + 6)};
+    CHECK(context.memory);
+    AVZNativeMemoryFastPath *path = make_path(&context);
+    uint64_t value = 0;
+    const uint64_t tail = RAM_BASE + 4096;
+    CHECK(write_hot(path, tail, 4, 0x12345678));
+    CHECK(read_hot(path, tail, 4, &value) && value == 0x12345678);
+    AVZNativeFastTLBEntry *entry = &path->read_hot[(tail >> 12) & (AVZ_FAST_DATA_HOT_COUNT - 1)];
+    CHECK(entry->ram_page_index == 1 && entry->contiguous_span == 6);
+    CHECK(!avz_native_fast_memory_try_read_hot(path, tail + 4, 4, &value));
+    CHECK(!avz_native_fast_memory_try_write_hot(path, tail + 4, 4, 0xdeadbeef));
+    CHECK(write_hot(path, tail + 4, 2, 0xabcdef));
+    CHECK(read_hot(path, tail + 4, 2, &value) && value == 0xcdef);
+    AVZGuestMemory *old = context.memory;
+    context.memory = avz_guest_memory_create(4096 + 6);
+    CHECK(context.memory);
+    avz_native_memory_fast_path_set_ram(path, context.memory->bytes);
+    CHECK(avz_native_memory_fast_path_set_guest_memory(path, context.memory));
+    CHECK(!avz_native_fast_memory_try_read_hot(path, tail, 4, &value));
+    CHECK(read_hot(path, tail, 4, &value) && value == 0);
+    avz_native_memory_fast_path_destroy(path);
+    avz_guest_memory_destroy(old);
+    avz_guest_memory_destroy(context.memory);
+
+    context = (Context){.memory = avz_guest_memory_create(8192), .bias = 3};
+    CHECK(context.memory);
+    path = make_path(&context);
+    CHECK(write_hot(path, RAM_BASE + 5, 8, 0x123456789));
+    CHECK(read_hot(path, RAM_BASE + 5, 8, &value) && value == 0x123456789);
+    entry = &path->read_hot[(RAM_BASE >> 12) & (AVZ_FAST_DATA_HOT_COUNT - 1)];
+    CHECK(entry->ram_page_index == UINT32_MAX);
+    CHECK(avz_native_fast_memory_try_read_hot(path, RAM_BASE + 5, 8, &value));
+    CHECK(avz_guest_memory_register_host_range(context.memory, 8, 8));
+    CHECK(!avz_native_fast_memory_try_read_hot(path, RAM_BASE + 5, 8, &value));
+    CHECK(read_hot(path, RAM_BASE + 5, 8, &value) && value == 0x123456789);
+    avz_native_memory_fast_path_destroy(path);
+    avz_guest_memory_destroy(context.memory);
+    checks++;
+}
+
 int main(int argc, char **argv) {
     const char *modes[] = {"control", "hot", "hot-stats", "working-set", "native", "general", "observed", "unaligned",
         "bytes1", "bytes7", "bytes8", "bytes16", "bytes64", "bytes64-unaligned",
@@ -546,7 +589,7 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
-    differential(); copies(); guarded_copies(); invalidation(); observations(); handoffs();
+    differential(); copies(); guarded_copies(); invalidation(); observations(); handoffs(); certified_ram_pages();
     for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
         run_workers(modes[m], 2, 0, 4000, 0);
         run_workers(modes[m], 2, 1, 4000, 0);

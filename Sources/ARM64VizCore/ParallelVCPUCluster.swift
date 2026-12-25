@@ -2,17 +2,49 @@ import Foundation
 import ARM64VizNative
 
 final class ParallelVCPUClock: @unchecked Sendable {
-    private static let frequency: UInt64 = 24_000_000
+    private let initialTicksPerHostSecond: UInt64
+    private var ticksPerHostSecond: UInt64
     private let lock = NSLock()
     private var clock = AVZNativeCounterClock()
 
-    init() {
-        precondition(avz_native_counter_clock_initialize(&clock, 0, UInt32(Self.frequency)) != 0)
+    init(ticksPerHostSecond: UInt32 = 24_000_000) {
+        precondition(ticksPerHostSecond > 0)
+        self.initialTicksPerHostSecond = UInt64(ticksPerHostSecond)
+        self.ticksPerHostSecond = UInt64(ticksPerHostSecond)
+        precondition(
+            avz_native_counter_clock_initialize(
+                &clock,
+                0,
+                ticksPerHostSecond
+            ) != 0
+        )
     }
 
     func reset() {
         lock.lock()
-        precondition(avz_native_counter_clock_initialize(&clock, 0, UInt32(Self.frequency)) != 0)
+        ticksPerHostSecond = initialTicksPerHostSecond
+        precondition(
+            avz_native_counter_clock_initialize(
+                &clock,
+                0,
+                UInt32(ticksPerHostSecond)
+            ) != 0
+        )
+        lock.unlock()
+    }
+
+    func setTicksPerHostSecond(_ rate: UInt32) {
+        guard rate > 0 else { return }
+        lock.lock()
+        let currentTicks = avz_native_counter_clock_read(&clock)
+        ticksPerHostSecond = UInt64(rate)
+        precondition(
+            avz_native_counter_clock_initialize(
+                &clock,
+                currentTicks,
+                rate
+            ) != 0
+        )
         lock.unlock()
     }
 
@@ -39,18 +71,19 @@ final class ParallelVCPUClock: @unchecked Sendable {
     func nanosecondsUntil(deadlineTicks: UInt64) -> UInt64 {
         lock.lock()
         let current = avz_native_counter_clock_read(&clock)
+        let rate = ticksPerHostSecond
         lock.unlock()
 
         guard deadlineTicks > current else { return 0 }
         let delta = deadlineTicks &- current
-        let wholeSeconds = delta / Self.frequency
-        let remainingTicks = delta % Self.frequency
+        let wholeSeconds = delta / rate
+        let remainingTicks = delta % rate
         let maximumWholeSeconds = UInt64.max / 1_000_000_000
         guard wholeSeconds <= maximumWholeSeconds else { return UInt64.max }
         let wholeNanoseconds = wholeSeconds * 1_000_000_000
         let fractionalNumerator = remainingTicks * 1_000_000_000
-        let fractionalNanoseconds = fractionalNumerator / Self.frequency +
-            (fractionalNumerator % Self.frequency == 0 ? 0 : 1)
+        let fractionalNanoseconds = fractionalNumerator / rate +
+            (fractionalNumerator % rate == 0 ? 0 : 1)
         let result = wholeNanoseconds.addingReportingOverflow(fractionalNanoseconds)
         return result.overflow ? UInt64.max : result.partialValue
     }
@@ -61,22 +94,22 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
     private final class SecondaryWorker: @unchecked Sendable {
         let id: Int
         let vm: VirtualMachine
-        private let condition: NSCondition
+        fileprivate let condition = NSCondition()
         private let finished = DispatchSemaphore(value: 0)
         private var thread: Thread?
         private var shouldStop = false
+        private var executing = false
         private var state: VirtualCPUArchitecturalState
         private var failureDescription: String?
         private var executedSteps: UInt64 = 0
         private var nativeSteps: UInt64 = 0
         private var fallbackSteps: UInt64 = 0
-        private var lastProfileTimestamp: UInt64 = 0
         fileprivate var hotPCProfile: [[String: String]] = []
-        private let profilingEnabled: Bool
         private let failureWakeHandler: @Sendable () -> Void
         fileprivate var runStepBudget = 262_144
         fileprivate var continuousExecutionPacing = false
-        fileprivate var latestHostWakeNanoseconds: UInt64?
+        fileprivate var cacheSavePending = false
+        private var latestHostWakeNanoseconds: UInt64?
         private let executionPacer = HostExecutionPacer()
         fileprivate var requestedWallClockRunBudgetNanoseconds: UInt64?
         fileprivate var requestedNativeCheckpointBlockInterval: UInt64
@@ -84,17 +117,11 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         init(
             id: Int,
             vm: VirtualMachine,
-            condition: NSCondition,
             failureWakeHandler: @escaping @Sendable () -> Void
         ) {
             self.id = id
             self.vm = vm
-            self.condition = condition
             self.failureWakeHandler = failureWakeHandler
-            let environment = ProcessInfo.processInfo.environment
-            profilingEnabled = environment["PINECONE_HOT_PC_PROFILE"] == "1" ||
-                environment["PINECONE_SIMULATOR_HOT_PC_PROFILE"] == "1"
-            (vm.backend as? SoftwareARM64Backend)?.setNativeHotPCProfilingEnabled(profilingEnabled)
             self.state = vm.externalVirtualCPUStateSnapshot()
             self.requestedWallClockRunBudgetNanoseconds =
                 vm.wallClockRunBudgetNanoseconds
@@ -139,7 +166,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             vm.installExternalVirtualCPUState(architecture)
             state = architecture
             failureDescription = nil
-            condition.broadcast()
+            condition.signal()
             condition.unlock()
             return true
         }
@@ -163,14 +190,15 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             executedSteps = 0
             nativeSteps = 0
             fallbackSteps = 0
-            condition.broadcast()
+            hotPCProfile = []
+            condition.signal()
             condition.unlock()
         }
 
         func stop() {
             condition.lock()
             shouldStop = true
-            condition.broadcast()
+            condition.signal()
             condition.unlock()
         }
 
@@ -185,6 +213,29 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             let value = state
             condition.unlock()
             return value
+        }
+
+        func signal(interactionAt timestamp: UInt64? = nil) {
+            condition.lock()
+            if let timestamp { latestHostWakeNanoseconds = timestamp }
+            condition.signal()
+            condition.unlock()
+        }
+
+        // The last published state can still say WFI while the worker is
+        // handling the interrupt that woke it. Only inspect its snapshot.
+        var canProgress: Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            guard !shouldStop else { return false }
+            if executing { return true }
+            switch state.lifecycle {
+            case .runnable: return true
+            case .waitingForInterrupt:
+                return state.systemRegisters.nextUnmaskedTimerDeadline != nil ||
+                    vm.interruptController.peekPending(targetVCPU: id) != nil
+            case .offline, .halted: return false
+            }
         }
 
         var diagnostics: (
@@ -204,34 +255,49 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             return value
         }
 
+        // Read the execution context on its owning worker. Publish only the
+        // latest snapshot, including a final sample for short guest runs.
+        private func hotPCSnapshot() -> [[String: String]] {
+            guard let backend = vm.backend as? SoftwareARM64Backend else { return [] }
+            return backend.nativeHotPCSnapshot(limit: 32).map {
+                ["vcpu": String(id), "pc": "0x" + String($0.pc, radix: 16),
+                 "samples": String($0.samples), "lr": "0x" + String($0.linkRegister, radix: 16),
+                 "instructions": $0.instructions.map { String(format: "%08x", $0) }.joined(separator: " ")]
+            }
+        }
+
         private func runLoop() {
-            defer { finished.signal() }
+            var lastProfileTimestamp = DispatchTime.now().uptimeNanoseconds
+            defer {
+                let finalProfile = hotPCSnapshot()
+                condition.withLock { hotPCProfile = finalProfile }
+                finished.signal()
+            }
             while true {
                 condition.lock()
-                while !shouldStop &&
-                      (state.lifecycle == .offline || state.lifecycle == .halted) {
-                    condition.wait()
+                // A signal only means the predicate might have changed.
+                // Recheck after rate changes, resets and spurious wakeups.
+                while !shouldStop && !cacheSavePending && state.lifecycle != .runnable {
+                    if state.lifecycle == .waitingForInterrupt,
+                       let delay = vm.hostTimerWaitNanoseconds {
+                        if delay == 0 { break }
+                        _ = condition.wait(until: Date(timeIntervalSinceNow:
+                            Double(delay) / 1_000_000_000))
+                    } else {
+                        condition.wait()
+                    }
                 }
                 if shouldStop {
                     condition.unlock()
                     return
                 }
-                if state.lifecycle == .waitingForInterrupt {
-                    if let waitNanoseconds = vm.hostTimerWaitNanoseconds {
-                        if waitNanoseconds > 0 {
-                            _ = condition.wait(until: Date(
-                                timeIntervalSinceNow:
-                                    Double(waitNanoseconds) / 1_000_000_000
-                            ))
-                        }
-                    } else {
-                        condition.wait()
-                    }
-                    if shouldStop {
-                        condition.unlock()
-                        return
-                    }
+                if cacheSavePending {
+                    cacheSavePending = false
+                    condition.unlock()
+                    (vm.backend as? SoftwareARM64Backend)?.saveACECache()
+                    continue
                 }
+                executing = true
                 let maxSteps = runStepBudget
                 let wallClockRunBudgetNanoseconds =
                     requestedWallClockRunBudgetNanoseconds
@@ -251,15 +317,12 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
                         .executionTotals()
                     var profile: [[String: String]]?
                     let now = DispatchTime.now().uptimeNanoseconds
-                    if profilingEnabled && now &- lastProfileTimestamp >= 1_000_000_000 {
+                    if now &- lastProfileTimestamp >= 1_000_000_000 {
                         lastProfileTimestamp = now
-                        profile = (vm.backend as? SoftwareARM64Backend)?.nativeHotPCSnapshot(limit: 32).map {
-                            ["vcpu": String(id), "pc": "0x" + String($0.pc, radix: 16),
-                             "samples": String($0.samples), "lr": "0x" + String($0.linkRegister, radix: 16),
-                             "instructions": $0.instructions.map { String(format: "%08x", $0) }.joined(separator: " ")]
-                        }
+                        profile = hotPCSnapshot()
                     }
                     condition.lock()
+                    executing = false
                     if let profile { hotPCProfile = profile }
                     executedSteps &+= UInt64(max(0, result.steps))
                     nativeSteps = UInt64(max(0, totals?.nativeSteps ?? 0))
@@ -268,12 +331,13 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
                     if case .halted = result.stopReason {
                         state.lifecycle = .halted
                     }
-                    if continuousExecutionPacing && state.lifecycle == .runnable && !shouldStop &&
-                       !vm.hasPendingInterruptForAnyVirtualCPU {
-                        let delay = executionPacer.delayNanoseconds(
+                    if continuousExecutionPacing && state.lifecycle == .runnable && !shouldStop {
+                        let pacing = executionPacer.delayNanoseconds(
                             afterRunDuration: now &- runStarted,
                             nowNanoseconds: now,
                             latestInteractionNanoseconds: latestHostWakeNanoseconds)
+                        // No other thread advances this CPU's timer interrupts.
+                        let delay = min(pacing, vm.hostTimerWaitNanoseconds ?? pacing)
                         if delay > 0 {
                             // Use the same condition as IRQ/input delivery: a
                             // wake cannot be lost between checking and sleeping.
@@ -284,6 +348,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
                     condition.unlock()
                 } catch {
                     condition.lock()
+                    executing = false
                     failureDescription = String(describing: error)
                     state = vm.externalVirtualCPUStateSnapshot()
                     state.lifecycle = .halted
@@ -295,40 +360,42 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
     }
 
     public let primary: VirtualMachine
-    private let clock = ParallelVCPUClock()
+    private let clock: ParallelVCPUClock
+    private let initialActiveCounterTicksPerHostSecond: UInt32
+    private var activeCounterTicksPerHostSecond: UInt32
     private let condition = NSCondition()
     private var workers: [SecondaryWorker] = []
-    private let stopLock = NSLock()
     private var stopped = false
+    private var stoppedACEStatistics: [Int: ARM64BackendPerformanceSnapshot.ACE] = [:]
+
+    public var secondaryACEStatistics: [Int: ARM64BackendPerformanceSnapshot.ACE] {
+        condition.lock()
+        defer { condition.unlock() }
+        return stoppedACEStatistics
+    }
     private var hostWakeHandler: (@Sendable () -> Void)?
 
     public var secondaryHotPCProfile: [[String: String]] {
-        condition.lock()
-        defer { condition.unlock() }
-        return workers.flatMap(\.hotPCProfile)
+        workers.flatMap { worker in
+            worker.condition.withLock { worker.hotPCProfile }
+        }
     }
 
-    /// Each backend publishes cache data on its own owner thread. These are
-    /// independently timestamped samples, not a simultaneous SMP snapshot.
-    public var secondaryAssemblyCacheDiagnostics: [String: [String: UInt64]] {
-        Dictionary(uniqueKeysWithValues: workers.compactMap { worker in
-            guard let backend = worker.vm.backend as? SoftwareARM64Backend else { return nil }
-            return (String(worker.id), backend.nativeAssemblyCacheDiagnostics)
-        })
-    }
-
-    public var secondaryAssemblyStatistics: [String: [String: UInt64]] {
-        Dictionary(uniqueKeysWithValues: workers.compactMap { worker in
-            guard let backend = worker.vm.backend as? SoftwareARM64Backend else { return nil }
-            return (String(worker.id), backend.nativeAssemblyStatistics)
-        })
-    }
-
-    init(primary: VirtualMachine) {
+    init(
+        primary: VirtualMachine,
+        counterTicksPerHostSecond: UInt32 = 24_000_000,
+        activeCounterTicksPerHostSecond: UInt32 = 24_000_000
+    ) {
         precondition(primary.virtualCPUCount > 1)
         self.primary = primary
+        self.activeCounterTicksPerHostSecond =
+            activeCounterTicksPerHostSecond
+        self.initialActiveCounterTicksPerHostSecond = activeCounterTicksPerHostSecond
+        self.clock = ParallelVCPUClock(
+            ticksPerHostSecond: counterTicksPerHostSecond
+        )
         self.workers = (1..<primary.virtualCPUCount).map { id in
-            let backend = SoftwareARM64Backend()
+            let backend = SoftwareARM64Backend(virtualCPUIndex: id)
             backend.enableBasicBlockExecution = true
             backend.fallbackInterpreterPolicy = .nativeOnly
             let vm = VirtualMachine(
@@ -348,8 +415,8 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             vm.disableInstructionTrace()
             vm.enableMMIOTrace(capacity: 0)
             vm.configureExternalParallelExecution(vcpuID: id, clock: clock)
-            return SecondaryWorker(id: id, vm: vm, condition: condition) { [weak self] in
-                self?.signal()
+            return SecondaryWorker(id: id, vm: vm) { [weak self] in
+                self?.wakePrimary()
             }
         }
 
@@ -367,7 +434,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             }
         )
         (primary.interruptController as? SimpleInterruptController)?
-            .setWakeHandler { [weak self] in self?.signal() }
+            .setTargetedWakeHandler { [weak self] mask in self?.signalInterrupt(targets: mask) }
         workers.forEach { $0.start() }
     }
 
@@ -419,12 +486,25 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         }
     }
 
+    // UI input resets the pacing grace period. Guest timer ticks and IPIs
+    // interrupt a wait on their target only and do not extend that period.
     public func signal() {
-        condition.lock()
         let now = DispatchTime.now().uptimeNanoseconds
-        for worker in workers { worker.latestHostWakeNanoseconds = now }
+        for worker in workers { worker.signal(interactionAt: now) }
+        wakePrimary()
+    }
+
+    private func signalInterrupt(targets: UInt8) {
+        if targets & 1 != 0 { wakePrimary() }
+        for worker in workers where targets & (1 << worker.id) != 0 {
+            worker.signal()
+        }
+    }
+
+    private func wakePrimary() {
+        condition.lock()
         let wakeHandler = hostWakeHandler
-        condition.broadcast()
+        condition.signal()
         condition.unlock()
         wakeHandler?()
     }
@@ -435,6 +515,43 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         condition.unlock()
     }
 
+    /// Called by the synchronous primary run loop after WFI. Return false
+    /// when the guest is quiescent and no CPU can produce a wakeup.
+    public func waitForPrimaryInterrupt(maximumNanoseconds: UInt64) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !stopped else { return false }
+        // A publisher takes this same lock after publishing its IRQ. It
+        // cannot signal between the level check and the atomic wait.
+        let timer = primary.hostTimerWaitNanoseconds
+        if timer == nil && !workers.contains(where: { $0.canProgress }) {
+            // The last worker may have sent an IPI just before halting.
+            return primary.interruptController.peekPending(targetVCPU: 0) != nil
+        }
+        let delay = min(timer ?? maximumNanoseconds, maximumNanoseconds)
+        if delay > 0 {
+            _ = condition.wait(until: Date(timeIntervalSinceNow: Double(delay) / 1_000_000_000))
+        }
+        return !stopped
+    }
+
+    /// Change host-time dilation without changing architectural CNTFRQ or
+    /// jumping the counter. Each vCPU takes the new epoch at its next native
+    /// burst. Wake timer sleepers so they recalculate deadlines at the new rate.
+    public func setCounterTicksPerHostSecond(_ rate: UInt32) {
+        guard rate > 0 else { return }
+        condition.lock()
+        activeCounterTicksPerHostSecond = rate
+        clock.setTicksPerHostSecond(rate)
+        condition.unlock()
+        workers.forEach { $0.signal() }
+        wakePrimary()
+    }
+
+    public var counterTicksPerHostSecond: UInt32 {
+        clock.nativeConfiguration.frequency
+    }
+
     public func configureExecution(
         timerCyclesPerInstruction: UInt64,
         wallClockRunBudgetNanoseconds: UInt64?,
@@ -442,18 +559,18 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         hostPreemptionGenerationProvider: (@Sendable () -> UInt64)?,
         fallbackInterpreterPolicy: ARM64FallbackInterpreterPolicy
     ) {
-        condition.lock()
         for worker in workers {
-            worker.vm.timerCyclesPerInstruction = timerCyclesPerInstruction
-            worker.vm.wallClockRunBudgetNanoseconds = wallClockRunBudgetNanoseconds
-            worker.vm.nativeCheckpointBlockInterval = max(1, nativeCheckpointBlockInterval)
-            worker.vm.hostPreemptionGenerationProvider = hostPreemptionGenerationProvider
-            if let backend = worker.vm.backend as? SoftwareARM64Backend {
-                backend.enableBasicBlockExecution = true
-                backend.fallbackInterpreterPolicy = fallbackInterpreterPolicy
+            worker.condition.withLock {
+                worker.vm.timerCyclesPerInstruction = timerCyclesPerInstruction
+                worker.vm.wallClockRunBudgetNanoseconds = wallClockRunBudgetNanoseconds
+                worker.vm.nativeCheckpointBlockInterval = max(1, nativeCheckpointBlockInterval)
+                worker.vm.hostPreemptionGenerationProvider = hostPreemptionGenerationProvider
+                if let backend = worker.vm.backend as? SoftwareARM64Backend {
+                    backend.enableBasicBlockExecution = true
+                    backend.fallbackInterpreterPolicy = fallbackInterpreterPolicy
+                }
             }
         }
-        condition.unlock()
     }
 
     public func configureRunBudget(
@@ -461,59 +578,62 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         nativeCheckpointBlockInterval: UInt64,
         secondaryRunStepBudget: Int = 262_144
     ) {
-        condition.lock()
         for worker in workers {
-            worker.requestedWallClockRunBudgetNanoseconds =
-                wallClockRunBudgetNanoseconds
-            worker.requestedNativeCheckpointBlockInterval = max(
-                1, nativeCheckpointBlockInterval)
-            worker.runStepBudget = max(1, secondaryRunStepBudget)
+            worker.condition.withLock {
+                worker.requestedWallClockRunBudgetNanoseconds =
+                    wallClockRunBudgetNanoseconds
+                worker.requestedNativeCheckpointBlockInterval = max(
+                    1, nativeCheckpointBlockInterval)
+                worker.runStepBudget = max(1, secondaryRunStepBudget)
+                worker.condition.signal()
+            }
         }
-        condition.broadcast()
-        condition.unlock()
+    }
+
+    /// Take snapshots on the owning threads without waking a guest from WFI.
+    public func requestSecondaryCacheSave() {
+        for worker in workers {
+            worker.condition.withLock {
+                worker.cacheSavePending = true
+                worker.condition.signal()
+            }
+        }
     }
 
     public func setContinuousExecutionPacing(enabled: Bool) {
-        condition.lock()
-        var changed = false
-        for worker in workers where worker.continuousExecutionPacing != enabled {
-            worker.continuousExecutionPacing = enabled
-            changed = true
-        }
-        if changed { condition.broadcast() }
-        condition.unlock()
-    }
-
-    public func setNativeDirectBulkMappingEnabled(_ enabled: Bool) {
-        condition.lock()
         for worker in workers {
-            (worker.vm.backend as? SoftwareARM64Backend)?
-                .setNativeDirectBulkMappingEnabled(enabled)
+            worker.condition.withLock {
+                if worker.continuousExecutionPacing != enabled {
+                    worker.continuousExecutionPacing = enabled
+                    worker.condition.signal()
+                }
+            }
         }
-        condition.unlock()
-    }
-
-    public func setNativeDetailedMemoryStatisticsEnabled(_ enabled: Bool) {
-        condition.lock()
-        for worker in workers {
-            (worker.vm.backend as? SoftwareARM64Backend)?
-                .setNativeDetailedMemoryStatisticsEnabled(enabled)
-        }
-        condition.unlock()
     }
 
     public func stop() {
-        stopLock.lock()
+        condition.lock()
         guard !stopped else {
-            stopLock.unlock()
+            condition.unlock()
             return
         }
         stopped = true
-        stopLock.unlock()
+        condition.signal()
+        condition.unlock()
         (primary.interruptController as? SimpleInterruptController)?
-            .setWakeHandler(nil)
+            .setTargetedWakeHandler(nil)
         workers.forEach { $0.stop() }
         workers.forEach { $0.waitUntilStopped() }
+        var statistics: [Int: ARM64BackendPerformanceSnapshot.ACE] = [:]
+        for worker in workers {
+            if let backend = worker.vm.backend as? SoftwareARM64Backend {
+                statistics[worker.id] = backend.performanceSnapshot().ace
+                backend.saveACECache()
+            }
+        }
+        condition.lock()
+        stoppedACEStatistics = statistics
+        condition.unlock()
     }
 
     private func startVirtualCPU(
@@ -524,6 +644,12 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         guard let worker = workers.first(where: { $0.id == id }) else {
             return false
         }
+        condition.lock()
+        clock.setTicksPerHostSecond(activeCounterTicksPerHostSecond)
+        condition.unlock()
+        // A secondary coming online can switch the shared clock rate.
+        // Existing sleepers must recompute their host deadlines.
+        for other in workers where other.id != id { other.signal() }
         return worker.activate(
             entryPoint: entryPoint,
             context: context,
@@ -532,7 +658,10 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
     }
 
     private func resetSecondaries() {
+        condition.lock()
+        activeCounterTicksPerHostSecond = initialActiveCounterTicksPerHostSecond
         clock.reset()
+        condition.unlock()
         workers.forEach { $0.reset(counterTicks: 0) }
     }
 }

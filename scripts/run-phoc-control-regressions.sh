@@ -12,4 +12,4 @@ done
 cc -Wall -Wextra -Werror -I"$WORK" $(pkg-config --cflags glib-2.0) \
   "$ROOT/scripts/phoc-control-regression.c" $(pkg-config --libs glib-2.0) -o "$WORK/test"
 "$WORK/test"
-echo 'Phoc control regressions passed (tracing disabled and exhausted, dropped frame, invalid app).'
+echo 'Phoc control regressions passed (trace UART unavailable and budget exhausted, dropped frame, invalid app).'

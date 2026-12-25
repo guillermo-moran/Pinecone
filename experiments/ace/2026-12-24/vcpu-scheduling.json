@@ -1,0 +1,47 @@
+{
+  "previous": "Updated release from trace-operations.json with the same guest counter rates and instruction checkpoint settings.",
+  "updated": "Per-vCPU interrupt wakeups and interruptible primary waits.",
+  "build": "Apple Clang 21, macOS arm64, SwiftPM release, C -O3. Testing disabled for all timed CLI builds.",
+  "executableSHA256": {
+    "previous": "60d150a0d07bd52463a3eb398f51fd40395620a92bf66612b645beff4651a4e4",
+    "updated": "e84e97461e3c9893514d1dfb7805ccd6fb9ee410720e15ee2db75e8dc95c247d"
+  },
+  "order": "Previous then updated on even zero-based rounds. Updated then previous on odd rounds.",
+  "time": "Elapsed time from CLI wallClockElapsedMilliseconds. Host CPU time includes user and system time for the entire CLI process across threads, measured with getrusage(RUSAGE_CHILDREN).",
+  "linux": {
+    "marker": "Run /init",
+    "workload": "Minimal Linux from interpreter.json with 2 vCPUs, 512 MiB, 20 ms slices and a 7 s budget.",
+    "previous": {
+      "elapsedMs": [645, 1417, 639, 1412, 619, 1544, 660, 1404, 1396, 1404, 771, 1427],
+      "medianMs": 1400.0,
+      "hostCpuMs": [625.5, 767.49, 600.83, 754.52, 598.89, 789.19, 638.62, 741.58, 774.7, 713.54, 677.73, 744.86],
+      "medianHostCpuMs": 727.56,
+      "primaryWFI": [24, 100, 25, 103, 24, 95, 24, 99, 104, 103, 37, 99],
+      "primarySteps": [21940378, 23805900, 21864222, 21000630, 21918785, 25565907, 21860467, 24406793, 19229256, 20998891, 17514708, 23726468],
+      "secondarySteps": [8987714, 7967881, 9018654, 10513692, 9017216, 5855458, 9037945, 6907575, 12552359, 10384243, 13834710, 7931917]
+    },
+    "updated": {
+      "elapsedMs": [529, 541, 501, 484, 483, 488, 490, 519, 559, 529, 487, 506],
+      "medianMs": 503.5,
+      "hostCpuMs": [620.76, 643.36, 592.94, 580.35, 576.38, 596.23, 576.34, 595.23, 655.82, 636.02, 592.47, 614.62],
+      "medianHostCpuMs": 595.73,
+      "primaryWFI": [104, 91, 110, 26, 28, 104, 26, 101, 97, 104, 104, 102],
+      "primarySteps": [25221100, 26051816, 20773189, 21883681, 21909196, 20845889, 21941173, 20853161, 26707421, 21150452, 20895378, 20456964],
+      "secondarySteps": [5885793, 4907843, 10131644, 8833659, 8847345, 10235648, 8783159, 10061878, 4745336, 10154090, 10148514, 10665518]
+    }
+  },
+  "checks": {
+    "guestRuns": 24,
+    "allMilestonesReached": true,
+    "timerFastForwards": 0,
+    "swiftFallbackSteps": 0,
+    "secondaryFallbackSteps": 0,
+    "nativeUnsupportedExits": 0,
+    "cliRegressionCases": 13,
+    "eightCPUInterruptTrials": 35,
+    "threadSanitizerTests": 9,
+    "swiftTests": 785,
+    "skipped": 1,
+    "failures": 0
+  }
+}

@@ -17,10 +17,10 @@ mkdir "$out"
 phosh=$(busybox pidof phosh)
 case "$phosh" in ''|*' '*) echo 'exactly one Phosh session required' >&2; exit 1 ;; esac
 busybox tr '\000' '\n' < "/proc/$phosh/environ" |
-  busybox grep -E '^(WAYLAND_DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|GSK_RENDERER|GTK_A11Y|NO_AT_BRIDGE|PINECONE_WLROOTS_SHM_SNAPSHOT)=' > "$out/session-environment"
+  busybox grep -E '^(WAYLAND_DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|GSK_RENDERER|GTK_A11Y|NO_AT_BRIDGE)=' > "$out/session-environment"
 while IFS= read -r entry; do
   case "$entry" in
-    WAYLAND_DISPLAY=*|XDG_RUNTIME_DIR=*|DBUS_SESSION_BUS_ADDRESS=*|XDG_SESSION_TYPE=*|XDG_CURRENT_DESKTOP=*|GSK_RENDERER=*|GTK_A11Y=*|NO_AT_BRIDGE=*|PINECONE_WLROOTS_SHM_SNAPSHOT=*) export "$entry" ;;
+    WAYLAND_DISPLAY=*|XDG_RUNTIME_DIR=*|DBUS_SESSION_BUS_ADDRESS=*|XDG_SESSION_TYPE=*|XDG_CURRENT_DESKTOP=*|GSK_RENDERER=*|GTK_A11Y=*|NO_AT_BRIDGE=*) export "$entry" ;;
   esac
 done < "$out/session-environment"
 rm "$out/session-environment"

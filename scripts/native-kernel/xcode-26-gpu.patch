@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Derived from Kernarium release1.0b15; SDK26.2 Simulator build metadata.
+diff --git a/dependencies/build-apple-gpu-llvm.sh b/dependencies/build-apple-gpu-llvm.sh
+index b23e3dc..6c91a71 100755
+--- a/dependencies/build-apple-gpu-llvm.sh
++++ b/dependencies/build-apple-gpu-llvm.sh
+@@ -25,7 +25,7 @@ PREFIX=
+ WORK_ROOT=
+ JOBS=8
+ # Every Apple product, and the build machine's own pass, builds at this floor.
+-DEPLOYMENT_TARGET=27.0
++DEPLOYMENT_TARGET=26.2
+ 
+ fail()
+ {
+diff --git a/dependencies/build-apple-gpu.sh b/dependencies/build-apple-gpu.sh
+index c5f6b0a..75dc231 100755
+--- a/dependencies/build-apple-gpu.sh
++++ b/dependencies/build-apple-gpu.sh
+@@ -102,7 +102,7 @@ arm64|aarch64) ;;
+ esac
+ 
+ # Every Apple product, and the build machine's own pass, builds at this floor.
+-DEPLOYMENT_TARGET=27.0
++DEPLOYMENT_TARGET=26.2
+ 
+ # The software variant has no Vulkan driver, no Venus protocol and no render
+ # server; the other platforms render on KosmicKrisp.
+diff --git a/dependencies/cmake/VerifyAppleGpuPrefix.cmake b/dependencies/cmake/VerifyAppleGpuPrefix.cmake
+index 6b9d76a..f99291f 100644
+--- a/dependencies/cmake/VerifyAppleGpuPrefix.cmake
++++ b/dependencies/cmake/VerifyAppleGpuPrefix.cmake
+@@ -30,7 +30,7 @@ elseif(PLATFORM STREQUAL "ios-simulator")
+ else()
+     message(FATAL_ERROR "Unsupported Apple GPU platform: ${PLATFORM}")
+ endif()
+-set(_deployment_target 27.0)
++set(_deployment_target 26.2)
+ if(PLATFORM STREQUAL "ios-simulator")
+     set(_software TRUE)
+ else()
+diff --git a/dependencies/platforms/ios-simulator-gpu-software-arm64.tsv b/dependencies/platforms/ios-simulator-gpu-software-arm64.tsv
+index bc143d3..1f73152 100644
+--- a/dependencies/platforms/ios-simulator-gpu-software-arm64.tsv
++++ b/dependencies/platforms/ios-simulator-gpu-software-arm64.tsv
+@@ -4,7 +4,7 @@ format	4
+ product	apple-gpu-vulkan-experiment
+ platform	ios-simulator
+ architecture	arm64
+-deployment_target	27.0
++deployment_target	26.2
+ linkage	static-and-framework
+ payload	static-libepoxy,static-libvirglrenderer,dynamic-MesaEGL-framework,dynamic-MesaGallium-framework
+ gl_provider	llvmpipe,softpipe

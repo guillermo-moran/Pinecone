@@ -1,0 +1,12 @@
+#!/bin/sh
+# Publish UPower before D-Bus scans its service directory. A partial image
+# without the daemon, policy, or kernel power-supply class cannot activate it.
+upower=/usr/share/pinecone/dbus-system-services/org.freedesktop.UPower.service
+service=/usr/share/dbus-1/system-services/org.freedesktop.UPower.service
+if [ -r "$upower" ] && [ -x /usr/libexec/upowerd ] &&
+   [ -r /usr/share/dbus-1/system.d/org.freedesktop.UPower.conf ] &&
+   [ -d /sys/class/power_supply ]; then
+  ln -sf "$upower" "$service"
+elif [ -L "$service" ] && [ "$(busybox readlink "$service")" = "$upower" ]; then
+  rm -f "$service"
+fi

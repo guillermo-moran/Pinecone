@@ -1,14 +1,19 @@
+import Foundation
+
 public enum LinuxGuestProfile: String, Codable, Equatable {
     case generic
-    case postmarketOS
 
     public var defaultBootArguments: String {
-        switch self {
-        case .generic:
-            return "console=ttyAMA0 earlycon=pl011,mmio32,0x9000000 root=/dev/vda rw rootwait"
-        case .postmarketOS:
-            return "console=ttyAMA0 earlycon=pl011,mmio32,0x9000000 root=/dev/vda rw rootwait loglevel=7"
-        }
+        "console=ttyAMA0 earlycon=pl011,mmio32,0x9000000 root=/dev/vda rw rootwait"
+    }
+
+    public var machineName: String { "arm64viz-linux-direct" }
+    public var recommendedVirtualCPUCount: Int { 2 }
+
+    /// Alpine uses the same 24 MHz clock before and after secondary CPU bring-up.
+    public var recommendedCounterTicksPerHostSecond: UInt32 { 24_000_000 }
+    public var recommendedSMPActiveCounterTicksPerHostSecond: UInt32 {
+        recommendedCounterTicksPerHostSecond
     }
 }
 
@@ -105,7 +110,7 @@ public struct LinuxDirectBootAdapter: GuestBootAdapter {
         }
 
         let configuration = BootConfiguration(
-            machineName: profile == .postmarketOS ? "arm64viz-postmarketos" : "arm64viz-linux-direct",
+            machineName: profile.machineName,
             cpuCount: vm.virtualCPUCount,
             cpuEnableMethod: vm.virtualCPUCount > 1 ? "psci" : nil,
             psciMethod: vm.virtualCPUCount > 1 ? "hvc" : nil,

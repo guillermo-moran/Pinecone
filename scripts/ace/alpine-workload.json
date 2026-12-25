@@ -1,0 +1,16 @@
+[
+  {
+    "args": [
+      "run-linux-trace",
+      "artifacts/linux-shell/out/Image",
+      "--initrd", "artifacts/linux-shell/out/initramfs-minimal-ttyinit.cpio",
+      "--disk", "artifacts/linux-shell/out/rootfs.ext4",
+      "--bootargs", "console=ttyAMA0 root=/dev/vda rw rootwait rdinit=/init loglevel=4 printk.time=1",
+      "--memory-mib", "1024", "--vcpus", "2", "--max-steps", "3000000000",
+      "--total-wall-clock-budget-ms", "30000", "--wall-clock-budget-ms", "20",
+      "--exception-storm-threshold", "0", "--trace-depth", "0", "--mmio-trace-depth", "0", "--sysreg-trace-depth", "0"
+    ],
+    "milestone": "arm64viz-root:~#",
+    "timeoutSeconds": 60
+  }
+]

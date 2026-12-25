@@ -1,5 +1,7 @@
 # Integrated Interpreter Performance: 2026-10-26
 
+> Historical performance evidence. Backend names, flags, and source paths in this report describe a removed experimental implementation. Current execution uses the full-system C interpreter or the native-kernel Kernarium interpreter.
+
 ## Result
 
 The integrated musttail prototype is executing real guest instructions, but a
@@ -162,5 +164,4 @@ Simulator disk before each run. Live working evidence is also at
 
 Final observed state: Settings rendered, prototype enabled, no unsupported
 instruction, kernel panic, segmentation-fault, runner-failure, or EXT4 error
-marker in the collected final runtime/UART logs. This is not an Android
-compatibility signoff or a native-like responsiveness claim.
+marker in the collected final runtime/UART logs. This check did not measure interactive latency.

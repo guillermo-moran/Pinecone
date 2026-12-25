@@ -69,6 +69,25 @@ public struct ARM64BackendExecutionTotals: Codable, Equatable, Sendable {
 }
 
 public struct ARM64BackendPerformanceSnapshot: Codable, Equatable {
+    public struct ACE: Codable, Equatable {
+        public let blockVisits: UInt64
+        public let plannedBlocks: UInt64
+        public let tokenDispatches: UInt64
+        public let fusedSteps: UInt64
+        public let loopIterations: UInt64
+        public let profiledBlocks: UInt64
+        public let cacheLookups, cacheHits, constructions: UInt64
+        public let promotions, demotions, evictions, cacheBytes: UInt64
+        public let cacheAdmissionSkips, constructionNanoseconds: UInt64?
+        public let scalarSamples, fusedSamples: UInt64?
+        public let scalarSampleNanoseconds, fusedSampleNanoseconds, timingDemotions: UInt64?
+        public let hintHits, negativeHintHits: UInt64?
+        public let lookupSamples, lookupNanoseconds, missSamples, missLookupNanoseconds: UInt64?
+        public let missBlockSamples, missBlockNanoseconds: UInt64?
+        public let tokenExecutions: [String: UInt64]?
+    }
+
+    public let ace: ACE?
     public let decodedBasicBlockExecutions: Int
     public let decodedBasicBlockSteps: Int
     public let decodedBasicBlockNanoseconds: UInt64
@@ -180,8 +199,10 @@ public struct ARM64BackendPerformanceSnapshot: Codable, Equatable {
         nativeBatchPrefetchLimit: UInt32,
         nativeIneligibleGadgets: [ARM64BackendNamedCount],
         decodedFallbackGadgets: [ARM64BackendNamedCount],
-        unsupportedInstructions: [ARM64BackendInstructionCount]
+        unsupportedInstructions: [ARM64BackendInstructionCount],
+        ace: ACE? = nil
     ) {
+        self.ace = ace
         self.decodedBasicBlockExecutions = decodedBasicBlockExecutions
         self.decodedBasicBlockSteps = decodedBasicBlockSteps
         self.decodedBasicBlockNanoseconds = decodedBasicBlockNanoseconds

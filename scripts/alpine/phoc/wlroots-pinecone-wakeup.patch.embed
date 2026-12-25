@@ -1,0 +1,41 @@
+--- a/types/seat/wlr_seat_touch.c
++++ b/types/seat/wlr_seat_touch.c
+@@ -412,6 +412,9 @@
+ 			wl_touch_send_frame(resource);
+ 		}
+ 		seat_client->needs_touch_frame = false;
++		// Release the completed batch before the event loop runs idle repaints.
++		// The display's regular flush still handles socket backpressure.
++		wl_client_flush(seat_client->client);
+ 	}
+ }
+ 
+@@ -424,6 +427,8 @@
+ 		}
+ 		wl_touch_send_cancel(resource);
+ 	}
++	// A cancelled sequence need not have another touch frame.
++	wl_client_flush(seat_client->client);
+ }
+ 
+ int wlr_seat_touch_num_points(struct wlr_seat *seat) {
+--- a/types/wlr_compositor.c
++++ b/types/wlr_compositor.c
+@@ -1136,12 +1136,17 @@
+ 
+ void wlr_surface_send_frame_done(struct wlr_surface *surface,
+ 		const struct timespec *when) {
++	if (wl_list_empty(&surface->current.frame_callback_list)) {
++		return;
++	}
+ 	struct wl_resource *resource, *tmp;
+ 	wl_resource_for_each_safe(resource, tmp,
+ 			&surface->current.frame_callback_list) {
+ 		wl_callback_send_done(resource, timespec_to_msec(when));
+ 		wl_resource_destroy(resource);
+ 	}
++	// Let this client start its next frame while Phoc finishes dispatch.
++	wl_client_flush(wl_resource_get_client(surface->resource));
+ }
+ 
+ static void surface_for_each_surface(struct wlr_surface *surface, int x, int y,

@@ -1,6 +1,4 @@
-/* Run in Pinecone's guest, not on the build host, with the bridge preloaded.
- * Compare CPU_SMALL_COMPOSITE=0/1 at OPERATOR_MASK=0x100f. OPERATOR_MASK=0
- * separately measures stock CPU Pixman with every composite offload disabled. */
+/* Run in the Pinecone guest with the Pixman bridge preloaded. */
 #include <pixman.h>
 #include <dlfcn.h>
 #include <stdint.h>
@@ -84,9 +82,7 @@ int main(void) {
             }
             end();
             failures += mismatches != 0;
-            printf("PINECONE_COMPOSITE_BENCH operators=%s small=%s masked=%u size=%u repeats=%u elapsed_ns=%llu verified=%u\n",
-                getenv("PINECONE_PIXMAN_OPERATOR_MASK") ? getenv("PINECONE_PIXMAN_OPERATOR_MASK") : "default",
-                getenv("PINECONE_PIXMAN_CPU_SMALL_COMPOSITE") ? getenv("PINECONE_PIXMAN_CPU_SMALL_COMPOSITE") : "default",
+            printf("PINECONE_COMPOSITE_BENCH operators=0x3fff small=1 masked=%u size=%u repeats=%u elapsed_ns=%llu verified=%u\n",
                 masked, n, repeats, (unsigned long long)elapsed, mismatches == 0);
             fflush(stdout);
         }

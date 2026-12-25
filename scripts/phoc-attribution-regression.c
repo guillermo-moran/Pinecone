@@ -8,7 +8,7 @@
 
 static gint64 wall_us = 1000000, cpu_us = 1000;
 static unsigned cpu_reads, trace_writes, control_writes, short_write;
-static gboolean cpu_unavailable;
+static gboolean cpu_unavailable, trace_unavailable;
 static GString *captured;
 static gint64 test_monotonic(void) { return wall_us; }
 static int test_clock_gettime(clockid_t clock, struct timespec *time) {
@@ -21,6 +21,8 @@ static int test_clock_gettime(clockid_t clock, struct timespec *time) {
 static int test_open(const char *path, int flags, ...) {
   g_assert_cmpstr(path, ==, "/dev/ttyAMA0");
   g_assert_true((flags & O_NONBLOCK) != 0);
+  static unsigned opens;
+  if (++opens == 2 && trace_unavailable) return -1;
   return 23;
 }
 static ssize_t test_write(int fd, const void *data, size_t size) {
@@ -72,18 +74,39 @@ int main(int argc, char **argv) {
   g_assert_cmpint(argc, ==, 2);
   captured = g_string_new(NULL);
   void *a = (void *)(uintptr_t)1, *b = (void *)(uintptr_t)2;
-  if (strcmp(argv[1], "disabled") == 0) {
-    g_unsetenv("PINECONE_INTERACTION_TRACE");
+  if (strcmp(argv[1], "trace-fd-failure") == 0) {
+    trace_unavailable = TRUE;
     input(); commit(a, 1); pinecone_trace_app(a, "org.example.Editor");
     pinecone_trace_present(a, 1, 1);
     g_assert_cmpuint(trace_writes, ==, 0);
     g_assert_cmpuint(control_writes, ==, 1);
     g_assert_cmpuint(cpu_reads, ==, 0);
-    puts("PASS: disabled trace has zero CPU-clock reads; app control intact");
+    puts("PASS: unavailable trace UART preserves app control and skips CPU clock reads");
+    g_string_free(captured, TRUE);
     return 0;
   }
-  g_setenv("PINECONE_INTERACTION_TRACE", "1", TRUE);
-  input(); commit(a, 1); pinecone_trace_present(a, 1, 1);
+  g_assert_cmpstr(argv[1], ==, "default");
+  input(); commit(a, 1);
+  wall_us += 300;
+  pinecone_trace_committed(a, 1000100, 1000300);
+  wall_us += 100;
+  pinecone_trace_prepared();
+  pinecone_trace_dispatch_begin();
+  wall_us += 50;
+  pinecone_trace_dispatch_end();
+  wall_us += 550;
+  pinecone_trace_dispatch_begin();
+  wall_us += 100;
+  cpu_us += 50;
+  pinecone_trace_present_at(a, 1, 1, 1007800);
+  g_assert_nonnull(strstr(captured->str, "\"readyUs\":1000100,\"dispatchUs\":1000300,"
+                                         "\"commitReturnUs\":1007300"));
+  pinecone_trace_dispatch_end();
+  g_assert_nonnull(strstr(captured->str, "\"flipUs\":1007800"));
+  g_assert_nonnull(strstr(captured->str, "\"eventInUs\":1008000"));
+  g_assert_nonnull(strstr(captured->str, "\"preparedUs\":1007400"));
+  g_assert_nonnull(strstr(captured->str, "\"eventExitUs\":1007450"));
+  g_assert_nonnull(strstr(captured->str, "\"commitReturnCPUUs\":1600,\"presentCPUUs\":1650"));
   g_assert_nonnull(strstr(captured->str, "\"handlerCPUUs\":100"));
   g_assert_nonnull(strstr(captured->str, "\"renderCPUUs\":1100,\"submitCPUUs\":1300,\"commitCPUUs\":1600"));
   g_assert_nonnull(strstr(captured->str, "\"association\":\"temporalOnly\""));
@@ -92,6 +115,18 @@ int main(int argc, char **argv) {
   pinecone_trace_present(a, 1, 1);
   g_assert_cmpuint(trace_writes, ==, before);
   fputs(captured->str, stdout);
+
+  /* Synchronous present can precede commit return. A timestamp outside
+   * the frame's monotonic interval must not contaminate this or the next frame. */
+  clear(); commit(a, 2);
+  pinecone_trace_present_at(a, 2, 1, wall_us + 1);
+  pinecone_trace_committed(a, wall_us, wall_us);
+  commit(a, 3); pinecone_trace_present_at(a, 3, 1, 1);
+  g_assert_null(strstr(captured->str, "\"flipUs\""));
+  g_assert_null(strstr(captured->str, "\"commitReturnUs\""));
+
+  g_assert_null(strstr(captured->str, "\"eventInUs\""));
+  g_assert_null(strstr(captured->str, "\"presentCPUUs\""));
 
   clear(); input(); wall_us += 52000000;
   commit(a, 2); pinecone_trace_present(a, 2, 1);

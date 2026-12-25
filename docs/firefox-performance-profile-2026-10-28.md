@@ -1,5 +1,7 @@
 # Firefox Performance Investigation
 
+> Historical performance evidence. Backend names, flags, and source paths in this report describe a removed experimental implementation. Current execution uses the full-system C interpreter or the native-kernel Kernarium interpreter.
+
 ## Conditions
 
 Measured October 28, 2026 local time (October 29 UTC) in the existing Pinecone

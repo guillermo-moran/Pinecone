@@ -1,0 +1,80 @@
+# ARM64Interpreter
+
+Run AArch64 instruction words in Swift on macOS 13+ or iOS 17+ with Swift 5.9
+or newer. The library includes a cached C interpreter, a Swift register model,
+and private little-endian RAM. It has no external package dependencies. It
+requires no guest image, operating system, display, or hypervisor.
+
+## Add the library
+
+In Xcode, add the local package directory and link the **ARM64Interpreter**
+product. In a Swift package, add the package dependency and select that same
+product in the consuming target. For a package directory named
+`ARM64Interpreter`, use the following declarations.
+
+```swift
+// Package dependencies
+.package(path: "../ARM64Interpreter")
+
+// Target dependencies
+.product(name: "ARM64Interpreter", package: "ARM64Interpreter")
+```
+
+When using the parent repository directly, use its directory name for both
+the path and the package identity. The product and import stay the same.
+
+## Run a program
+
+```swift
+import ARM64Interpreter
+
+let cpu = try Interpreter(memorySize: 4096)
+try cpu.load([
+    0xd280_0520, // mov x0, #41
+    0x9100_0400, // add x0, x0, #1
+    0xd440_0000  // hlt #0
+])
+let result = try cpu.run(maxInstructions: 100)
+print(result.steps, result.reason, cpu.state[register: 0]) // 3 halted 42
+```
+
+## Execution contract
+
+- Each instance owns one CPU, its decoded block cache, and zeroed RAM. Serialize
+  calls and register edits on that instance. Independent instances share no
+  guest memory. Use a release build for performance measurements.
+- `memorySize` and `baseAddress` must be multiples of 4096 bytes. Size must be
+  positive. PC starts at the base and SP starts at zero. Set SP explicitly for
+  programs that use a stack.
+- `load(_:at:)` writes aligned 32-bit instructions. The address defaults to
+  the base. `writeMemory(_:at:)` and `readMemory(at:count:)` work with bytes.
+  Addresses are guest addresses. Writes invalidate affected cached code and
+  leave PC unchanged.
+- Edit `state` between calls to set PC, SP, PSTATE, the 31 X registers, or
+  the 32 vector registers. `fpcr` and `fpsr` live on the interpreter. Restoring
+  register state alone does not restore memory. Keep any exclusive reservation
+  address, size, and generation together. A reservation must be naturally
+  aligned and its size must be 1, 2, 4, 8, or 16 bytes.
+- `step()` runs at most one instruction. `run(maxInstructions:)` returns
+  the number retired during that call and a stop reason. A zero budget leaves
+  state unchanged. Budgets count instructions. Registers stay in the native
+  engine between calls until you read or edit them. A saved Swift copy of
+  `state` stays independent of later runs.
+- A vector transfer that crosses the RAM boundary faults before changing RAM,
+  vector registers, or the base register. Unaligned exclusive accesses and
+  atomic read-modify-write operations return `dataFault`. Ordinary scalar
+  loads and stores may cross internal pages.
+
+| Stop reason | Where execution resumes |
+| --- | --- |
+| `instructionLimit` | Call again to continue at the next instruction. |
+| `halted` | HLT retires and advances PC. Clear `state.halted` to resume. |
+| `supervisorCall`, `breakpoint`, `waitForEvent`, `waitForInterrupt` | PC stays at the trap. Handle it in the host and advance PC by four to skip it. |
+| `instructionFetchFault`, `dataFault`, `unsupportedInstruction` | PC stays at the unexecuted instruction. Fix the address, change the code, or end the run. |
+
+Host mistakes such as an invalid RAM range throw `InterpreterError`. The flat
+CPU executes the native engine's supported instructions. It provides no ELF
+loader, syscall implementation, MMU setup, virtual devices, or Swift VM fallback.
+Treat it as research software and run trusted programs.
+
+Run `swift test -c release --filter InterpreterTests` to verify the library.

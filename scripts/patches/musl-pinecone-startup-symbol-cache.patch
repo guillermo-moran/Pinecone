@@ -1,6 +1,6 @@
 --- a/ldso/dynlink.c
 +++ b/ldso/dynlink.c
-@@ -157,6 +157,112 @@
+@@ -157,6 +157,106 @@
  static struct fdpic_loadmap *app_loadmap;
  static struct fdpic_dummy_loadmap app_dummy_loadmap;
  
@@ -38,7 +38,6 @@
 +static size_t startup_sym_index_bytes;
 +static int startup_sym_index_active;
 +
-+#ifdef PINECONE_MUSL_STARTUP_STATS
 +static int startup_stats_enabled;
 +static struct {
 +	size_t candidates, visited, selected, entries;
@@ -104,16 +103,11 @@
 +	__syscall(SYS_write, 2, buf, out-buf);
 +	startup_stats_enabled = 0;
 +}
-+#else
-+#define STARTUP_STAT(expr) do { } while (0)
-+#define STARTUP_PROBE(kind, length) do { } while (0)
-+#define startup_stats_report() do { } while (0)
-+#endif
 +
  struct debug *_dl_debug_addr = &debug;
  
  extern weak hidden char __ehdr_start[];
-@@ -307,7 +413,143 @@
+@@ -307,7 +407,143 @@
  #ifndef ARCH_SYM_REJECT_UND
  #define ARCH_SYM_REJECT_UND(s) 0
  #endif
@@ -257,7 +251,7 @@
  #if defined(__GNUC__)
  __attribute__((always_inline))
  #endif
-@@ -317,6 +559,11 @@
+@@ -317,6 +553,11 @@
  	size_t ghm = 1ul << gh % (8*sizeof(size_t));
  	struct symdef def = {0};
  	struct dso **deps = use_deps ? dso->deps : 0;
@@ -269,7 +263,7 @@
  	for (; dso; dso=use_deps ? *deps++ : dso->syms_next) {
  		Sym *sym;
  		if ((ght = dso->ghashtab)) {
-@@ -326,19 +573,12 @@
+@@ -326,19 +567,12 @@
  			sym = sysv_lookup(s, h, dso);
  		}
  		if (!sym) continue;
@@ -291,7 +285,7 @@
  	return def;
  }
  
-@@ -1020,8 +1260,191 @@
+@@ -1020,8 +1254,185 @@
  	p = (void *)__syscall(SYS_mmap, 0, n, prot, flags, -1, 0);
  #endif
  	return (unsigned long)p > -4096UL ? 0 : p;
@@ -435,11 +429,9 @@
 +
 +static void startup_sym_cache_prepare(void)
 +{
-+#ifdef PINECONE_MUSL_STARTUP_STATS
-+	const char *stats = libc.secure ? 0 : getenv("PINECONE_MUSL_STARTUP_STATS");
-+	startup_stats_enabled = stats && !strcmp(stats, "1");
++	/* Secure image startup must not publish diagnostics. */
++	startup_stats_enabled = !libc.secure;
 +	startup_stats.clock_ok = 1;
-+#endif
 +	startup_sym_cache_bytes =
 +		STARTUP_SYM_CACHE_SET_COUNT * STARTUP_SYM_CACHE_WAY_COUNT *
 +		sizeof(struct startup_sym_cache_entry);
@@ -450,16 +442,12 @@
 +	} else {
 +		startup_sym_cache_bytes = 0;
 +	}
-+#ifdef PINECONE_MUSL_STARTUP_STATS
 +	unsigned long long begin = startup_stats_enabled ? startup_stats_now() : 0;
-+#endif
 +	startup_sym_index_prepare();
-+#ifdef PINECONE_MUSL_STARTUP_STATS
 +	if (startup_stats_enabled) {
 +		startup_stats.reloc_start = startup_stats_now();
 +		startup_stats.build_ns = startup_stats.reloc_start - begin;
 +	}
-+#endif
 +}
 +
 +static void startup_sym_cache_destroy(void)
@@ -483,7 +471,7 @@
  static void makefuncdescs(struct dso *p)
  {
  	static int self_done;
-@@ -2022,7 +2445,9 @@
+@@ -2022,7 +2433,9 @@
  	static_tls_cnt = tls_cnt;
  
  	/* The main program must be relocated LAST since it may contain
@@ -494,7 +482,7 @@
  	reloc_all(app.next);
  	reloc_all(&app);
  
-@@ -2054,6 +2479,7 @@
+@@ -2054,6 +2467,7 @@
  	if (find_sym(head, "aligned_alloc", 1).dso != &ldso)
  		__aligned_alloc_replaced = 1;
  

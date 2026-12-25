@@ -289,15 +289,12 @@ private struct StagedFramebuffer: @unchecked Sendable {
 }
 
 private enum FramebufferStager {
-    private static let directSharedScanoutEnabled =
-        ProcessInfo.processInfo.environment["PINECONE_DIRECT_SHARED_SCANOUT"] == "1"
-
     static func prepare(
         lease: VirtualFramebufferFrameLease,
         device: MTLDevice?,
         previousFrame: StagedFramebuffer?
     ) -> StagedFramebuffer? {
-        if let device, directSharedScanoutEnabled,
+        if let device,
            let frame = bindSharedTexture(lease: lease, device: device) {
             return frame
         }

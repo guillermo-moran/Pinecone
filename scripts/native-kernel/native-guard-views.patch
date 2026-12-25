@@ -1,0 +1,143 @@
+--- a/darwin/include/uml_darwin_static_mmu.h
++++ b/darwin/include/uml_darwin_static_mmu.h
+@@ -37,6 +37,33 @@
+ 	uint64_t code_changes;
+ 	uint64_t execution_interrupt;
+ };
++
++/* Darwin/Clang native atomic-token ABI. Borrowed tokens may ONLY be read
++ * with __atomic_load_n(token, __ATOMIC_ACQUIRE), never ordinary loads/writes.
++ * The provider asserts matching atomic size/alignment and lock-free loads.
++ * Views are valid only while this execution context remains entered; callers
++ * must unbind them before end and never end concurrently with CPU execution.
++ * Mapping/interrupt tokens must be checked BEFORE any borrowed page token. */
++#define DARWIN_UML_STATIC_GUARD_VIEWS 1
++struct darwin_uml_static_execution_guard_view {
++    const uint64_t *mapping_sequence;
++    const uint64_t *interrupt_sequence;
++    uint64_t mapping_snapshot;
++    uint64_t interrupt_snapshot;
++};
++struct darwin_uml_static_code_guard_view {
++    uint64_t identity;
++    const uint64_t *version;
++};
++/* Returns 0 while entered, -1 otherwise; outputs are zeroed on failure. */
++int darwin_uml_static_vm_execution_context_guard_view(
++    const void *context, struct darwin_uml_static_execution_guard_view *view);
++/* The handle must have been obtained for this context's generation under
++ * expected_mapping. A stale mapping is rejected BEFORE touching the handle.
++ * After success its identity is immutable and version is acquired per block. */
++int darwin_uml_static_vm_execution_context_code_guard_view(
++    const void *context, uint64_t expected_mapping, const void *handle,
++    struct darwin_uml_static_code_guard_view *view);
+ 
+ struct darwin_uml_static_code_page_stamp {
+ 	uint64_t identity;
+--- a/darwin/memory/mmu/address_space.cpp
++++ b/darwin/memory/mmu/address_space.cpp
+@@ -1619,6 +1619,43 @@
+ 		return reinterpret_cast<const std::uint64_t *>(
+ 			&context->state->code_changes);
+ 	}
++
++    static int execution_context_guard_view(const ExecutionContext *context,
++        darwin_uml_static_execution_guard_view *view) noexcept
++    {
++        if (view == nullptr) return -1;
++        *view = {};
++        if (context == nullptr || !context->entered || !context->state ||
++            context->state->retired.load(std::memory_order_acquire)) return -1;
++        static_assert(sizeof(std::atomic_uint64_t) == sizeof(std::uint64_t) &&
++            alignof(std::atomic_uint64_t) == alignof(std::uint64_t) &&
++            std::atomic_uint64_t::is_always_lock_free,
++            "native code guards require the established lock-free token ABI");
++        view->mapping_sequence = reinterpret_cast<const std::uint64_t *>(
++            &context->state->mapping_changes);
++        view->interrupt_sequence = reinterpret_cast<const std::uint64_t *>(
++            &context->state->execution_interrupts);
++        view->mapping_snapshot = context->state->mapping_changes.load(
++            std::memory_order_acquire);
++        // Captured BEFORE gate admission, matching execution_context_sequences.
++        view->interrupt_snapshot = context->execution_interrupts;
++        return 0;
++    }
++
++    static int execution_context_code_guard_view(const ExecutionContext *context,
++        std::uint64_t expected_mapping, const void *handle,
++        darwin_uml_static_code_guard_view *view) noexcept
++    {
++        if (view == nullptr) return -1;
++        *view = {};
++        if (context == nullptr || !context->entered || !context->state ||
++            context->state->retired.load(std::memory_order_acquire)) return -1;
++        // Do not touch a potentially retired handle before this lease check.
++        if (context->state->mapping_changes.load(std::memory_order_acquire) !=
++            expected_mapping) return -1;
++        return MappedBacking::code_page_guard_view(handle, view->identity,
++            view->version) ? 0 : -1;
++    }
+ 
+ 	static darwin_uml_static_sequences execution_context_sequences(
+ 		const ExecutionContext *context)
+@@ -2751,6 +2788,22 @@
+ 		host_address);
+ }
+ 
++extern "C" int darwin_uml_static_vm_execution_context_guard_view(
++    const void *context, struct darwin_uml_static_execution_guard_view *view)
++{
++    return uml::memory::AddressSpace::execution_context_guard_view(
++        static_cast<const uml::memory::ExecutionContext *>(context), view);
++}
++
++extern "C" int darwin_uml_static_vm_execution_context_code_guard_view(
++    const void *context, uint64_t expected_mapping, const void *handle,
++    struct darwin_uml_static_code_guard_view *view)
++{
++    return uml::memory::AddressSpace::execution_context_code_guard_view(
++        static_cast<const uml::memory::ExecutionContext *>(context),
++        expected_mapping, handle, view);
++}
++
+ extern "C" int darwin_uml_static_vm_code_page(
+ 	unsigned long generation, unsigned long address, void **handle,
+ 	struct darwin_uml_static_code_page_stamp *stamp)
+--- a/darwin/memory/mmu/mapped_backing.hpp
++++ b/darwin/memory/mmu/mapped_backing.hpp
+@@ -60,6 +60,10 @@
+ 	[[nodiscard]] void *code_page_handle(std::uint64_t offset) noexcept;
+ 	[[nodiscard]] static bool load_code_page_stamp(const void *handle,
+ 		std::uint64_t &identity, std::uint64_t &version) noexcept;
++	/* Same native atomic-token ABI as execution_context_code_sequence().
++	 * The caller has already validated an entered mapping lease. */
++	[[nodiscard]] static bool code_page_guard_view(const void *handle,
++		std::uint64_t &identity, const std::uint64_t *&version) noexcept;
+ 	static void invalidate_code_page(void *handle) noexcept;
+ 	/* Moves the stamp of the backing page at `offset` if a translator has
+ 	 * ever asked for it. A page nothing stamped holds no translation whose
+--- a/darwin/memory/mmu/mapped_backing.cpp
++++ b/darwin/memory/mmu/mapped_backing.cpp
+@@ -206,6 +206,22 @@
+ 	identity = page->identity;
+ 	version = page->version.load(std::memory_order_acquire);
+ 	return true;
++}
++
++bool MappedBacking::code_page_guard_view(const void *handle,
++    std::uint64_t &identity, const std::uint64_t *&version) noexcept
++{
++    static_assert(sizeof(std::atomic_uint64_t) == sizeof(std::uint64_t) &&
++        alignof(std::atomic_uint64_t) == alignof(std::uint64_t) &&
++        std::atomic_uint64_t::is_always_lock_free,
++        "native code guards require the established lock-free token ABI");
++    identity = 0;
++    version = nullptr;
++    const auto *page = static_cast<const CodePage *>(handle);
++    if (page == nullptr) return false;
++    identity = page->identity;
++    version = reinterpret_cast<const std::uint64_t *>(&page->version);
++    return true;
+ }
+ 
+ void MappedBacking::invalidate_code_page(void *handle) noexcept

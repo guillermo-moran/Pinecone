@@ -1,0 +1,56 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0e913ff..f1ad314 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -111,21 +111,10 @@ if(UML_APP_STORE_RUNTIME)
+     add_compile_definitions(UML_APP_STORE_RUNTIME)
+ endif()
+ 
+-# JIT. Every product but the App Store runtime builds the arm64 JIT engine. An
+-# iOS device reaches JIT memory only through a region a debugger prepares
+-# (darwin/cpu/jit_memory), which the App Store runtime refuses: it carries no
+-# JIT code, no executable-memory owner and no debugger protocol.
+-if(UML_APP_STORE_RUNTIME)
+-    set(UML_ARM64_JIT_ENGINE OFF)
+-    set(UML_IOS_DEBUGGER_JIT OFF)
+-else()
+-    set(UML_ARM64_JIT_ENGINE ON)
+-    if(UML_APPLE_PLATFORM STREQUAL "ios")
+-        set(UML_IOS_DEBUGGER_JIT ON)
+-    else()
+-        set(UML_IOS_DEBUGGER_JIT OFF)
+-    endif()
+-endif()
++# Pinecone embeds its statically compiled C interpreter. No translated
++# executable-memory engine or debugger JIT route is part of this composition.
++set(UML_ARM64_JIT_ENGINE OFF)
++set(UML_IOS_DEBUGGER_JIT OFF)
+ 
+ # darwin/platform compiles Objective-C++ in every configuration. Without the
+ # language its .mm sources fall to the C++ rule, which drops their
+diff --git a/darwin/cpu/jit_memory/CMakeLists.txt b/darwin/cpu/jit_memory/CMakeLists.txt
+index 94dac2b..1b2859f 100644
+--- a/darwin/cpu/jit_memory/CMakeLists.txt
++++ b/darwin/cpu/jit_memory/CMakeLists.txt
+@@ -6,7 +6,7 @@
+ # and keeps the gadget engines and shared CPU code, which stay data-only, from
+ # doing so. The App Store runtime defines no such target: it has no JIT and
+ # links none of this.
+-if(UML_APP_STORE_RUNTIME)
++if(UML_APP_STORE_RUNTIME OR NOT UML_ARM64_JIT_ENGINE)
+     return()
+ endif()
+ 
+diff --git a/darwin/runtime/CMakeLists.txt b/darwin/runtime/CMakeLists.txt
+index 36bc134..577b6d0 100644
+--- a/darwin/runtime/CMakeLists.txt
++++ b/darwin/runtime/CMakeLists.txt
+@@ -43,7 +43,7 @@ target_include_directories(uml_runtime_context PRIVATE
+ # JIT, but measurement rejects it for the workloads that matter: see G157.
+ # The x86-64 product defaults to the gadget engine until its JIT measures
+ # ahead; `--execution-engine jit` selects the x86-64 JIT there.
+-if(UML_TARGET_MACOS AND NOT UML_X86_64_USERSPACE_ONLY)
++if(UML_ARM64_JIT_ENGINE AND UML_TARGET_MACOS AND NOT UML_X86_64_USERSPACE_ONLY)
+     set(_uml_default_execution_engine_jit ON)
+ else()
+     set(_uml_default_execution_engine_jit OFF)

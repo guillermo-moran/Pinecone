@@ -1,0 +1,78 @@
+--- a/dependencies/build-apple-gpu.sh
++++ b/dependencies/build-apple-gpu.sh
+@@ -264,6 +264,11 @@
+ STAGE=$(mktemp -d "$PREFIX_PARENT/.apple-gpu-prefix.XXXXXX")
+ cleanup()
+ {
++    cleanup_status=$?
++    if [ "${UML_KEEP_APPLE_GPU_WORK:-0}" = 1 ] && [ "$cleanup_status" -ne 0 ]; then
++        printf 'Retained failed graphics work: %s and %s\n' "$TEMP_ROOT" "$STAGE" >&2
++        return
++    fi
+ 	if [ -n "${TEMP_ROOT:-}" ] && [ -d "$TEMP_ROOT" ]; then
+ 		rm -rf -- "$TEMP_ROOT"
+ 	fi
+@@ -307,10 +312,10 @@
+ needs_exe_wrapper = true
+ 
+ [built-in options]
+-c_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-I$STAGE/include']
+-cpp_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-I$STAGE/include']
+-objc_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-I$STAGE/include']
+-objcpp_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-I$STAGE/include']
++c_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-I$STAGE/include', '-g']
++cpp_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-I$STAGE/include', '-g']
++objc_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-I$STAGE/include', '-g']
++objcpp_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-I$STAGE/include', '-g']
+ c_link_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-L$STAGE/lib'$OBJC_RUNTIME_LINK]
+ cpp_link_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-L$STAGE/lib'$OBJC_RUNTIME_LINK]
+ objc_link_args = ['-arch', 'arm64', '-target', '$TARGET', '-isysroot', '$SDK_ROOT', '-L$STAGE/lib'$OBJC_RUNTIME_LINK]
+@@ -515,7 +520,7 @@
+ 	mesa_setup "$MESA_TOOL_PATH" \
+ 		"$MESON" setup "$MESA_BUILD" "$SOURCES/Mesa" \
+ 			--prefix "$NO_HOST_PREFIX" --libdir lib --buildtype release \
+-			-Ddebug=true \
++			-Ddebug=true -Dstrip=false \
+ 			--wrap-mode=nodownload --prefer-static \
+ 			$MESA_MACHINE_ARGS $MESA_PRECOMP_ARGS \
+ 			-Dplatforms=macos -Dvulkan-drivers=kosmickrisp \
+@@ -554,9 +559,30 @@
+ 	MESA_LLVM_ARGS="-Dllvm=disabled"
+ else
+ 	LLVM_PREFIX="$TEMP_ROOT/llvm"
++    if [ -n "${UML_SIMULATOR_LLVM_PREFIX:-}" ]; then
++        "$PYTHON" - "$UML_SIMULATOR_LLVM_PREFIX" "$LLVM_ARCHIVE" "$ROOT_DIR/dependencies/build-apple-gpu-llvm.sh" "$TARGET" <<'VERIFY_LLVM'
++import hashlib,json,sys
++from pathlib import Path
++prefix,archive,recipe=map(Path,sys.argv[1:4])
++receipt=json.loads((prefix/'pinecone-build-provenance.json').read_text())
++def sha(path):
++    h=hashlib.sha256()
++    with path.open('rb') as f:
++        for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
++    return h.hexdigest()
++assert receipt['sourceArchiveSHA256']==sha(archive), 'cached LLVM archive mismatch'
++assert receipt['recipeSHA256']==sha(recipe), 'cached LLVM recipe mismatch'
++assert receipt['target']==sys.argv[4], 'cached LLVM target mismatch'
++for file,digest in receipt['files'].items():
++    assert sha(prefix/file)==digest, 'cached LLVM file mismatch: '+file
++print('Verified cached AArch64 Simulator LLVM prefix: '+str(prefix))
++VERIFY_LLVM
++        LLVM_PREFIX=$(CDPATH= cd -- "$UML_SIMULATOR_LLVM_PREFIX" && pwd)
++    else
+ 	"$ROOT_DIR/dependencies/build-apple-gpu-llvm.sh" \
+ 		--archive "$LLVM_ARCHIVE" --prefix "$LLVM_PREFIX" \
+ 		--work-root "$TEMP_ROOT/llvm-work" --jobs "$JOBS"
++    fi
+ 	# The cross file names the llvm-config that describes the Simulator
+ 	# libraries; the helper installed the one built for this machine.
+ 	awk -v llvm_config="$LLVM_PREFIX/bin/llvm-config" '
+@@ -599,7 +625,7 @@
+ mesa_setup "$MESA_GL_TOOL_PATH" \
+ 	"$MESON" setup "$MESA_GL_BUILD" "$SOURCES/Mesa" \
+ 		--prefix "$NO_HOST_PREFIX" --libdir lib --buildtype release \
+-		-Ddebug=true \
++		-Ddebug=true -Dstrip=false \
+ 		--wrap-mode=nodownload \
+ 		$MESA_MACHINE_ARGS $MESA_PRECOMP_ARGS \
+ 		-Dplatforms=macos -Dvulkan-drivers= \

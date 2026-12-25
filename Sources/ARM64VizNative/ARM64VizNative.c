@@ -1,16 +1,17 @@
+#include "ARM64VizCompactInternal.h"
+#include "ARM64VizNativeGuard.h"
+#include "ARM64VizHotMemory.h"
+#include "ARM64VizFixedLoop.h"
+#include "ARM64VizFixedLoop.inc"
+#include "ARM64VizBlockStorage.h"
 #include "ARM64VizNative.h"
+#include "ARM64VizPrepared.h"
+#include "ARM64VizCrypto.h"
 #include "ARM64VizGuestMemoryInternal.h"
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-#include "Assembly/gadget.h"
-#if AG_SERVICE_CHAIN_ENABLE
-#include "ARM64VizAssemblyChain.h"
-#include "Assembly/boundary_profile.h"
-#endif
-#endif
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-#include "ARM64VizThreadedPrototype.h"
-#endif
 
+#include "ace/ace_plan.h"
+_Static_assert(ACE_TOKEN_COUNT < 128, "ACE dictionary must fit per-token counters");
+#include <stdio.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -19,6 +20,40 @@
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
+/* Native-kernel embeddings may explicitly bind the host FP environment.
+ * Full-system/default callers keep their existing software state semantics. */
+static uint64_t avz_native_cpu_fpsr(const AVZNativeCPU *cpu) {
+    if (!cpu->native_fp_environment) return cpu->fpsr;
+    uint64_t native = 0;
+#if defined(__aarch64__)
+    __asm__ volatile("mrs %0, fpsr" : "=r"(native) :: "memory");
+#endif
+    return (cpu->fpsr | native) & AVZ_NATIVE_FPSR_ENVIRONMENT_MASK;
+}
+
+static void avz_native_cpu_write_fpcr(AVZNativeCPU *cpu, uint64_t value) {
+    if (cpu->native_fp_environment) {
+        value &= AVZ_NATIVE_FPCR_ENVIRONMENT_MASK;
+#if defined(__aarch64__)
+        __asm__ volatile("msr fpcr, %0\n\tisb" :: "r"(value) : "memory");
+#endif
+    }
+    cpu->fpcr = value;
+}
+
+static void avz_native_cpu_write_fpsr(AVZNativeCPU *cpu, uint64_t value) {
+    if (cpu->native_fp_environment) {
+        value &= AVZ_NATIVE_FPSR_ENVIRONMENT_MASK;
+#if defined(__aarch64__)
+        __asm__ volatile("msr fpsr, %0" :: "r"(value) : "memory");
+#endif
+    }
+    cpu->fpsr = value;
+}
 
 static uint64_t mask_for_bits(unsigned bits) {
     if (bits == 0u) {
@@ -94,6 +129,14 @@ static void clear_exclusive_reservation(AVZNativeCPU *cpu) {
     cpu->exclusive_valid = 0;
 }
 
+enum {
+    AVZ_NATIVE_MEMORY_DISPATCH_FAILED = 0,
+    /* A callback or miss path may have changed code or translation state. */
+    AVZ_NATIVE_MEMORY_DISPATCH_CALLBACK_REQUIRED = 1,
+    /* Direct, observer-free RAM read; no external code ran. */
+    AVZ_NATIVE_MEMORY_DISPATCH_HOT_RAM = 2
+};
+
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((always_inline))
 #endif
@@ -108,13 +151,17 @@ static inline int avz_native_dispatch_memory_read(
     if (__builtin_expect(uses_fast_memory_context != 0, 1)) {
         if (avz_native_fast_memory_try_read_hot(
                 memory_context, address, width, value)) {
-            return 1;
+            return AVZ_NATIVE_MEMORY_DISPATCH_HOT_RAM;
         }
         return avz_native_fast_memory_read(
-            memory_context, address, width, value);
+            memory_context, address, width, value)
+            ? AVZ_NATIVE_MEMORY_DISPATCH_CALLBACK_REQUIRED
+            : AVZ_NATIVE_MEMORY_DISPATCH_FAILED;
     }
     return read_memory != NULL &&
-        read_memory(memory_context, address, width, value);
+        read_memory(memory_context, address, width, value)
+        ? AVZ_NATIVE_MEMORY_DISPATCH_CALLBACK_REQUIRED
+        : AVZ_NATIVE_MEMORY_DISPATCH_FAILED;
 }
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -149,6 +196,87 @@ static uint64_t read_vector_element(const AVZNativeCPU *cpu, unsigned vector, un
     return (cpu->v[vector].high >> (bit_offset - 64)) & lane_mask;
 }
 
+static uint32_t fp16_to_fp32_bits(uint16_t source) {
+    uint32_t sign = ((uint32_t)source & UINT32_C(0x8000)) << 16;
+    uint32_t exponent = ((uint32_t)source >> 10) & UINT32_C(0x1f);
+    uint32_t fraction = (uint32_t)source & UINT32_C(0x03ff);
+
+    if (exponent == 0) {
+        if (fraction == 0) {
+            return sign;
+        }
+        int unbiased_exponent = -14;
+        while ((fraction & UINT32_C(0x0400)) == 0) {
+            fraction <<= 1;
+            unbiased_exponent--;
+        }
+        fraction &= UINT32_C(0x03ff);
+        return sign |
+            ((uint32_t)(unbiased_exponent + 127) << 23) |
+            (fraction << 13);
+    }
+    if (exponent == UINT32_C(0x1f)) {
+        return sign | UINT32_C(0x7f800000) | (fraction << 13);
+    }
+    return sign | ((exponent + UINT32_C(112)) << 23) | (fraction << 13);
+}
+
+static uint16_t fp32_to_fp16_bits(uint32_t source) {
+    uint16_t sign = (uint16_t)((source >> 16) & UINT32_C(0x8000));
+    uint32_t exponent = (source >> 23) & UINT32_C(0xff);
+    uint32_t fraction = source & UINT32_C(0x007fffff);
+
+    if (exponent == UINT32_C(0xff)) {
+        if (fraction == 0u) {
+            return (uint16_t)(sign | UINT16_C(0x7c00));
+        }
+        uint16_t payload = (uint16_t)(fraction >> 13);
+        return (uint16_t)(sign | UINT16_C(0x7c00) |
+            (payload != 0u ? payload : UINT16_C(1)));
+    }
+    if (exponent == 0u) {
+        return sign;
+    }
+
+    int unbiased_exponent = (int)exponent - 127;
+    if (unbiased_exponent > 15) {
+        return (uint16_t)(sign | UINT16_C(0x7c00));
+    }
+    if (unbiased_exponent >= -14) {
+        uint32_t half_exponent = (uint32_t)(unbiased_exponent + 15);
+        uint32_t half_fraction = fraction >> 13;
+        uint32_t remainder = fraction & UINT32_C(0x1fff);
+        if (remainder > UINT32_C(0x1000) ||
+            (remainder == UINT32_C(0x1000) && (half_fraction & 1u) != 0u)) {
+            half_fraction++;
+            if (half_fraction == UINT32_C(0x0400)) {
+                half_fraction = 0;
+                half_exponent++;
+                if (half_exponent >= UINT32_C(0x1f)) {
+                    return (uint16_t)(sign | UINT16_C(0x7c00));
+                }
+            }
+        }
+        return (uint16_t)(sign | (uint16_t)(half_exponent << 10) |
+            (uint16_t)half_fraction);
+    }
+
+    uint32_t significand = fraction | UINT32_C(0x00800000);
+    unsigned shift = (unsigned)(-14 - unbiased_exponent) + 13u;
+    if (shift >= 32u) {
+        return sign;
+    }
+    uint32_t half_fraction = significand >> shift;
+    uint32_t remainder_mask = (UINT32_C(1) << shift) - 1u;
+    uint32_t remainder = significand & remainder_mask;
+    uint32_t halfway = UINT32_C(1) << (shift - 1u);
+    if (remainder > halfway ||
+        (remainder == halfway && (half_fraction & 1u) != 0u)) {
+        half_fraction++;
+    }
+    return (uint16_t)(sign | (uint16_t)half_fraction);
+}
+
 static uint64_t vector_element_to_general(
     const AVZNativeCPU *cpu, const AVZNativeInstruction *instruction
 ) {
@@ -181,6 +309,80 @@ static void write_vector_element(
         uint64_t shifted_mask = lane_mask << high_offset;
         vector->high = (vector->high & ~shifted_mask) | (masked_value << high_offset);
     }
+}
+
+static void carryless_multiply_u64(
+    uint64_t lhs,
+    uint64_t rhs,
+    uint64_t *low_out,
+    uint64_t *high_out
+) {
+    uint64_t low = 0;
+    uint64_t high = 0;
+    for (unsigned bit = 0; bit < 64u; bit++) {
+        if (((rhs >> bit) & 1u) == 0u) {
+            continue;
+        }
+        low ^= lhs << bit;
+        if (bit != 0u) {
+            high ^= lhs >> (64u - bit);
+        }
+    }
+    *low_out = low;
+    *high_out = high;
+}
+
+static int execute_simd_sha256(AVZNativeCPU *cpu, const AVZNativeInstruction *instruction) {
+    if (instruction->flags > 3u) return 0;
+    uint32_t dst[4], n[4], m[4];
+    memcpy(dst, &cpu->v[instruction->rd], 16);
+    memcpy(n, &cpu->v[instruction->rn], 16);
+    memcpy(m, &cpu->v[instruction->rm], 16);
+    avz_sha256(dst, n, m, instruction->flags);
+    memcpy(&cpu->v[instruction->rd], dst, 16);
+    return 1;
+}
+
+static int execute_simd_polynomial_multiply(
+    AVZNativeCPU *cpu,
+    const AVZNativeInstruction *instruction
+) {
+    if ((instruction->flags & 32u) == 0u ||
+        (instruction->bits != 8u && instruction->bits != 64u)) {
+        return 0;
+    }
+
+    unsigned source_bits = instruction->bits;
+    unsigned source_lane_base = (instruction->flags & 1u) != 0u
+        ? 64u / source_bits
+        : 0u;
+    if (source_bits == 64u) {
+        uint64_t low;
+        uint64_t high;
+        carryless_multiply_u64(
+            read_vector_element(cpu, instruction->rn, source_lane_base, 64u),
+            read_vector_element(cpu, instruction->rm, source_lane_base, 64u),
+            &low,
+            &high
+        );
+        cpu->v[instruction->rd] = (AVZNativeVectorRegister){low, high};
+        return 1;
+    }
+
+    AVZNativeVectorRegister result = {0, 0};
+    for (unsigned lane = 0; lane < 8u; lane++) {
+        uint64_t low;
+        uint64_t high;
+        carryless_multiply_u64(
+            read_vector_element(cpu, instruction->rn, source_lane_base + lane, 8u),
+            read_vector_element(cpu, instruction->rm, source_lane_base + lane, 8u),
+            &low,
+            &high
+        );
+        write_vector_element(&result, lane, 16u, low);
+    }
+    cpu->v[instruction->rd] = result;
+    return 1;
 }
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -1133,6 +1335,8 @@ static int execute_simd_load_store_single_structure_lane(
     if (count < 1 || count > 4) {
         return 0;
     }
+    if (uses_fast_memory_context &&
+        !avz_flat_check_access(memory_context, base, count * instruction->width, 1)) return 0;
     AVZNativeVectorRegister vectors[4];
     for (unsigned i = 0; i < count; i++) {
         unsigned reg = (instruction->rt + i) & 31u;
@@ -1216,6 +1420,8 @@ static int read_simd_fp_register_memory(
         *value_out = (AVZNativeVectorRegister){low, 0};
         return 1;
     case 16:
+        if (uses_fast_memory_context &&
+            !avz_flat_check_access(memory_context, address, 16, 1)) return 0;
         if (!avz_native_dispatch_memory_read(
                 read_memory, uses_fast_memory_context, memory_context,
                 address, 8, &low) ||
@@ -1252,6 +1458,8 @@ static int write_simd_fp_register_memory(
             write_memory, uses_fast_memory_context, memory_context,
             address, 8, value.low);
     case 16:
+        if (uses_fast_memory_context &&
+            !avz_flat_check_access(memory_context, address, 16, 1)) return 0;
         return avz_native_dispatch_memory_write(
                 write_memory, uses_fast_memory_context, memory_context,
                 address, 8, value.low) &&
@@ -1361,6 +1569,28 @@ static int try_execute_simd_solid_fill_loop(
     uint64_t remaining_steps,
     AVZNativeCPU *cpu,
     AVZNativeMemoryFillCallback fill_memory,
+    void *memory_context,
+    uint64_t *executed_steps
+);
+static int try_execute_dc_zva_fill_loop(
+    const AVZNativeInstruction *instructions,
+    size_t instruction_count,
+    uint64_t base_pc,
+    uint64_t remaining_steps,
+    AVZNativeCPU *cpu,
+    AVZNativeMemoryFillCallback fill_memory,
+    void *memory_context,
+    uint64_t *executed_steps
+);
+static int try_execute_kernel_segmented_symbol_type_scan_loop(
+    const AVZNativeInstruction *instructions,
+    const uint64_t *instruction_pcs,
+    size_t instruction_count,
+    uint8_t *validated_hint,
+    uint64_t base_pc,
+    uint64_t remaining_steps,
+    AVZNativeCPU *cpu,
+    AVZNativeMemoryReadCallback read_memory,
     void *memory_context,
     uint64_t *executed_steps
 );
@@ -1489,6 +1719,39 @@ static uint64_t rotate_right_width(uint64_t value, unsigned amount, unsigned wid
         return value;
     }
     return ((value >> amount) | (value << (width - amount))) & mask;
+}
+
+static uint32_t crc32_update(
+    uint32_t accumulator,
+    uint64_t value,
+    unsigned byte_count,
+    uint32_t polynomial
+) {
+    #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    if (polynomial == UINT32_C(0xedb88320)) {
+        switch (byte_count) {
+        case 1: return __crc32b(accumulator, (uint8_t)value);
+        case 2: return __crc32h(accumulator, (uint16_t)value);
+        case 4: return __crc32w(accumulator, (uint32_t)value);
+        case 8: return __crc32d(accumulator, value);
+        }
+    } else if (polynomial == UINT32_C(0x82f63b78)) {
+        switch (byte_count) {
+        case 1: return __crc32cb(accumulator, (uint8_t)value);
+        case 2: return __crc32ch(accumulator, (uint16_t)value);
+        case 4: return __crc32cw(accumulator, (uint32_t)value);
+        case 8: return __crc32cd(accumulator, value);
+        }
+    }
+    #endif
+    uint32_t checksum = accumulator;
+    for (unsigned byte_index = 0; byte_index < byte_count; byte_index++) {
+        checksum ^= (uint32_t)((value >> (byte_index * 8u)) & UINT64_C(0xff));
+        for (unsigned bit = 0; bit < 8u; bit++) {
+            checksum = (checksum >> 1) ^ ((checksum & 1u) != 0u ? polynomial : 0u);
+        }
+    }
+    return checksum;
 }
 
 static int decode_logical_immediate(uint8_t n, uint8_t immr, uint8_t imms, unsigned bits, uint64_t *immediate_out) {
@@ -1649,6 +1912,28 @@ static uint64_t extended_register_value(uint64_t value, uint8_t option) {
 }
 
 static uint64_t add_with_carry_nzcv(uint64_t lhs, uint64_t rhs, int carry_in, unsigned bits, uint64_t *result_out) {
+#if defined(__aarch64__)
+    /* Let the host produce architectural NZCV for the common scalar widths.
+     * Keep the portable oracle for other widths and noncanonical 32-bit inputs;
+     * its carry calculation observes high input bits rather than truncating them.
+     * NZCV is caller-clobbered host state; the virtual PSTATE remains explicit. */
+    if (bits == 64 || (bits == 32 && ((lhs | rhs) >> 32) == 0)) {
+        uint64_t value, flags;
+        const uint64_t carry = carry_in ? UINT64_C(0x20000000) : 0;
+        if (bits == 64) {
+            __asm__ volatile("msr nzcv, %2\n\tadcs %0, %3, %4\n\tmrs %1, nzcv"
+                : "=&r"(value), "=&r"(flags)
+                : "r"(carry), "r"(lhs), "r"(rhs) : "cc");
+        } else {
+            __asm__ volatile("msr nzcv, %2\n\tadcs %w0, %w3, %w4\n\tmrs %1, nzcv"
+                : "=&r"(value), "=&r"(flags)
+                : "r"(carry), "r"(lhs), "r"(rhs) : "cc");
+        }
+        *result_out = value;
+        return flags;
+    }
+#endif
+
     uint64_t mask = mask_for_bits(bits);
     uint64_t result = (lhs + rhs + (carry_in ? 1 : 0)) & mask;
     unsigned __int128 unsigned_sum = (unsigned __int128)lhs + (unsigned __int128)rhs + (carry_in ? 1 : 0);
@@ -1775,47 +2060,24 @@ static double round_fp_to_integral(double value, unsigned mode) {
     return rounded == 0.0 ? copysign(0.0, value) : rounded;
 }
 
-static int condition_holds(uint8_t condition, uint64_t pstate) {
-    int n = (pstate & UINT64_C(0x80000000)) != 0;
-    int z = (pstate & UINT64_C(0x40000000)) != 0;
-    int c = (pstate & UINT64_C(0x20000000)) != 0;
-    int v = (pstate & UINT64_C(0x10000000)) != 0;
-    int result;
+static inline uint16_t condition_mask(uint8_t condition) {
+    /* Bit NZCV is set when its four flags satisfy the encoded condition. */
+    static const uint16_t masks[] = {
+        0xf0f0, 0x0f0f, 0xcccc, 0x3333, /* EQ, NE, CS, CC */
+        0xff00, 0x00ff, 0xaaaa, 0x5555, /* MI, PL, VS, VC */
+        0x0c0c, 0xf3f3, 0xaa55, 0x55aa, /* HI, LS, GE, LT */
+        0x0a05, 0xf5fa, 0xffff, 0xffff  /* GT, LE, AL, NV */
+    };
+    if (condition < 16) return masks[condition];
+    return (condition & 1) ? UINT16_MAX : 0;
+}
 
-    switch (condition >> 1) {
-    case 0:
-        result = z;
-        break;
-    case 1:
-        result = c;
-        break;
-    case 2:
-        result = n;
-        break;
-    case 3:
-        result = v;
-        break;
-    case 4:
-        result = c && !z;
-        break;
-    case 5:
-        result = n == v;
-        break;
-    case 6:
-        result = !z && n == v;
-        break;
-    case 7:
-        result = 1;
-        break;
-    default:
-        result = 0;
-        break;
-    }
+static inline int condition_mask_holds(uint16_t mask, uint64_t pstate) {
+    return (mask >> ((pstate >> 28) & 15)) & 1;
+}
 
-    if ((condition & 1) != 0 && condition != 0xf) {
-        result = !result;
-    }
-    return result;
+static inline int condition_holds(uint8_t condition, uint64_t pstate) {
+    return condition_mask_holds(condition_mask(condition), pstate);
 }
 
 static int execute_add_sub_immediate(AVZNativeCPU *cpu, uint32_t instruction) {
@@ -2207,6 +2469,20 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         .immediate2 = 0
     };
 
+    uint32_t sha_three_register = instruction & UINT32_C(0xffe0fc00);
+    int sha_schedule0 = (instruction & UINT32_C(0xfffffc00)) == UINT32_C(0x5e282800);
+    if (sha_schedule0 || sha_three_register == UINT32_C(0x5e004000) ||
+        sha_three_register == UINT32_C(0x5e005000) || sha_three_register == UINT32_C(0x5e006000)) {
+        decoded->kind = AVZ_NATIVE_OP_SIMD_SHA256;
+        decoded->rd = instruction & 31u;
+        decoded->rn = (instruction >> 5) & 31u;
+        decoded->rm = sha_schedule0 ? 0 : (instruction >> 16) & 31u;
+        decoded->bits = 32;
+        decoded->flags = sha_schedule0 ? 2 : sha_three_register == UINT32_C(0x5e004000) ? 0 :
+            sha_three_register == UINT32_C(0x5e005000) ? 1 : 3;
+        return 1;
+    }
+
     if (instruction == UINT32_C(0xd503205f) || instruction == UINT32_C(0xd503207f)) {
         decoded->kind = AVZ_NATIVE_OP_WAIT;
         decoded->flags = instruction == UINT32_C(0xd503207f) ? 1 : 0;
@@ -2218,6 +2494,13 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         instruction == UINT32_C(0xd50320bf) ||
         (instruction & UINT32_C(0xfffff01f)) == UINT32_C(0xd503201f)) {
         decoded->kind = AVZ_NATIVE_OP_NOP;
+        return 1;
+    }
+
+    /* CLREX clears the local exclusive monitor. Its CRm option is ignored. */
+    if ((instruction & UINT32_C(0xfffff0ff)) ==
+        UINT32_C(0xd503305f)) {
+        decoded->kind = AVZ_NATIVE_OP_CLEAR_EXCLUSIVE;
         return 1;
     }
 
@@ -2498,10 +2781,16 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         return 1;
     }
 
-    if ((instruction & UINT32_C(0x7fe0c000)) == UINT32_C(0x1ac00000)) {
+    if ((instruction & UINT32_C(0x7fe00000)) == UINT32_C(0x1ac00000)) {
         uint8_t opcode = (instruction >> 10) & 0x3f;
         if (!(opcode == 0x02 || opcode == 0x03 ||
-              opcode == 0x08 || opcode == 0x09 || opcode == 0x0a || opcode == 0x0b)) {
+              opcode == 0x08 || opcode == 0x09 || opcode == 0x0a || opcode == 0x0b ||
+              (opcode >= 0x10 && opcode <= 0x17))) {
+            return 0;
+        }
+        unsigned crc_bytes = 1u << (opcode & 3u);
+        if (opcode >= 0x10 && opcode <= 0x17 &&
+            ((crc_bytes == 8u) != (((instruction >> 31) & 1u) != 0u))) {
             return 0;
         }
         decoded->kind = AVZ_NATIVE_OP_DATA_PROCESSING_TWO_SOURCE;
@@ -2577,7 +2866,24 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         return 1;
     }
 
-    if ((instruction & UINT32_C(0x3b000000)) == UINT32_C(0x18000000)) {
+    if ((instruction & UINT32_C(0x3f000000)) == UINT32_C(0x1c000000)) {
+        uint8_t opc = (instruction >> 30) & 3;
+        if (opc == 3) {
+            return 0;
+        }
+        decoded->kind = AVZ_NATIVE_OP_SIMD_FP_LOAD_LITERAL;
+        decoded->rt = instruction & 0x1f;
+        decoded->immediate = decode_scaled_signed_immediate(
+            (instruction >> 5) & 0x7ffff,
+            19,
+            4
+        );
+        decoded->width = (uint8_t)(4u << opc);
+        decoded->bits = (uint8_t)(decoded->width * 8u);
+        return 1;
+    }
+
+    if ((instruction & UINT32_C(0x3f000000)) == UINT32_C(0x18000000)) {
         decoded->kind = AVZ_NATIVE_OP_LOAD_LITERAL;
         decoded->rt = instruction & 0x1f;
         decoded->flags = (instruction >> 30) & 3;
@@ -2709,6 +3015,35 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         }
     }
 
+    /* Scalar LSE RMW operations, including relaxed/A/L/AL ordering forms. */
+    if ((instruction & UINT32_C(0x3f200c00)) == UINT32_C(0x38200000)) {
+        uint8_t opcode = (instruction >> 12) & 0xf;
+        uint8_t operation;
+        switch (opcode) {
+        case 0: operation = AVZ_NATIVE_LSE_ADD; break;
+        case 1: operation = AVZ_NATIVE_LSE_CLEAR; break;
+        case 2: operation = AVZ_NATIVE_LSE_XOR; break;
+        case 3: operation = AVZ_NATIVE_LSE_SET; break;
+        case 4: operation = AVZ_NATIVE_LSE_SIGNED_MAX; break;
+        case 5: operation = AVZ_NATIVE_LSE_SIGNED_MIN; break;
+        case 6: operation = AVZ_NATIVE_LSE_UNSIGNED_MAX; break;
+        case 7: operation = AVZ_NATIVE_LSE_UNSIGNED_MIN; break;
+        case 8: operation = AVZ_NATIVE_LSE_SWAP; break;
+        default: return 0;
+        }
+        uint8_t size = (instruction >> 30) & 3;
+        decoded->kind = AVZ_NATIVE_OP_LSE_ATOMIC;
+        decoded->rm = (instruction >> 16) & 0x1f;
+        decoded->rt = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->width = (uint8_t)(1u << size);
+        decoded->bits = (uint8_t)(decoded->width * 8u);
+        decoded->condition = operation;
+        decoded->flags = ((((instruction >> 23) & 1u) != 0u) ? 1u : 0u) |
+            ((((instruction >> 22) & 1u) != 0u) ? 2u : 0u);
+        return 1;
+    }
+
     if (((instruction >> 26) & 1u) == 0 &&
         (instruction & UINT32_C(0x3b000000)) == UINT32_C(0x38000000) &&
         (instruction & UINT32_C(0x3b200c00)) != UINT32_C(0x38200800)) {
@@ -2835,6 +3170,21 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         decoded->width = (uint8_t)(1u << size);
         decoded->bits = (uint8_t)(decoded->width * 8);
         decoded->flags = ((instruction >> 22) & 1) ? 1 : 0;
+        return 1;
+    }
+
+    /* CAS{A,L,AL}{B,H}: size, acquire (bit 22), and release (bit 15). */
+    if ((instruction & UINT32_C(0x3fa07c00)) == UINT32_C(0x08a07c00)) {
+        uint8_t size = (instruction >> 30) & 3;
+        decoded->kind = AVZ_NATIVE_OP_LSE_ATOMIC;
+        decoded->rd = (instruction >> 16) & 0x1f;
+        decoded->rt = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->width = (uint8_t)(1u << size);
+        decoded->bits = (uint8_t)(decoded->width * 8u);
+        decoded->condition = AVZ_NATIVE_LSE_COMPARE_EXCHANGE;
+        decoded->flags = ((((instruction >> 22) & 1u) != 0u) ? 1u : 0u) |
+            ((((instruction >> 15) & 1u) != 0u) ? 2u : 0u);
         return 1;
     }
 
@@ -3324,6 +3674,18 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         decoded->rn = (instruction >> 5) & 0x1f;
         decoded->flags = 1;
         return 1;
+    case UINT32_C(0x1ee24000):
+        decoded->kind = AVZ_NATIVE_OP_FP_SCALAR_CONVERT_PRECISION;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->flags = 2;
+        return 1;
+    case UINT32_C(0x1e23c000):
+        decoded->kind = AVZ_NATIVE_OP_FP_SCALAR_CONVERT_PRECISION;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->flags = 3;
+        return 1;
     case UINT32_C(0x1e20c000):
     case UINT32_C(0x1e60c000):
     case UINT32_C(0x1e214000):
@@ -3393,6 +3755,22 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
     }
 
     switch (instruction & UINT32_C(0xbffffc00)) {
+    case UINT32_C(0x0e216800): /* FCVTN/FCVTN2, single to half */
+        decoded->kind = AVZ_NATIVE_OP_SIMD_FP_CONVERT_NARROW_WIDEN;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->flags = (uint8_t)(8u |
+            ((((instruction >> 30) & 1u) != 0u) ? 2u : 0u));
+        return 1;
+    case UINT32_C(0x0e217800): /* FCVTL/FCVTL2, half to single */
+        decoded->kind = AVZ_NATIVE_OP_SIMD_FP_CONVERT_NARROW_WIDEN;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->flags = (uint8_t)(
+            1u | 4u |
+            ((((instruction >> 30) & 1u) != 0u) ? 2u : 0u)
+        );
+        return 1;
     case UINT32_C(0x0e616800): /* FCVTN/FCVTN2 */
     case UINT32_C(0x0e617800): /* FCVTL/FCVTL2 */
         decoded->kind = AVZ_NATIVE_OP_SIMD_FP_CONVERT_NARROW_WIDEN;
@@ -3520,6 +3898,21 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         decoded->flags = (uint8_t)(((instruction >> 30) & 1u) |
             ((((instruction >> 29) & 1u) != 0u) ? 2u : 0u) |
             ((((instruction >> 11) & 1u) != 0u) ? 4u : 0u));
+        return 1;
+    }
+
+    /* Vector FADDP adds adjacent pairs from each source, in source order. */
+    if ((instruction & UINT32_C(0xbfa0fc00)) == UINT32_C(0x2e20d400)) {
+        unsigned q = (instruction >> 30) & 1u;
+        unsigned is_double = (instruction >> 22) & 1u;
+        if (is_double != 0u && q == 0u) {
+            return 0;
+        }
+        decoded->kind = AVZ_NATIVE_OP_FP_SCALAR_ARITHMETIC;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->rm = (instruction >> 16) & 0x1f;
+        decoded->flags = (uint8_t)(64u | 8u | (q << 4) | (is_double << 2));
         return 1;
     }
 
@@ -3686,7 +4079,10 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
      *   bit 4: Q
      *   bit 5: selected-element source
      */
-    if ((instruction & UINT32_C(0xbf00b400)) == UINT32_C(0x0f001000)) {
+    uint32_t fused_by_element = instruction & UINT32_C(0xbf00b400);
+    if (fused_by_element == UINT32_C(0x0f001000) ||
+        fused_by_element == UINT32_C(0x1f001000)) {
+        unsigned scalar = (instruction >> 28) & 1u;
         unsigned q = (instruction >> 30) & 1u;
         unsigned size = (instruction >> 22) & 3u;
         unsigned l = (instruction >> 21) & 1u;
@@ -3697,7 +4093,7 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         if (size == 2u) {
             element_bits = 32u;
             source_lane = (h << 1) | l;
-        } else if (size == 3u && q != 0u && l == 0u) {
+        } else if (size == 3u && (scalar != 0u || q != 0u) && l == 0u) {
             element_bits = 64u;
             source_lane = h;
         }
@@ -3711,7 +4107,8 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
             decoded->bits = (uint8_t)element_bits;
             decoded->condition = (uint8_t)source_lane;
             decoded->flags = (uint8_t)((((instruction >> 14) & 1u) != 0u ? 1u : 0u) |
-                (element_bits == 64u ? 4u : 0u) | 8u | (q << 4) | 32u);
+                (element_bits == 64u ? 4u : 0u) |
+                (scalar != 0u ? 0u : (8u | (q << 4))) | 32u);
             return 1;
         }
     }
@@ -4010,6 +4407,36 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         break;
     }
 
+    /* AdvSIMD FCVTZS/FCVTZU (fixed-point), with the scale in immh:immb. */
+    /* Q, U and immh:immb select vector width, signedness and scale. */
+    if ((instruction & UINT32_C(0x9f80fc00)) == UINT32_C(0x0f00fc00)) {
+        unsigned immediate = (instruction >> 16) & 0x7fu;
+        unsigned element_bits;
+        if ((immediate & 0x40u) != 0u) {
+            element_bits = 64u;
+        } else if ((immediate & 0x20u) != 0u) {
+            element_bits = 32u;
+        } else {
+            return 0;
+        }
+        unsigned q = (instruction >> 30) & 1u;
+        if (element_bits == 64u && q == 0u) {
+            return 0;
+        }
+        unsigned fractional_bits = element_bits * 2u - immediate;
+        if (fractional_bits == 0u || fractional_bits > element_bits) {
+            return 0;
+        }
+        decoded->kind = AVZ_NATIVE_OP_SIMD_FP_CONVERT_TO_INTEGER;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->bits = (uint8_t)element_bits;
+        decoded->flags = (uint8_t)((element_bits == 64u ? 1u : 0u) |
+            ((((instruction >> 29) & 1u) != 0u) ? 2u : 0u) | (q << 2));
+        decoded->shift_amount = (uint8_t)fractional_bits;
+        return 1;
+    }
+
     /* AdvSIMD FCVT[NPMZA][SU], with an opcode-encoded rounding mode. */
     switch (instruction & UINT32_C(0x9fbffc00)) {
     case UINT32_C(0x0e21a800):
@@ -4202,6 +4629,28 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         return 1;
     }
 
+    /* SHADD/UHADD, SRHADD/URHADD, SHSUB/UHSUB (8/16/32-bit vectors).
+     * Keep the full extra arithmetic bit until after halving. */
+    switch (instruction & UINT32_C(0x9f20fc00)) {
+    case UINT32_C(0x0e200400):
+    case UINT32_C(0x0e201400):
+    case UINT32_C(0x0e202400): {
+        unsigned size = (instruction >> 22) & 3u;
+        if (size == 3u) return 0;
+        decoded->kind = AVZ_NATIVE_OP_SIMD_HALVING_ADD_SUBTRACT;
+        decoded->rd = instruction & 31u;
+        decoded->rn = (instruction >> 5) & 31u;
+        decoded->rm = (instruction >> 16) & 31u;
+        decoded->bits = (uint8_t)(8u << size);
+        decoded->flags = (uint8_t)(((instruction >> 30) & 1u) |
+            (((instruction >> 29) & 1u) << 1) |
+            (((instruction >> 13) & 1u) << 2) |
+            (((instruction >> 12) & 1u) << 3));
+        return 1;
+    }
+    default: break;
+    }
+
     /*
      * SADDL/UADDL/SSUBL/USUBL and SADDW/UADDW/SSUBW/USUBW. Private flag bit
      * 2 marks widening, bit 3 selects unsigned extension, and bit 4 indicates
@@ -4240,6 +4689,26 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         decoded->flags = (uint8_t)(32u | ((instruction >> 30) & 1u) |
             (((instruction >> 29) & 1u) << 6) |
             (((instruction >> 11) & 1u) << 7));
+        return 1;
+    }
+
+    /* SABDL/UABDL/SABDL2/UABDL2 and their accumulating *ABAL forms.
+     * Reuse the widening add handler with private flag 5 for absolute
+     * difference and flag 7 for accumulation into the wide destination. */
+    if ((instruction & UINT32_C(0x9f20dc00)) == UINT32_C(0x0e205000)) {
+        unsigned size = (instruction >> 22) & 3u;
+        if (size > 2u) {
+            return 0;
+        }
+        decoded->kind = AVZ_NATIVE_OP_SIMD_ADD_VECTOR;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->rm = (instruction >> 16) & 0x1f;
+        decoded->bits = (uint8_t)(8u << size);
+        decoded->flags = (uint8_t)(4u | 32u |
+            (((instruction >> 30) & 1u) != 0u ? 1u : 0u) |
+            (((instruction >> 29) & 1u) != 0u ? 8u : 0u) |
+            (((instruction >> 13) & 1u) == 0u ? 128u : 0u));
         return 1;
     }
 
@@ -4454,6 +4923,38 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         break;
     }
 
+    /* Integer register compare (Advanced SIMD scalar, 64-bit D forms). */
+    switch (instruction & UINT32_C(0xffe0fc00)) {
+    case UINT32_C(0x5ee03400): /* CMGT */
+    case UINT32_C(0x5ee03c00): /* CMGE */
+    case UINT32_C(0x7ee03400): /* CMHI */
+    case UINT32_C(0x7ee03c00): /* CMHS */
+    case UINT32_C(0x7ee08c00): { /* CMEQ */
+        uint32_t masked = instruction & UINT32_C(0xffe0fc00);
+        unsigned comparison;
+        if (masked == UINT32_C(0x5ee03400)) {
+            comparison = 9u;
+        } else if (masked == UINT32_C(0x5ee03c00)) {
+            comparison = 10u;
+        } else if (masked == UINT32_C(0x7ee03400)) {
+            comparison = 2u;
+        } else if (masked == UINT32_C(0x7ee03c00)) {
+            comparison = 3u;
+        } else {
+            comparison = 0u;
+        }
+        decoded->kind = AVZ_NATIVE_OP_SIMD_COMPARE_EQUAL_VECTOR;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->rm = (instruction >> 16) & 0x1f;
+        decoded->bits = 64;
+        decoded->flags = (uint8_t)(comparison << 1);
+        return 1;
+    }
+    default:
+        break;
+    }
+
     if ((instruction & UINT32_C(0x9f20f400)) == UINT32_C(0x0e203400)) {
         unsigned q = (instruction >> 30) & 1u;
         unsigned compare_or_same = (instruction >> 11) & 1u;
@@ -4599,6 +5100,21 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         decoded->rn = (instruction >> 5) & 0x1f;
         decoded->bits = (uint8_t)element_bits;
         decoded->flags = (uint8_t)(q | ((instruction & UINT32_C(0x20000000)) ? 0u : 4u));
+        return 1;
+    }
+
+    /* PMULL/PMULL2 widen a carry-less polynomial product into 128 bits. */
+    if ((instruction & UINT32_C(0xbf20fc00)) == UINT32_C(0x0e20e000)) {
+        unsigned size = (instruction >> 22) & 3u;
+        if (size != 0u && size != 3u) {
+            return 0;
+        }
+        decoded->kind = AVZ_NATIVE_OP_SIMD_MULTIPLY_LONG;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->rm = (instruction >> 16) & 0x1f;
+        decoded->bits = (uint8_t)(size == 0u ? 8u : 64u);
+        decoded->flags = (uint8_t)(32u | ((instruction >> 30) & 1u));
         return 1;
     }
 
@@ -4768,6 +5284,46 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         return 1;
     }
 
+    /* SQDMULH/SQRDMULH by indexed element, H/S vector and scalar forms.
+     * H elements use M as the low lane bit and only four Rm bits; S elements
+     * use M as Rm[4]. H is the high lane bit in both encodings. */
+    if ((instruction & UINT32_C(0xbf00e400)) == UINT32_C(0x0f00c000) ||
+        (instruction & UINT32_C(0xff00e400)) == UINT32_C(0x5f00c000)) {
+        unsigned size = (instruction >> 22) & 3u;
+        if (size != 1u && size != 2u) return 0;
+        unsigned scalar = (instruction >> 28) & 1u;
+        unsigned lane = ((instruction >> 11) & 1u) << 1 |
+            ((instruction >> 21) & 1u);
+        if (size == 1u) lane = (lane << 1) | ((instruction >> 20) & 1u);
+        decoded->kind = AVZ_NATIVE_OP_SIMD_SATURATING_MULTIPLY_HIGH;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->rm = (instruction >> 16) & (size == 1u ? 0x0fu : 0x1fu);
+        decoded->bits = (uint8_t)(8u << size);
+        decoded->condition = (uint8_t)lane;
+        decoded->flags = (uint8_t)(((instruction >> 30) & 1u) |
+            (((instruction >> 12) & 1u) << 1) | (scalar << 2) | 8u);
+        return 1;
+    }
+
+    /* SQDMULH/SQRDMULH, vector and scalar (H/S lanes only). */
+    if ((instruction & UINT32_C(0x9f20fc00)) == UINT32_C(0x0e20b400) ||
+        (instruction & UINT32_C(0xdf20fc00)) == UINT32_C(0x5e20b400)) {
+        unsigned size = (instruction >> 22) & 3u;
+        unsigned scalar = (instruction >> 28) & 1u;
+        if (size != 1u && size != 2u) {
+            return 0;
+        }
+        decoded->kind = AVZ_NATIVE_OP_SIMD_SATURATING_MULTIPLY_HIGH;
+        decoded->rd = instruction & 0x1f;
+        decoded->rn = (instruction >> 5) & 0x1f;
+        decoded->rm = (instruction >> 16) & 0x1f;
+        decoded->bits = (uint8_t)(8u << size);
+        decoded->flags = (uint8_t)(((instruction >> 30) & 1u) |
+            (((instruction >> 29) & 1u) << 1) | (scalar << 2));
+        return 1;
+    }
+
     /* Shifted saturating narrow. immh=0 is the modified-immediate class. */
     switch (instruction & UINT32_C(0xbf80f400)) {
     case UINT32_C(0x0f009400):
@@ -4934,7 +5490,7 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         return 1;
     }
 
-    if ((instruction & UINT32_C(0xbf20fc00)) == UINT32_C(0x2e20a400)) {
+    if ((instruction & UINT32_C(0xbf20f400)) == UINT32_C(0x2e20a400)) {
         unsigned element_bits = 8u << ((instruction >> 22) & 3u);
         if (element_bits > 32) {
             return 0;
@@ -4944,7 +5500,7 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         decoded->rn = (instruction >> 5) & 0x1f;
         decoded->rm = (instruction >> 16) & 0x1f;
         decoded->bits = (uint8_t)element_bits;
-        decoded->flags = (uint8_t)((instruction >> 30) & 1u);
+        decoded->flags = (uint8_t)(((instruction >> 30) & 1u) | (((instruction >> 11) & 1u) << 1));
         return 1;
     }
 
@@ -5393,6 +5949,62 @@ static int execute_simd_shift_left_immediate_portable(
     return 1;
 }
 
+static int execute_simd_halving_add_subtract(
+    AVZNativeCPU *cpu, const AVZNativeInstruction *instruction
+) {
+    unsigned bits = instruction->bits;
+    unsigned flags = instruction->flags;
+    if ((bits != 8u && bits != 16u && bits != 32u) || (flags & ~15u) ||
+        (flags & 12u) == 12u) return 0;
+    unsigned lanes = ((flags & 1u) ? 128u : 64u) / bits;
+    AVZNativeVectorRegister result = {0, 0};
+    for (unsigned lane = 0; lane < lanes; lane++) {
+        int64_t lhs = (flags & 2u)
+            ? (int64_t)read_vector_element(cpu, instruction->rn, lane, bits)
+            : (int64_t)sign_extend_vector_element(cpu, instruction->rn, lane, bits);
+        int64_t rhs = (flags & 2u)
+            ? (int64_t)read_vector_element(cpu, instruction->rm, lane, bits)
+            : (int64_t)sign_extend_vector_element(cpu, instruction->rm, lane, bits);
+        // At most 32-bit inputs: the full sum/difference fits int64_t.
+        int64_t value = (flags & 4u) ? lhs - rhs : lhs + rhs;
+        if (flags & 8u) value++;
+        // Floor division, including negative odd differences in UHSUB.
+        int64_t half = value >= 0 ? value / 2 : -((-value + 1) / 2);
+        write_vector_element(&result, lane, bits, (uint64_t)half & mask_for_bits(bits));
+    }
+    cpu->v[instruction->rd] = result;
+    return 1;
+}
+
+static int execute_simd_saturating_multiply_high(
+    AVZNativeCPU *cpu, const AVZNativeInstruction *instruction
+) {
+    unsigned bits = instruction->bits;
+    if (bits != 16u && bits != 32u) return 0;
+    unsigned lanes = (instruction->flags & 4u) != 0u ? 1u
+        : ((instruction->flags & 1u) != 0u ? 128u : 64u) / bits;
+    int64_t minimum = -(INT64_C(1) << (bits - 1u));
+    int64_t maximum = (INT64_C(1) << (bits - 1u)) - 1;
+    int64_t rounding = (instruction->flags & 2u) != 0u
+        ? INT64_C(1) << (bits - 2u) : 0;
+    AVZNativeVectorRegister result = {0, 0};
+    for (unsigned lane = 0; lane < lanes; ++lane) {
+        int64_t lhs = (int64_t)sign_extend_vector_element(cpu, instruction->rn, lane, bits);
+        int64_t rhs = (int64_t)sign_extend_vector_element(cpu, instruction->rm,
+            (instruction->flags & 8u) != 0u ? instruction->condition : lane, bits);
+        /* Equivalent to (2*a*b + rounding_bit) >> bits, without overflowing
+         * a signed 64-bit intermediate for INT32_MIN * INT32_MIN. */
+        int64_t value = (lhs * rhs + rounding) >> (bits - 1u);
+        if (value > maximum || value < minimum) {
+            value = value > maximum ? maximum : minimum;
+            cpu->fpsr |= UINT64_C(1) << 27;
+        }
+        write_vector_element(&result, lane, bits, (uint64_t)value & mask_for_bits(bits));
+    }
+    cpu->v[instruction->rd] = result;
+    return 1;
+}
+
 static int execute_simd_saturating_add_subtract_portable(
     AVZNativeCPU *cpu,
     const AVZNativeInstruction *instruction
@@ -5571,6 +6183,121 @@ static inline uint16_t decoded_system_register_key(uint32_t raw) {
     );
 }
 
+static int execute_lse_atomic(
+    const AVZNativeInstruction *instruction,
+    AVZNativeCPU *cpu,
+    int uses_fast_memory_context,
+    void *memory_context
+) {
+    if (!uses_fast_memory_context) {
+        return 0;
+    }
+    const uint64_t mask = mask_for_bits(instruction->bits);
+    const uint64_t address = read_base_register(cpu, instruction->rn);
+    uint64_t operand;
+    uint64_t replacement = 0;
+    if (instruction->condition == AVZ_NATIVE_LSE_COMPARE_EXCHANGE) {
+        operand = read_register(cpu, instruction->rd) & mask;
+        replacement = read_register(cpu, instruction->rt) & mask;
+    } else {
+        operand = read_register(cpu, instruction->rm) & mask;
+    }
+    if ((instruction->flags & 2u) != 0u) {
+        atomic_thread_fence(memory_order_release);
+    }
+    uint64_t old_value = 0;
+    if (!avz_native_fast_memory_atomic_rmw(
+            memory_context,
+            address,
+            instruction->width,
+            instruction->condition,
+            operand,
+            replacement,
+            &old_value
+        )) {
+        return 0;
+    }
+    if ((instruction->flags & 1u) != 0u) {
+        atomic_thread_fence(memory_order_acquire);
+    }
+    if (instruction->condition == AVZ_NATIVE_LSE_COMPARE_EXCHANGE) {
+        write_register(cpu, instruction->rd, old_value & mask);
+    } else {
+        write_register(cpu, instruction->rt, old_value & mask);
+    }
+    clear_exclusive_reservation(cpu);
+    return 1;
+}
+
+static inline int avz_native_is_local_el0_register(uint16_t key) {
+    return key == ((3u << 14) | (3u << 11) | (4u << 7) | (2u << 3)) ||
+        key == ((3u << 14) | (3u << 11) | (4u << 7) | (4u << 3)) ||
+        key == ((3u << 14) | (3u << 11) | (4u << 7) | (4u << 3) | 1u);
+}
+
+typedef uint64_t AVZNativeLogicalVector __attribute__((vector_size(16)));
+
+static inline AVZNativeLogicalVector avz_native_logical_vector_read(
+    const AVZNativeCPU *cpu,uint32_t offset) {
+    AVZNativeLogicalVector result;
+    memcpy(&result,(const unsigned char *)cpu+offset,sizeof(result));
+    return result;
+}
+
+static inline void avz_native_logical_vector_write(
+    AVZNativeCPU *cpu,uint32_t offset,AVZNativeLogicalVector value) {
+    memcpy((unsigned char *)cpu+offset,&value,sizeof(value));
+}
+
+static inline int avz_native_logical_reads_destination(unsigned operation) {
+    return operation>=2&&operation<=4;
+}
+
+static __attribute__((always_inline)) inline AVZNativeLogicalVector avz_native_logical_vector_bits(
+    unsigned operation,AVZNativeLogicalVector destination,
+    AVZNativeLogicalVector lhs,AVZNativeLogicalVector rhs) {
+    switch(operation) {
+    case 0:return lhs|rhs;                          /* ORR */
+    case 1:return lhs^rhs;                          /* EOR */
+    case 2:return (destination&lhs)|(~destination&rhs); /* BSL */
+    case 3:return (destination&~rhs)|(lhs&rhs);       /* BIT */
+    case 4:return (destination&rhs)|(lhs&~rhs);       /* BIF */
+    case 5:return lhs&rhs;                          /* AND */
+    case 6:return lhs&~rhs;                         /* BIC */
+    case 7:return lhs|~rhs;                         /* ORN */
+    default:return (AVZNativeLogicalVector){0,0};
+    }
+}
+
+static __attribute__((always_inline)) inline AVZNativeLogicalVector avz_native_logical_vector_value(
+    unsigned flags,AVZNativeLogicalVector destination,
+    AVZNativeLogicalVector lhs,AVZNativeLogicalVector rhs) {
+    AVZNativeLogicalVector result=avz_native_logical_vector_bits(flags>>1,destination,lhs,rhs);
+    if(!(flags&1))result[1]=0;
+    return result;
+}
+
+static __attribute__((always_inline)) inline void avz_native_logical_vector_execute(
+    AVZNativeCPU *cpu, const AVZNativeCompactOp *op) {
+    const unsigned variant=op->aux;
+    const AVZNativeLogicalVector previous=avz_native_logical_reads_destination(variant>>1)
+        ? avz_native_logical_vector_read(cpu,op->dst) : (AVZNativeLogicalVector){0,0};
+    avz_native_logical_vector_write(cpu,op->dst,avz_native_logical_vector_value(variant,previous,
+        avz_native_logical_vector_read(cpu,op->a),avz_native_logical_vector_read(cpu,op->b)));
+}
+
+static inline AVZNativeVectorRegister avz_native_simd_logical_value(
+    unsigned flags, AVZNativeVectorRegister destination,
+    AVZNativeVectorRegister lhs, AVZNativeVectorRegister rhs) {
+    const AVZNativeLogicalVector bits=avz_native_logical_vector_value(flags,
+        (AVZNativeLogicalVector){destination.low,destination.high},
+        (AVZNativeLogicalVector){lhs.low,lhs.high},
+        (AVZNativeLogicalVector){rhs.low,rhs.high});
+    return (AVZNativeVectorRegister){bits[0],bits[1]};
+}
+
+#include "ARM64VizInstructionHandlers.inc"
+
 static int execute_decoded_instruction(
     const AVZNativeInstruction *instruction,
     AVZNativeCPU *cpu,
@@ -5586,3402 +6313,43 @@ static int execute_decoded_instruction(
     int uses_fast_memory_context,
     void *memory_context
 ) {
-    uint64_t pc = cpu->pc;
-    uint16_t system_register_key;
+    AVZInstructionHandler handler = avz_instruction_handler(instruction->kind);
+    if (!handler) return 0;
+    const AVZInstructionCallbacks callbacks = {
+        .read_memory = read_memory, .write_memory = write_memory,
+        .can_access_memory = can_access_memory,
+        .read_system_register = read_system_register, .write_system_register = write_system_register,
+        .execute_system_instruction = execute_system_instruction,
+        .exception_return = exception_return, .synchronous_exception = synchronous_exception,
+        .wait = wait, .uses_fast_memory_context = uses_fast_memory_context,
+        .memory_context = memory_context
+    };
+    return handler(instruction, cpu, &callbacks);
+}
 
-    switch (instruction->kind) {
-    case AVZ_NATIVE_OP_NOP:
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_HALT:
-        cpu->pc = pc + 4;
-        cpu->halted = 1;
-        return 1;
-    case AVZ_NATIVE_OP_SYSTEM_REGISTER_READ: {
-        uint64_t value = 0;
-        int use_local_system_registers =
-            read_system_register == 0 ||
-            read_system_register == avz_native_fast_read_system_register;
-        system_register_key = decoded_system_register_key(instruction->raw);
-        switch (use_local_system_registers ? system_register_key : UINT16_MAX) {
-        case (3u << 14) | (0u << 11) | (4u << 7) | (2u << 3) | 2u:
-            value = cpu->pstate & UINT64_C(0xc);
-            break;
-        case (3u << 14) | (3u << 11) | (4u << 7) | (2u << 3) | 0u:
-            value = cpu->pstate & UINT64_C(0xf0000000);
-            break;
-        case (3u << 14) | (3u << 11) | (4u << 7) | (2u << 3) | 1u:
-            value = cpu->pstate & UINT64_C(0x3c0);
-            break;
-        case (3u << 14) | (3u << 11) | (4u << 7) | (4u << 3) | 0u:
-            value = cpu->fpcr;
-            break;
-        case (3u << 14) | (3u << 11) | (4u << 7) | (4u << 3) | 1u:
-            value = cpu->fpsr;
-            break;
-        default:
-            if (read_system_register == 0 ||
-                !read_system_register(
-                    memory_context,
-                    instruction->raw,
-                    pc,
-                    cpu->pstate,
-                    cpu->sp,
-                    &value
-                )) {
-                return 0;
-            }
-            break;
-        }
-        write_register(cpu, instruction->rt, value);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SYSTEM_REGISTER_WRITE: {
-        uint64_t value = read_register(cpu, instruction->rt);
-        int use_local_system_registers =
-            write_system_register == 0 ||
-            write_system_register == avz_native_fast_write_system_register;
-        system_register_key = decoded_system_register_key(instruction->raw);
-        switch (use_local_system_registers ? system_register_key : UINT16_MAX) {
-        case (3u << 14) | (0u << 11) | (4u << 7) | (2u << 3) | 2u:
-            break;
-        case (3u << 14) | (3u << 11) | (4u << 7) | (2u << 3) | 0u:
-            cpu->pstate =
-                (cpu->pstate & ~UINT64_C(0xf0000000)) |
-                (value & UINT64_C(0xf0000000));
-            break;
-        case (3u << 14) | (3u << 11) | (4u << 7) | (2u << 3) | 1u:
-            cpu->pstate =
-                (cpu->pstate & ~UINT64_C(0x3c0)) |
-                (value & UINT64_C(0x3c0));
-            break;
-        case (3u << 14) | (3u << 11) | (4u << 7) | (4u << 3) | 0u:
-            cpu->fpcr = value;
-            break;
-        case (3u << 14) | (3u << 11) | (4u << 7) | (4u << 3) | 1u:
-            cpu->fpsr = value;
-            break;
-        default:
-            if (write_system_register == 0 ||
-                !write_system_register(
-                    memory_context,
-                    instruction->raw,
-                    pc,
-                    value,
-                    &cpu->pstate,
-                    &cpu->sp
-                )) {
-                return 0;
-            }
-            break;
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_BARRIER:
-        atomic_thread_fence(memory_order_seq_cst);
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_SYSTEM_INSTRUCTION:
-        if (execute_system_instruction == 0 ||
-            !execute_system_instruction(
-                memory_context,
-                instruction->raw,
-                read_register(cpu, instruction->rt)
-            )) {
-            return 0;
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_EXCEPTION_RETURN:
-        return exception_return != 0 &&
-            exception_return(memory_context, &cpu->pstate, &cpu->sp, &cpu->pc);
-    case AVZ_NATIVE_OP_PSTATE_IMMEDIATE:
-        if (instruction->flags == 0x6) {
-            cpu->pstate |= (uint64_t)instruction->immediate;
-        } else {
-            cpu->pstate &= ~(uint64_t)instruction->immediate;
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_SYNCHRONOUS_EXCEPTION:
-        if (synchronous_exception == 0 ||
-            !synchronous_exception(
-                memory_context,
-                instruction->raw,
-                cpu->x,
-                &cpu->pstate,
-                &cpu->sp,
-                &cpu->pc
-            )) {
-            return 0;
-        }
-        clear_exclusive_reservation(cpu);
-        return 1;
-    case AVZ_NATIVE_OP_WAIT:
-        return wait != 0 && wait(memory_context, instruction->raw, &cpu->pc);
-    case AVZ_NATIVE_OP_ADR: {
-        uint64_t base = (instruction->flags & 1) ? (pc & ~UINT64_C(0xfff)) : pc;
-        write_register(
-            cpu,
-            instruction->rd,
-            add_signed_offset(base, instruction->immediate)
-        );
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_CBZ: {
-        uint64_t value = instruction->bits == 64
-            ? read_register(cpu, instruction->rt)
-            : (read_register(cpu, instruction->rt) & UINT64_C(0xffffffff));
-        int branch_non_zero = (instruction->flags & 1) != 0;
-        cpu->pc = ((value != 0) == branch_non_zero)
-            ? add_signed_offset(pc, instruction->immediate)
-            : pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_TBZ: {
-        int bit_set = ((read_register(cpu, instruction->rt) >> instruction->shift_amount) & 1) != 0;
-        int branch_non_zero = (instruction->flags & 1) != 0;
-        cpu->pc = (bit_set == branch_non_zero)
-            ? add_signed_offset(pc, instruction->immediate)
-            : pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_BCOND:
-        cpu->pc = condition_holds(instruction->condition, cpu->pstate)
-            ? add_signed_offset(pc, instruction->immediate)
-            : pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_CONDITIONAL_COMPARE_REGISTER: {
-        unsigned bits = instruction->bits;
-        uint64_t flags;
-        if (condition_holds(instruction->condition, cpu->pstate)) {
-            uint64_t lhs = masked_operand(read_register(cpu, instruction->rn), bits);
-            uint64_t rhs = masked_operand(read_register(cpu, instruction->rm), bits);
-            uint64_t result = 0;
-            if ((instruction->flags & 1) != 0) {
-                rhs = (~rhs) & mask_for_bits(bits);
-            }
-            flags = add_with_carry_nzcv(lhs, rhs, (instruction->flags & 1) != 0, bits, &result);
-        } else {
-            flags = (uint64_t)instruction->immediate;
-        }
-        cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | (flags & UINT64_C(0xf0000000));
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_CONDITIONAL_COMPARE_IMMEDIATE: {
-        unsigned bits = instruction->bits;
-        uint64_t flags;
-        if (condition_holds(instruction->condition, cpu->pstate)) {
-            uint64_t lhs = masked_operand(read_register(cpu, instruction->rn), bits);
-            uint64_t rhs = masked_operand((uint64_t)instruction->immediate, bits);
-            uint64_t result = 0;
-            if ((instruction->flags & 1) != 0) {
-                rhs = (~rhs) & mask_for_bits(bits);
-            }
-            flags = add_with_carry_nzcv(lhs, rhs, (instruction->flags & 1) != 0, bits, &result);
-        } else {
-            flags = (uint64_t)instruction->immediate2;
-        }
-        cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | (flags & UINT64_C(0xf0000000));
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_ADD_SUB_IMMEDIATE: {
-        unsigned bits = instruction->bits;
-        int subtract = (instruction->flags & 1) != 0;
-        int set_flags = (instruction->flags & 2) != 0;
-        uint64_t lhs = masked_operand(read_base_register(cpu, instruction->rn), bits);
-        uint64_t rhs = masked_operand((uint64_t)instruction->immediate, bits);
-        uint64_t result;
-        if (subtract) {
-            rhs = (~rhs) & mask_for_bits(bits);
-        }
-        uint64_t flags = add_with_carry_nzcv(lhs, rhs, subtract ? 1 : 0, bits, &result);
-        if (set_flags) {
-            cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | (flags & UINT64_C(0xf0000000));
-            write_register(cpu, instruction->rd, result);
-        } else {
-            write_base_register(cpu, instruction->rd, result);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_MOVE_WIDE: {
-        unsigned bits = instruction->bits;
-        uint64_t mask = mask_for_bits(bits);
-        uint64_t imm = (uint64_t)instruction->immediate;
-        uint64_t value;
-        switch (instruction->flags) {
-        case 0:
-            value = (~imm) & mask;
-            break;
-        case 2:
-            value = imm & mask;
-            break;
-        case 3: {
-            uint64_t field_mask = (UINT64_C(0xffff) << instruction->shift_amount) & mask;
-            value = (read_register(cpu, instruction->rd) & ~field_mask) | (imm & field_mask);
-            value &= mask;
-            break;
-        }
-        default:
-            return 0;
-        }
-        write_register(cpu, instruction->rd, value);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_ADD_SUB_SHIFTED_REGISTER: {
-        unsigned bits = instruction->bits;
-        uint64_t mask = mask_for_bits(bits);
-        uint64_t lhs = masked_operand(read_register(cpu, instruction->rn), bits);
-        uint64_t rhs = masked_operand(read_register(cpu, instruction->rm), bits);
-        uint64_t result;
-        switch (instruction->shift_type) {
-        case 0:
-            rhs = (rhs << instruction->shift_amount) & mask;
-            break;
-        case 1:
-            rhs >>= instruction->shift_amount;
-            break;
-        case 2:
-            if (instruction->shift_amount > 0) {
-                if (bits == 64) {
-                    rhs = (uint64_t)(((int64_t)rhs) >> instruction->shift_amount);
-                } else {
-                    rhs = (uint64_t)(((int32_t)(uint32_t)rhs) >> instruction->shift_amount);
-                }
-            }
-            rhs &= mask;
-            break;
-        default:
-            return 0;
-        }
-        int subtract = (instruction->flags & 1) != 0;
-        int set_flags = (instruction->flags & 2) != 0;
-        if (subtract) {
-            rhs = (~rhs) & mask;
-        }
-        uint64_t flags = add_with_carry_nzcv(lhs, rhs, subtract ? 1 : 0, bits, &result);
-        if (set_flags) {
-            cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | (flags & UINT64_C(0xf0000000));
-        }
-        write_register(cpu, instruction->rd, result);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_ADD_SUB_CARRY: {
-        unsigned bits = instruction->bits;
-        uint64_t mask = mask_for_bits(bits);
-        uint64_t lhs = masked_operand(read_register(cpu, instruction->rn), bits);
-        uint64_t rhs = masked_operand(read_register(cpu, instruction->rm), bits);
-        uint64_t result;
-        int subtract = (instruction->flags & 1) != 0;
-        int set_flags = (instruction->flags & 2) != 0;
-        int carry_in = (cpu->pstate & UINT64_C(0x20000000)) != 0;
-        if (subtract) {
-            rhs = (~rhs) & mask;
-        }
-        uint64_t flags = add_with_carry_nzcv(lhs, rhs, carry_in, bits, &result);
-        if (set_flags) {
-            cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | (flags & UINT64_C(0xf0000000));
-        }
-        write_register(cpu, instruction->rd, result);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_ADD_SUB_EXTENDED_REGISTER: {
-        unsigned bits = instruction->bits;
-        uint64_t mask = mask_for_bits(bits);
-        uint64_t lhs = masked_operand(read_base_register(cpu, instruction->rn), bits);
-        uint64_t rhs = masked_operand(
-            extended_register_value(read_register(cpu, instruction->rm), instruction->condition)
-                << instruction->shift_amount,
-            bits
-        );
-        uint64_t result;
-        int subtract = (instruction->flags & 1) != 0;
-        int set_flags = (instruction->flags & 2) != 0;
-        if (subtract) {
-            rhs = (~rhs) & mask;
-        }
-        uint64_t flags = add_with_carry_nzcv(lhs, rhs, subtract ? 1 : 0, bits, &result);
-        if (set_flags) {
-            cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | (flags & UINT64_C(0xf0000000));
-            write_register(cpu, instruction->rd, result);
-        } else {
-            write_base_register(cpu, instruction->rd, result);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_LOGICAL_SHIFTED_REGISTER: {
-        unsigned bits = instruction->bits;
-        uint64_t mask = mask_for_bits(bits);
-        uint64_t lhs = masked_operand(read_register(cpu, instruction->rn), bits);
-        uint64_t rhs = shifted_register_value(
-            read_register(cpu, instruction->rm),
-            instruction->shift_type,
-            instruction->shift_amount,
-            bits
-        );
-        uint8_t opcode = instruction->flags & 3;
-        if ((instruction->flags & 4) != 0) {
-            rhs = (~rhs) & mask;
-        }
+/* Common prologues and epilogues start with a pair access. Only a
+ * backwards loop with the fill register and counter shape can batch stores. */
+static int is_store_pair_fill_loop_candidate(
+    const AVZNativeInstruction *instructions, size_t count
+) {
+    if (count < 3) return 0;
 
-        uint64_t result;
-        switch (opcode) {
-        case 0:
-            result = lhs & rhs;
-            break;
-        case 1:
-            result = lhs | rhs;
-            break;
-        case 2:
-            result = lhs ^ rhs;
-            break;
-        case 3:
-            result = lhs & rhs;
-            cpu->pstate &= ~UINT64_C(0xf0000000);
-            if ((result & sign_bit_for_bits(bits)) != 0) {
-                cpu->pstate |= UINT64_C(0x80000000);
-            }
-            if (result == 0) {
-                cpu->pstate |= UINT64_C(0x40000000);
-            }
-            break;
-        default:
-            return 0;
-        }
-
-        write_register(cpu, instruction->rd, result & mask);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_EXTRACT_REGISTER: {
-        unsigned bits = instruction->bits;
-        unsigned lsb = instruction->shift_amount;
-        uint64_t mask = mask_for_bits(bits);
-        uint64_t low = masked_operand(read_register(cpu, instruction->rm), bits);
-        uint64_t high = masked_operand(read_register(cpu, instruction->rn), bits);
-        uint64_t result = lsb == 0
-            ? low
-            : ((high << (bits - lsb)) | (low >> lsb)) & mask;
-        write_register(cpu, instruction->rd, result);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_LOGICAL_IMMEDIATE: {
-        unsigned bits = instruction->bits;
-        uint64_t mask = mask_for_bits(bits);
-        uint64_t lhs = masked_operand(read_register(cpu, instruction->rn), bits);
-        uint64_t immediate = ((uint64_t)instruction->immediate) & mask;
-        uint8_t opcode = instruction->flags & 3;
-        uint64_t result;
-        switch (opcode) {
-        case 0:
-            result = lhs & immediate;
-            break;
-        case 1:
-            result = lhs | immediate;
-            break;
-        case 2:
-            result = lhs ^ immediate;
-            break;
-        case 3:
-            result = lhs & immediate;
-            cpu->pstate &= ~UINT64_C(0xf0000000);
-            if ((result & sign_bit_for_bits(bits)) != 0) {
-                cpu->pstate |= UINT64_C(0x80000000);
-            }
-            if (result == 0) {
-                cpu->pstate |= UINT64_C(0x40000000);
-            }
-            break;
-        default:
-            return 0;
-        }
-        if (opcode == 3) {
-            write_register(cpu, instruction->rd, result & mask);
-        } else {
-            write_base_register(cpu, instruction->rd, result & mask);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_REGISTER_BRANCH: {
-        uint64_t target = read_register(cpu, instruction->rn);
-        if ((instruction->flags & 1) != 0) {
-            cpu->x[30] = pc + 4;
-        }
-        cpu->pc = target;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_CONDITIONAL_SELECT: {
-        unsigned bits = instruction->bits;
-        uint64_t value;
-        uint8_t operation = instruction->flags & 3;
-        int invert_or_negate = (instruction->flags & 4) != 0;
-
-        if (condition_holds(instruction->condition, cpu->pstate)) {
-            value = read_register(cpu, instruction->rn);
-        } else {
-            uint64_t fallback = read_register(cpu, instruction->rm);
-            if (operation == 0) {
-                value = invert_or_negate ? ~fallback : fallback;
-            } else if (operation == 1) {
-                value = invert_or_negate ? (UINT64_C(0) - fallback) : (fallback + 1);
-            } else {
-                return 0;
-            }
-        }
-
-        write_register(cpu, instruction->rd, masked_operand(value, bits));
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_BITFIELD_MOVE: {
-        unsigned bits = instruction->bits;
-        uint64_t mask = mask_for_bits(bits);
-        uint8_t opcode = instruction->flags & 3;
-        uint8_t immr = instruction->shift_amount;
-        uint8_t imms = instruction->condition;
-        uint64_t source = masked_operand(read_register(cpu, instruction->rn), bits);
-        uint64_t rotated = rotate_right_width(source, immr, bits);
-        uint64_t write_mask = ((uint64_t)instruction->immediate) & mask;
-        uint64_t top_mask = ((uint64_t)instruction->immediate2) & mask;
-        uint64_t result;
-
-        switch (opcode) {
-        case 0: {
-            uint64_t partial = (rotated & write_mask) & top_mask;
-            uint64_t sign_bit = (source >> (imms & (bits - 1))) & 1;
-            uint64_t sign_fill = sign_bit ? mask : 0;
-            result = (sign_fill & ~top_mask) | partial;
-            break;
-        }
-        case 1: {
-            uint64_t insert_value = 0;
-            uint64_t insert_mask = 0;
-            bitfield_insert(source, immr, imms, bits, &insert_value, &insert_mask);
-            result = (read_register(cpu, instruction->rd) & ~insert_mask & mask) |
-                (insert_value & insert_mask);
-            break;
-        }
-        case 2:
-            result = (rotated & write_mask) & top_mask;
-            break;
-        default:
-            return 0;
-        }
-
-        write_register(cpu, instruction->rd, result & mask);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_DATA_PROCESSING_ONE_SOURCE: {
-        unsigned bits = instruction->bits;
-        uint64_t source = masked_operand(read_register(cpu, instruction->rn), bits);
-        uint64_t result;
-
-        switch (instruction->flags) {
-        case 0x00:
-            result = reverse_bits_width(source, bits);
-            break;
-        case 0x01:
-            result = reverse_bytes_group(source, 2, bits);
-            break;
-        case 0x02:
-            result = reverse_bytes_group(source, 4, bits);
-            break;
-        case 0x03:
-            if (bits != 64) {
-                return 0;
-            }
-            result = reverse_bytes_group(source, 8, bits);
-            break;
-        case 0x04:
-            result = count_leading_zeros_width(source, bits);
-            break;
-        case 0x05:
-            result = count_leading_sign_bits_width(source, bits);
-            break;
-        default:
-            return 0;
-        }
-
-        write_register(cpu, instruction->rd, result);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_DATA_PROCESSING_TWO_SOURCE: {
-        unsigned bits = instruction->bits;
-        uint64_t source = read_register(cpu, instruction->rn);
-        uint64_t rhs = read_register(cpu, instruction->rm);
-        uint64_t result;
-
-        switch (instruction->flags) {
-        case 0x02:
-            source = masked_operand(source, bits);
-            rhs = masked_operand(rhs, bits);
-            result = rhs == 0 ? 0 : source / rhs;
-            break;
-        case 0x03:
-            result = signed_divide_width(source, rhs, bits);
-            break;
-        case 0x08:
-            result = shifted_register_value(source, 0, (uint8_t)(rhs & (bits - 1u)), bits);
-            break;
-        case 0x09:
-            result = shifted_register_value(source, 1, (uint8_t)(rhs & (bits - 1u)), bits);
-            break;
-        case 0x0a:
-            result = shifted_register_value(source, 2, (uint8_t)(rhs & (bits - 1u)), bits);
-            break;
-        case 0x0b:
-            result = rotate_right_width(source, (unsigned)(rhs & (bits - 1u)), bits);
-            break;
-        default:
-            return 0;
-        }
-
-        write_register(cpu, instruction->rd, masked_operand(result, bits));
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_LOAD_LITERAL: {
-        if (instruction->flags == 3) {
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        uint64_t address = add_signed_offset(pc, instruction->immediate);
-        uint64_t value = 0;
-        if (!avz_native_dispatch_memory_read(
-                read_memory, uses_fast_memory_context, memory_context,
-                address, instruction->width, &value)) {
-            return 0;
-        }
-        if (instruction->flags == 2) {
-            value = sign_extend_loaded(value, 32);
-        }
-        write_register(cpu, instruction->rt, value);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_MULTIPLY_ADD_SUBTRACT: {
-        unsigned bits = instruction->bits;
-        uint64_t lhs = masked_operand(read_register(cpu, instruction->rn), bits);
-        uint64_t rhs = masked_operand(read_register(cpu, instruction->rm), bits);
-        uint64_t addend = masked_operand(read_register(cpu, instruction->rt), bits);
-        uint64_t product = (lhs * rhs) & mask_for_bits(bits);
-        uint64_t result = (instruction->flags & 1) != 0
-            ? (addend - product)
-            : (addend + product);
-        write_register(cpu, instruction->rd, masked_operand(result, bits));
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIGNED_MULTIPLY_LONG_ADD_SUBTRACT: {
-        int64_t lhs = (int64_t)(int32_t)(uint32_t)read_register(cpu, instruction->rn);
-        int64_t rhs = (int64_t)(int32_t)(uint32_t)read_register(cpu, instruction->rm);
-        uint64_t addend = read_register(cpu, instruction->rt);
-        uint64_t product = (uint64_t)(lhs * rhs);
-        uint64_t result = (instruction->flags & 1) != 0
-            ? (addend - product)
-            : (addend + product);
-        write_register(cpu, instruction->rd, result);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_UNSIGNED_MULTIPLY_LONG_ADD_SUBTRACT: {
-        uint64_t lhs = read_register(cpu, instruction->rn) & UINT64_C(0xffffffff);
-        uint64_t rhs = read_register(cpu, instruction->rm) & UINT64_C(0xffffffff);
-        uint64_t addend = read_register(cpu, instruction->rt);
-        uint64_t product = lhs * rhs;
-        uint64_t result = (instruction->flags & 1) != 0
-            ? (addend - product)
-            : (addend + product);
-        write_register(cpu, instruction->rd, result);
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIGNED_MULTIPLY_HIGH: {
-        int64_t lhs = (int64_t)read_register(cpu, instruction->rn);
-        int64_t rhs = (int64_t)read_register(cpu, instruction->rm);
-        __int128 product = (__int128)lhs * (__int128)rhs;
-        write_register(cpu, instruction->rd, (uint64_t)(product >> 64));
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_UNSIGNED_MULTIPLY_HIGH: {
-        uint64_t lhs = read_register(cpu, instruction->rn);
-        uint64_t rhs = read_register(cpu, instruction->rm);
-        unsigned __int128 product = (unsigned __int128)lhs * (unsigned __int128)rhs;
-        write_register(cpu, instruction->rd, (uint64_t)(product >> 64));
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_BRANCH:
-        if ((instruction->flags & 1) != 0) {
-            cpu->x[30] = pc + 4;
-        }
-        cpu->pc = add_signed_offset(pc, instruction->immediate);
-        return 1;
-    case AVZ_NATIVE_OP_LOAD_STORE_UNSIGNED_IMMEDIATE: {
-        uint64_t address = read_base_register(cpu, instruction->rn) +
-            (uint64_t)instruction->immediate;
-        uint64_t value = 0;
-        if ((instruction->flags & 1u) != 0u) {
-            if (!avz_native_dispatch_memory_read(
-                    read_memory, uses_fast_memory_context, memory_context,
-                    address, instruction->width, &value)) {
-                return 0;
-            }
-            if ((instruction->flags & 2u) != 0u) {
-                value = sign_extend_loaded(value, instruction->bits);
-                if ((instruction->flags & 4u) != 0u) {
-                    value &= UINT64_C(0xffffffff);
-                }
-            }
-            write_register(cpu, instruction->rt, value);
-        } else {
-            value = read_register(cpu, instruction->rt) &
-                mask_for_bits(instruction->bits);
-            if (!avz_native_dispatch_memory_write(
-                    write_memory, uses_fast_memory_context, memory_context,
-                    address, instruction->width, value)) {
-                return 0;
-            }
-            clear_exclusive_reservation(cpu);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_LOAD_ACQUIRE_STORE_RELEASE: {
-        uint64_t address = read_base_register(cpu, instruction->rn);
-        uint64_t value = 0;
-        if ((instruction->flags & 1) != 0) {
-            if (!avz_native_dispatch_memory_read(
-                    read_memory, uses_fast_memory_context, memory_context,
-                    address, instruction->width, &value)) {
-                return 0;
-            }
-            atomic_thread_fence(memory_order_acquire);
-            write_register(cpu, instruction->rt, value);
-        } else {
-            atomic_thread_fence(memory_order_release);
-            if (!avz_native_dispatch_memory_write(
-                    write_memory, uses_fast_memory_context, memory_context,
-                    address, instruction->width,
-                    read_register(cpu, instruction->rt) &
-                        mask_for_bits(instruction->bits))) {
-                return 0;
-            }
-            clear_exclusive_reservation(cpu);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_MOVE_VECTOR_ELEMENT_TO_GENERAL:
-        write_register(
-            cpu,
-            instruction->rd,
-            vector_element_to_general(cpu, instruction)
-        );
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_FP_SCALAR_GENERAL_MOVE:
-        switch (instruction->flags) {
-        case 0:
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){read_register(cpu, instruction->rn) & UINT64_C(0xffffffff), 0};
-            break;
-        case 1:
-            write_register(cpu, instruction->rd, cpu->v[instruction->rn].low & UINT64_C(0xffffffff));
-            break;
-        case 2:
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){read_register(cpu, instruction->rn), 0};
-            break;
-        case 3:
-            write_register(cpu, instruction->rd, cpu->v[instruction->rn].low);
-            break;
-        case 4:
-            cpu->v[instruction->rd].high = read_register(cpu, instruction->rn);
-            break;
-        case 5:
-            write_register(cpu, instruction->rd, cpu->v[instruction->rn].high);
-            break;
-        default:
-            return 0;
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_FP_SCALAR_REGISTER_MOVE:
-        if ((instruction->flags & 1) != 0) {
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){cpu->v[instruction->rn].low, 0};
-        } else {
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){cpu->v[instruction->rn].low & UINT64_C(0xffffffff), 0};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_FP_SCALAR_CONVERT_PRECISION:
-        if ((instruction->flags & 1u) != 0) {
-            union { uint32_t bits; float value; } source = {
-                (uint32_t)cpu->v[instruction->rn].low
-            };
-            union { double value; uint64_t bits; } result = {
-                (double)source.value
-            };
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){result.bits, 0};
-        } else {
-            union { uint64_t bits; double value; } source = {
-                cpu->v[instruction->rn].low
-            };
-            union { float value; uint32_t bits; } result = {
-                (float)source.value
-            };
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){(uint64_t)result.bits, 0};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_SIMD_FP_CONVERT_NARROW_WIDEN: {
-        AVZNativeVectorRegister source = cpu->v[instruction->rn];
-        unsigned use_upper_half = (instruction->flags >> 1) & 1u;
-        if ((instruction->flags & 1u) == 0u) {
-            union { uint64_t bits; double value; } source0 = {source.low};
-            union { uint64_t bits; double value; } source1 = {source.high};
-            union { float value; uint32_t bits; } result0 = {(float)source0.value};
-            union { float value; uint32_t bits; } result1 = {(float)source1.value};
-            uint64_t packed = (uint64_t)result0.bits | ((uint64_t)result1.bits << 32);
-            if (use_upper_half != 0u) {
-                cpu->v[instruction->rd].high = packed;
-            } else {
-                cpu->v[instruction->rd] = (AVZNativeVectorRegister){packed, 0};
-            }
-        } else {
-            uint64_t packed = use_upper_half != 0u ? source.high : source.low;
-            union { uint32_t bits; float value; } source0 = {(uint32_t)packed};
-            union { uint32_t bits; float value; } source1 = {(uint32_t)(packed >> 32)};
-            union { double value; uint64_t bits; } result0 = {(double)source0.value};
-            union { double value; uint64_t bits; } result1 = {(double)source1.value};
-            cpu->v[instruction->rd] =
-                (AVZNativeVectorRegister){result0.bits, result1.bits};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_SCALAR_IMMEDIATE_MOVE: {
-        if ((instruction->flags & 1) != 0) {
-            uint64_t bits = expand_fp_immediate_bits((uint32_t)instruction->immediate, 64);
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){bits, 0};
-        } else {
-            uint64_t bits = expand_fp_immediate_bits((uint32_t)instruction->immediate, 32);
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){bits, 0};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_INTEGER_TO_SCALAR_FP: {
-        int source64 = (instruction->flags & 2) != 0;
-        int destination_double = (instruction->flags & 1) != 0;
-        int is_unsigned = (instruction->flags & 4) != 0;
-        uint64_t source = read_register(cpu, instruction->rn);
-        if (destination_double) {
-            union { double value; uint64_t bits; } converted;
-            if (is_unsigned) {
-                converted.value = source64 ? (double)source : (double)(uint32_t)source;
-            } else {
-                converted.value = source64 ? (double)(int64_t)source : (double)(int32_t)(uint32_t)source;
-            }
-            if (instruction->shift_amount != 0) {
-                converted.value = ldexp(converted.value, -(int)instruction->shift_amount);
-            }
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){converted.bits, 0};
-        } else {
-            union { float value; uint32_t bits; } converted;
-            if (is_unsigned) {
-                converted.value = source64 ? (float)source : (float)(uint32_t)source;
-            } else {
-                converted.value = source64 ? (float)(int64_t)source : (float)(int32_t)(uint32_t)source;
-            }
-            if (instruction->shift_amount != 0) {
-                converted.value = ldexpf(converted.value, -(int)instruction->shift_amount);
-            }
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){(uint64_t)converted.bits, 0};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_SCALAR_ARITHMETIC: {
-        int is_double = (instruction->flags & 4) != 0;
-        uint8_t operation = instruction->flags & 3u;
-        if ((instruction->flags & 8u) != 0u) {
-            unsigned element_bits = is_double ? 64u : 32u;
-            unsigned vector_bits = (instruction->flags & 16u) != 0u ? 128u : 64u;
-            int by_element = (instruction->flags & 32u) != 0u;
-            uint64_t selected_rhs_bits = by_element
-                ? read_vector_element(
-                    cpu,
-                    instruction->rm,
-                    instruction->condition,
-                    element_bits
-                )
-                : 0u;
-            AVZNativeVectorRegister vector_result = {0, 0};
-            for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-                uint64_t lhs_bits = read_vector_element(cpu, instruction->rn, lane, element_bits);
-                uint64_t rhs_bits = by_element
-                    ? selected_rhs_bits
-                    : read_vector_element(cpu, instruction->rm, lane, element_bits);
-                uint64_t result_bits;
-                if (is_double) {
-                    union { uint64_t bits; double value; } lhs = {lhs_bits};
-                    union { uint64_t bits; double value; } rhs = {rhs_bits};
-                    union { double value; uint64_t bits; } value;
-                    value.value = operation == 0u ? lhs.value + rhs.value
-                        : operation == 1u ? lhs.value - rhs.value
-                        : operation == 2u ? lhs.value * rhs.value
-                        : lhs.value / rhs.value;
-                    result_bits = value.bits;
-                } else {
-                    union { uint32_t bits; float value; } lhs = {(uint32_t)lhs_bits};
-                    union { uint32_t bits; float value; } rhs = {(uint32_t)rhs_bits};
-                    union { float value; uint32_t bits; } value;
-                    value.value = operation == 0u ? lhs.value + rhs.value
-                        : operation == 1u ? lhs.value - rhs.value
-                        : operation == 2u ? lhs.value * rhs.value
-                        : lhs.value / rhs.value;
-                    result_bits = value.bits;
-                }
-                write_vector_element(&vector_result, lane, element_bits, result_bits);
-            }
-            cpu->v[instruction->rd] = vector_result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        uint64_t scalar_rhs_bits = (instruction->flags & 32u) != 0u
-            ? read_vector_element(cpu, instruction->rm, instruction->condition,
-                                  is_double ? 64u : 32u)
-            : cpu->v[instruction->rm].low;
-        if (is_double) {
-            union { uint64_t bits; double value; } lhs = {cpu->v[instruction->rn].low};
-            union { uint64_t bits; double value; } rhs = {scalar_rhs_bits};
-            union { double value; uint64_t bits; } result;
-            if (operation == 0) {
-                result.value = lhs.value + rhs.value;
-            } else if (operation == 1) {
-                result.value = lhs.value - rhs.value;
-            } else if (operation == 2) {
-                result.value = lhs.value * rhs.value;
-            } else if (operation == 3) {
-                result.value = lhs.value / rhs.value;
-            } else {
-                return 0;
-            }
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){result.bits, 0};
-        } else {
-            union { uint32_t bits; float value; } lhs = {(uint32_t)cpu->v[instruction->rn].low};
-            union { uint32_t bits; float value; } rhs = {(uint32_t)scalar_rhs_bits};
-            union { float value; uint32_t bits; } result;
-            if (operation == 0) {
-                result.value = lhs.value + rhs.value;
-            } else if (operation == 1) {
-                result.value = lhs.value - rhs.value;
-            } else if (operation == 2) {
-                result.value = lhs.value * rhs.value;
-            } else if (operation == 3) {
-                result.value = lhs.value / rhs.value;
-            } else {
-                return 0;
-            }
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){(uint64_t)result.bits, 0};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_INTEGER_MINMAX: {
-        unsigned element_bits = instruction->bits;
-        unsigned vector_bits = (instruction->flags & 1u) != 0u ? 128u : 64u;
-        int is_unsigned = (instruction->flags & 2u) != 0u;
-        int select_minimum = (instruction->flags & 4u) != 0u;
-        AVZNativeVectorRegister vector_result = {0, 0};
-        for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-            uint64_t lhs = read_vector_element(cpu, instruction->rn, lane, element_bits);
-            uint64_t rhs = read_vector_element(cpu, instruction->rm, lane, element_bits);
-            int select_lhs;
-            if (is_unsigned) {
-                select_lhs = select_minimum ? lhs < rhs : lhs > rhs;
-            } else {
-                int64_t signed_lhs = (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                );
-                int64_t signed_rhs = (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rm, lane, element_bits
-                );
-                select_lhs = select_minimum ? signed_lhs < signed_rhs : signed_lhs > signed_rhs;
-            }
-            write_vector_element(
-                &vector_result, lane, element_bits, select_lhs ? lhs : rhs
-            );
-        }
-        cpu->v[instruction->rd] = vector_result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_SCALAR_MINMAX: {
-        uint8_t operation = instruction->flags & 3u;
-        int is_double = (instruction->flags & 4u) != 0;
-        int numeric = operation < 2u;
-        int minimum = (operation & 1u) != 0;
-        if ((instruction->flags & 8u) != 0u) {
-            unsigned element_bits = is_double ? 64u : 32u;
-            unsigned vector_bits = (instruction->flags & 16u) != 0u ? 128u : 64u;
-            AVZNativeVectorRegister vector_result = {0, 0};
-            for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-                uint64_t lhs_bits = read_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                );
-                uint64_t rhs_bits = read_vector_element(
-                    cpu, instruction->rm, lane, element_bits
-                );
-                uint64_t result_bits;
-                if (is_double) {
-                    union { uint64_t bits; double value; } lhs = {lhs_bits};
-                    union { uint64_t bits; double value; } rhs = {rhs_bits};
-                    union { double value; uint64_t bits; } result;
-                    if (!numeric && (isnan(lhs.value) || isnan(rhs.value))) {
-                        result.value = NAN;
-                    } else {
-                        result.value = minimum
-                            ? fmin(lhs.value, rhs.value)
-                            : fmax(lhs.value, rhs.value);
-                    }
-                    result_bits = result.bits;
-                } else {
-                    union { uint32_t bits; float value; } lhs = {(uint32_t)lhs_bits};
-                    union { uint32_t bits; float value; } rhs = {(uint32_t)rhs_bits};
-                    union { float value; uint32_t bits; } result;
-                    if (!numeric && (isnan(lhs.value) || isnan(rhs.value))) {
-                        result.value = NAN;
-                    } else {
-                        result.value = minimum
-                            ? fminf(lhs.value, rhs.value)
-                            : fmaxf(lhs.value, rhs.value);
-                    }
-                    result_bits = result.bits;
-                }
-                write_vector_element(
-                    &vector_result, lane, element_bits, result_bits
-                );
-            }
-            cpu->v[instruction->rd] = vector_result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        if (is_double) {
-            union { uint64_t bits; double value; } lhs = {cpu->v[instruction->rn].low};
-            union { uint64_t bits; double value; } rhs = {cpu->v[instruction->rm].low};
-            union { double value; uint64_t bits; } result;
-            if (!numeric && (isnan(lhs.value) || isnan(rhs.value))) {
-                result.value = NAN;
-            } else {
-                result.value = minimum ? fmin(lhs.value, rhs.value) : fmax(lhs.value, rhs.value);
-            }
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){result.bits, 0};
-        } else {
-            union { uint32_t bits; float value; } lhs = {(uint32_t)cpu->v[instruction->rn].low};
-            union { uint32_t bits; float value; } rhs = {(uint32_t)cpu->v[instruction->rm].low};
-            union { float value; uint32_t bits; } result;
-            if (!numeric && (isnan(lhs.value) || isnan(rhs.value))) {
-                result.value = NAN;
-            } else {
-                result.value = minimum ? fminf(lhs.value, rhs.value) : fmaxf(lhs.value, rhs.value);
-            }
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){(uint64_t)result.bits, 0};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_SCALAR_NEGATED_MULTIPLY: {
-        int is_double = (instruction->flags & 1u) != 0;
-        if (is_double) {
-            union { uint64_t bits; double value; } lhs = {cpu->v[instruction->rn].low};
-            union { uint64_t bits; double value; } rhs = {cpu->v[instruction->rm].low};
-            union { double value; uint64_t bits; } result = {-(lhs.value * rhs.value)};
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){result.bits, 0};
-        } else {
-            union { uint32_t bits; float value; } lhs = {(uint32_t)cpu->v[instruction->rn].low};
-            union { uint32_t bits; float value; } rhs = {(uint32_t)cpu->v[instruction->rm].low};
-            union { float value; uint32_t bits; } result = {-(lhs.value * rhs.value)};
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){(uint64_t)result.bits, 0};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_SCALAR_FUSED_MULTIPLY_ADD: {
-        int subtract_product = (instruction->flags & 1u) != 0;
-        int negate_result = (instruction->flags & 2u) != 0;
-        int is_double = (instruction->flags & 4u) != 0;
-        if ((instruction->flags & 8u) != 0u) {
-            unsigned element_bits = is_double ? 64u : 32u;
-            unsigned vector_bits = (instruction->flags & 16u) != 0u ? 128u : 64u;
-            int selected_element = (instruction->flags & 32u) != 0u;
-            AVZNativeVectorRegister vector_result = {0, 0};
-#if defined(__aarch64__) && defined(__ARM_NEON)
-            if (is_double) {
-                float64x2_t addend;
-                float64x2_t lhs;
-                float64x2_t rhs;
-                memcpy(&addend, &cpu->v[instruction->rd], sizeof(addend));
-                memcpy(&lhs, &cpu->v[instruction->rn], sizeof(lhs));
-                if (selected_element) {
-                    uint64_t rhs_bits = read_vector_element(
-                        cpu, instruction->rm, instruction->condition, 64u
-                    );
-                    double rhs_scalar;
-                    memcpy(&rhs_scalar, &rhs_bits, sizeof(rhs_scalar));
-                    rhs = vdupq_n_f64(rhs_scalar);
-                } else {
-                    memcpy(&rhs, &cpu->v[instruction->rm], sizeof(rhs));
-                }
-                float64x2_t result = subtract_product
-                    ? vfmsq_f64(addend, lhs, rhs)
-                    : vfmaq_f64(addend, lhs, rhs);
-                memcpy(&vector_result, &result, sizeof(result));
-            } else if (vector_bits == 128u) {
-                float32x4_t addend;
-                float32x4_t lhs;
-                float32x4_t rhs;
-                memcpy(&addend, &cpu->v[instruction->rd], sizeof(addend));
-                memcpy(&lhs, &cpu->v[instruction->rn], sizeof(lhs));
-                if (selected_element) {
-                    uint32_t rhs_bits = (uint32_t)read_vector_element(
-                        cpu, instruction->rm, instruction->condition, 32u
-                    );
-                    float rhs_scalar;
-                    memcpy(&rhs_scalar, &rhs_bits, sizeof(rhs_scalar));
-                    rhs = vdupq_n_f32(rhs_scalar);
-                } else {
-                    memcpy(&rhs, &cpu->v[instruction->rm], sizeof(rhs));
-                }
-                float32x4_t result = subtract_product
-                    ? vfmsq_f32(addend, lhs, rhs)
-                    : vfmaq_f32(addend, lhs, rhs);
-                memcpy(&vector_result, &result, sizeof(result));
-            } else {
-                float32x2_t addend;
-                float32x2_t lhs;
-                float32x2_t rhs;
-                memcpy(&addend, &cpu->v[instruction->rd].low, sizeof(addend));
-                memcpy(&lhs, &cpu->v[instruction->rn].low, sizeof(lhs));
-                if (selected_element) {
-                    uint32_t rhs_bits = (uint32_t)read_vector_element(
-                        cpu, instruction->rm, instruction->condition, 32u
-                    );
-                    float rhs_scalar;
-                    memcpy(&rhs_scalar, &rhs_bits, sizeof(rhs_scalar));
-                    rhs = vdup_n_f32(rhs_scalar);
-                } else {
-                    memcpy(&rhs, &cpu->v[instruction->rm].low, sizeof(rhs));
-                }
-                float32x2_t result = subtract_product
-                    ? vfms_f32(addend, lhs, rhs)
-                    : vfma_f32(addend, lhs, rhs);
-                memcpy(&vector_result.low, &result, sizeof(result));
-            }
-            cpu->v[instruction->rd] = vector_result;
-            cpu->pc = pc + 4;
-            return 1;
-#endif
-            for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-                unsigned source_lane = selected_element ? instruction->condition : lane;
-                uint64_t lhs_bits = read_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                );
-                uint64_t rhs_bits = read_vector_element(
-                    cpu, instruction->rm, source_lane, element_bits
-                );
-                uint64_t addend_bits = read_vector_element(
-                    cpu, instruction->rd, lane, element_bits
-                );
-                uint64_t result_bits;
-                if (is_double) {
-                    union { uint64_t bits; double value; } lhs = {lhs_bits};
-                    union { uint64_t bits; double value; } rhs = {rhs_bits};
-                    union { uint64_t bits; double value; } addend = {addend_bits};
-                    union { double value; uint64_t bits; } value;
-                    value.value = subtract_product
-                        ? fma(-lhs.value, rhs.value, addend.value)
-                        : fma(lhs.value, rhs.value, addend.value);
-                    result_bits = value.bits;
-                } else {
-                    union { uint32_t bits; float value; } lhs = {(uint32_t)lhs_bits};
-                    union { uint32_t bits; float value; } rhs = {(uint32_t)rhs_bits};
-                    union { uint32_t bits; float value; } addend = {(uint32_t)addend_bits};
-                    union { float value; uint32_t bits; } value;
-                    value.value = subtract_product
-                        ? fmaf(-lhs.value, rhs.value, addend.value)
-                        : fmaf(lhs.value, rhs.value, addend.value);
-                    result_bits = value.bits;
-                }
-                write_vector_element(&vector_result, lane, element_bits, result_bits);
-            }
-            cpu->v[instruction->rd] = vector_result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        if (is_double) {
-            union { uint64_t bits; double value; } lhs = {cpu->v[instruction->rn].low};
-            union { uint64_t bits; double value; } rhs = {cpu->v[instruction->rm].low};
-            union { uint64_t bits; double value; } addend = {cpu->v[instruction->rt].low};
-            union { double value; uint64_t bits; } result;
-            result.value = fma(
-                subtract_product ? -lhs.value : lhs.value,
-                rhs.value,
-                addend.value
-            );
-            if (negate_result) {
-                result.value = -result.value;
-            }
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){result.bits, 0};
-        } else {
-            union { uint32_t bits; float value; } lhs = {(uint32_t)cpu->v[instruction->rn].low};
-            union { uint32_t bits; float value; } rhs = {(uint32_t)cpu->v[instruction->rm].low};
-            union { uint32_t bits; float value; } addend = {(uint32_t)cpu->v[instruction->rt].low};
-            union { float value; uint32_t bits; } result;
-            result.value = fmaf(
-                subtract_product ? -lhs.value : lhs.value,
-                rhs.value,
-                addend.value
-            );
-            if (negate_result) {
-                result.value = -result.value;
-            }
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){(uint64_t)result.bits, 0};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_SCALAR_UNARY: {
-        uint8_t operation = instruction->flags & 3u;
-        int is_double = (instruction->flags & 4u) != 0;
-        if ((instruction->flags & 8u) != 0u) {
-            unsigned element_bits = is_double ? 64u : 32u;
-            unsigned vector_bits = (instruction->flags & 16u) != 0u ? 128u : 64u;
-            AVZNativeVectorRegister vector_result = {0, 0};
-#if defined(__aarch64__) && defined(__ARM_NEON)
-            if (is_double) {
-                float64x2_t source;
-                float64x2_t result;
-                memcpy(&source, &cpu->v[instruction->rn], sizeof(source));
-                result = operation == 0u ? vabsq_f64(source)
-                    : operation == 1u ? vnegq_f64(source) : vsqrtq_f64(source);
-                memcpy(&vector_result, &result, sizeof(result));
-            } else if (vector_bits == 128u) {
-                float32x4_t source;
-                float32x4_t result;
-                memcpy(&source, &cpu->v[instruction->rn], sizeof(source));
-                result = operation == 0u ? vabsq_f32(source)
-                    : operation == 1u ? vnegq_f32(source) : vsqrtq_f32(source);
-                memcpy(&vector_result, &result, sizeof(result));
-            } else {
-                float32x2_t source;
-                float32x2_t result;
-                memcpy(&source, &cpu->v[instruction->rn].low, sizeof(source));
-                result = operation == 0u ? vabs_f32(source)
-                    : operation == 1u ? vneg_f32(source) : vsqrt_f32(source);
-                memcpy(&vector_result.low, &result, sizeof(result));
-            }
-            cpu->v[instruction->rd] = vector_result;
-            cpu->pc = pc + 4;
-            return 1;
-#endif
-            for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-                uint64_t source_bits = read_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                );
-                uint64_t result_bits;
-                if (operation == 0u) {
-                    result_bits = source_bits & ~sign_bit_for_bits(element_bits);
-                } else if (operation == 1u) {
-                    result_bits = source_bits ^ sign_bit_for_bits(element_bits);
-                } else if (is_double) {
-                    union { uint64_t bits; double value; } source = {source_bits};
-                    union { double value; uint64_t bits; } result = {sqrt(source.value)};
-                    result_bits = result.bits;
-                } else {
-                    union { uint32_t bits; float value; } source = {(uint32_t)source_bits};
-                    union { float value; uint32_t bits; } result = {sqrtf(source.value)};
-                    result_bits = result.bits;
-                }
-                write_vector_element(&vector_result, lane, element_bits, result_bits);
-            }
-            cpu->v[instruction->rd] = vector_result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        if (is_double) {
-            union { uint64_t bits; double value; } source = {cpu->v[instruction->rn].low};
-            union { double value; uint64_t bits; } result;
-            if (operation == 0) {
-                result.value = fabs(source.value);
-            } else if (operation == 1) {
-                result.value = -source.value;
-            } else if (operation == 2) {
-                result.value = sqrt(source.value);
-            } else {
-                return 0;
-            }
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){result.bits, 0};
-        } else {
-            union { uint32_t bits; float value; } source = {(uint32_t)cpu->v[instruction->rn].low};
-            union { float value; uint32_t bits; } result;
-            if (operation == 0) {
-                result.value = fabsf(source.value);
-            } else if (operation == 1) {
-                result.value = -source.value;
-            } else if (operation == 2) {
-                result.value = sqrtf(source.value);
-            } else {
-                return 0;
-            }
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){(uint64_t)result.bits, 0};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_RECIPROCAL_ESTIMATE: {
-        int reciprocal_square_root = (instruction->flags & 1u) != 0u;
-        int is_double = (instruction->flags & 2u) != 0u;
-        int is_vector = (instruction->flags & 4u) != 0u;
-        int is_q = (instruction->flags & 8u) != 0u;
-        AVZNativeVectorRegister result = {0, 0};
-#if defined(__aarch64__) && defined(__ARM_NEON)
-        if (is_double) {
-            if (is_vector) {
-                float64x2_t source;
-                float64x2_t estimate;
-                memcpy(&source, &cpu->v[instruction->rn], sizeof(source));
-                estimate = reciprocal_square_root
-                    ? vrsqrteq_f64(source)
-                    : vrecpeq_f64(source);
-                memcpy(&result, &estimate, sizeof(result));
-            } else {
-                float64x1_t source;
-                float64x1_t estimate;
-                memcpy(&source, &cpu->v[instruction->rn].low, sizeof(source));
-                estimate = reciprocal_square_root
-                    ? vrsqrte_f64(source)
-                    : vrecpe_f64(source);
-                memcpy(&result.low, &estimate, sizeof(estimate));
-            }
-        } else if (is_vector && is_q) {
-            float32x4_t source;
-            float32x4_t estimate;
-            memcpy(&source, &cpu->v[instruction->rn], sizeof(source));
-            estimate = reciprocal_square_root
-                ? vrsqrteq_f32(source)
-                : vrecpeq_f32(source);
-            memcpy(&result, &estimate, sizeof(result));
-        } else {
-            float32x2_t source;
-            float32x2_t estimate;
-            memcpy(&source, &cpu->v[instruction->rn].low, sizeof(source));
-            estimate = reciprocal_square_root
-                ? vrsqrte_f32(source)
-                : vrecpe_f32(source);
-            memcpy(&result.low, &estimate, sizeof(estimate));
-            if (!is_vector) {
-                result.low &= UINT64_C(0xffffffff);
-            }
-        }
-#else
-        unsigned element_bits = is_double ? 64u : 32u;
-        unsigned lane_count = is_vector ? ((is_q ? 128u : 64u) / element_bits) : 1u;
-        for (unsigned lane = 0; lane < lane_count; lane++) {
-            uint64_t source_bits = read_vector_element(
-                cpu, instruction->rn, lane, element_bits
-            );
-            uint64_t result_bits;
-            if (is_double) {
-                union { uint64_t bits; double value; } source = {source_bits};
-                union { double value; uint64_t bits; } estimate;
-                estimate.value = reciprocal_square_root
-                    ? 1.0 / sqrt(source.value)
-                    : 1.0 / source.value;
-                result_bits = estimate.bits;
-            } else {
-                union { uint32_t bits; float value; } source = {(uint32_t)source_bits};
-                union { float value; uint32_t bits; } estimate;
-                estimate.value = reciprocal_square_root
-                    ? 1.0f / sqrtf(source.value)
-                    : 1.0f / source.value;
-                result_bits = estimate.bits;
-            }
-            write_vector_element(&result, lane, element_bits, result_bits);
-        }
-#endif
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_RECIPROCAL_STEP: {
-        int reciprocal_square_root = (instruction->flags & 1u) != 0u;
-        int is_double = (instruction->flags & 2u) != 0u;
-        int is_vector = (instruction->flags & 4u) != 0u;
-        int is_q = (instruction->flags & 8u) != 0u;
-        AVZNativeVectorRegister result = {0, 0};
-#if defined(__aarch64__) && defined(__ARM_NEON)
-        if (is_double) {
-            if (is_vector) {
-                float64x2_t lhs;
-                float64x2_t rhs;
-                float64x2_t step;
-                memcpy(&lhs, &cpu->v[instruction->rn], sizeof(lhs));
-                memcpy(&rhs, &cpu->v[instruction->rm], sizeof(rhs));
-                step = reciprocal_square_root
-                    ? vrsqrtsq_f64(lhs, rhs)
-                    : vrecpsq_f64(lhs, rhs);
-                memcpy(&result, &step, sizeof(result));
-            } else {
-                float64x1_t lhs;
-                float64x1_t rhs;
-                float64x1_t step;
-                memcpy(&lhs, &cpu->v[instruction->rn].low, sizeof(lhs));
-                memcpy(&rhs, &cpu->v[instruction->rm].low, sizeof(rhs));
-                step = reciprocal_square_root
-                    ? vrsqrts_f64(lhs, rhs)
-                    : vrecps_f64(lhs, rhs);
-                memcpy(&result.low, &step, sizeof(step));
-            }
-        } else if (is_vector && is_q) {
-            float32x4_t lhs;
-            float32x4_t rhs;
-            float32x4_t step;
-            memcpy(&lhs, &cpu->v[instruction->rn], sizeof(lhs));
-            memcpy(&rhs, &cpu->v[instruction->rm], sizeof(rhs));
-            step = reciprocal_square_root
-                ? vrsqrtsq_f32(lhs, rhs)
-                : vrecpsq_f32(lhs, rhs);
-            memcpy(&result, &step, sizeof(result));
-        } else {
-            float32x2_t lhs;
-            float32x2_t rhs;
-            float32x2_t step;
-            memcpy(&lhs, &cpu->v[instruction->rn].low, sizeof(lhs));
-            memcpy(&rhs, &cpu->v[instruction->rm].low, sizeof(rhs));
-            step = reciprocal_square_root
-                ? vrsqrts_f32(lhs, rhs)
-                : vrecps_f32(lhs, rhs);
-            memcpy(&result.low, &step, sizeof(step));
-            if (!is_vector) {
-                result.low &= UINT64_C(0xffffffff);
-            }
-        }
-#else
-        unsigned element_bits = is_double ? 64u : 32u;
-        unsigned lane_count = is_vector ? ((is_q ? 128u : 64u) / element_bits) : 1u;
-        for (unsigned lane = 0; lane < lane_count; lane++) {
-            uint64_t lhs_bits = read_vector_element(cpu, instruction->rn, lane, element_bits);
-            uint64_t rhs_bits = read_vector_element(cpu, instruction->rm, lane, element_bits);
-            uint64_t result_bits;
-            if (is_double) {
-                union { uint64_t bits; double value; } lhs = {lhs_bits};
-                union { uint64_t bits; double value; } rhs = {rhs_bits};
-                union { double value; uint64_t bits; } step;
-                step.value = reciprocal_square_root
-                    ? fma(-lhs.value, rhs.value, 3.0) * 0.5
-                    : fma(-lhs.value, rhs.value, 2.0);
-                result_bits = step.bits;
-            } else {
-                union { uint32_t bits; float value; } lhs = {(uint32_t)lhs_bits};
-                union { uint32_t bits; float value; } rhs = {(uint32_t)rhs_bits};
-                union { float value; uint32_t bits; } step;
-                step.value = reciprocal_square_root
-                    ? fmaf(-lhs.value, rhs.value, 3.0f) * 0.5f
-                    : fmaf(-lhs.value, rhs.value, 2.0f);
-                result_bits = step.bits;
-            }
-            write_vector_element(&result, lane, element_bits, result_bits);
-        }
-#endif
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_SCALAR_ROUND_INTEGRAL: {
-        unsigned rounding_mode = instruction->flags & 7u;
-        int is_double = (instruction->flags & 8u) != 0;
-        if (rounding_mode == 5) {
-            static const unsigned fpcr_rounding_modes[4] = {1, 2, 3, 0};
-            rounding_mode = fpcr_rounding_modes[(cpu->fpcr >> 22) & 3u];
-        }
-        if ((instruction->flags & 16u) != 0u) {
-            unsigned element_bits = is_double ? 64u : 32u;
-            unsigned vector_bits = (instruction->flags & 32u) != 0u ? 128u : 64u;
-            AVZNativeVectorRegister vector_result = {0, 0};
-            for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-                uint64_t source_bits = read_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                );
-                uint64_t result_bits;
-                if (is_double) {
-                    union { uint64_t bits; double value; } source = {source_bits};
-                    union { double value; uint64_t bits; } result;
-                    result.value = isfinite(source.value)
-                        ? round_fp_to_integral(source.value, rounding_mode)
-                        : source.value;
-                    result_bits = result.bits;
-                } else {
-                    union { uint32_t bits; float value; } source = {(uint32_t)source_bits};
-                    union { float value; uint32_t bits; } result;
-                    result.value = isfinite(source.value)
-                        ? (float)round_fp_to_integral((double)source.value, rounding_mode)
-                        : source.value;
-                    result_bits = result.bits;
-                }
-                write_vector_element(&vector_result, lane, element_bits, result_bits);
-            }
-            cpu->v[instruction->rd] = vector_result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        if (is_double) {
-            union { uint64_t bits; double value; } source = {cpu->v[instruction->rn].low};
-            if (!isfinite(source.value)) {
-                cpu->v[instruction->rd] = (AVZNativeVectorRegister){source.bits, 0};
-            } else {
-                union { double value; uint64_t bits; } result = {
-                    round_fp_to_integral(source.value, rounding_mode)
-                };
-                cpu->v[instruction->rd] = (AVZNativeVectorRegister){result.bits, 0};
-            }
-        } else {
-            union { uint32_t bits; float value; } source = {(uint32_t)cpu->v[instruction->rn].low};
-            if (!isfinite(source.value)) {
-                cpu->v[instruction->rd] = (AVZNativeVectorRegister){(uint64_t)source.bits, 0};
-            } else {
-                union { float value; uint32_t bits; } result = {
-                    (float)round_fp_to_integral((double)source.value, rounding_mode)
-                };
-                cpu->v[instruction->rd] = (AVZNativeVectorRegister){(uint64_t)result.bits, 0};
-            }
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_SCALAR_FP_ABSOLUTE_DIFFERENCE: {
-        int is_double = (instruction->flags & 1u) != 0;
-        unsigned element_bits = is_double ? 64u : 32u;
-        unsigned lanes = (instruction->flags & 2u) != 0u
-            ? ((instruction->flags & 4u) != 0u ? 128u : 64u) / element_bits : 1u;
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < lanes; lane++) {
-            uint64_t lhs_bits = read_vector_element(cpu, instruction->rn, lane, element_bits);
-            uint64_t rhs_bits = read_vector_element(cpu, instruction->rm, lane, element_bits);
-            uint64_t result_bits;
-            if (is_double) {
-                union { uint64_t bits; double value; } lhs = {lhs_bits};
-                union { uint64_t bits; double value; } rhs = {rhs_bits};
-                union { double value; uint64_t bits; } value = {fabs(lhs.value - rhs.value)};
-                result_bits = value.bits;
-            } else {
-                union { uint32_t bits; float value; } lhs = {(uint32_t)lhs_bits};
-                union { uint32_t bits; float value; } rhs = {(uint32_t)rhs_bits};
-                union { float value; uint32_t bits; } value = {fabsf(lhs.value - rhs.value)};
-                result_bits = value.bits;
-            }
-            write_vector_element(&result, lane, element_bits, result_bits);
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_FP_IMMEDIATE_MOVE:
-        cpu->v[instruction->rd] = duplicate_simd_element(
-            (uint64_t)instruction->immediate,
-            instruction->bits,
-            (instruction->flags & 1u) != 0
-        );
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_FP_SCALAR_CONDITIONAL_SELECT: {
-        int is_double = (instruction->flags & 1) != 0;
-        AVZNativeVectorRegister source = condition_holds(instruction->condition, cpu->pstate)
-            ? cpu->v[instruction->rn]
-            : cpu->v[instruction->rm];
-        cpu->v[instruction->rd] = is_double
-            ? (AVZNativeVectorRegister){source.low, 0}
-            : (AVZNativeVectorRegister){source.low & UINT64_C(0xffffffff), 0};
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_SCALAR_CONDITIONAL_COMPARE: {
-        uint64_t flags;
-        if (condition_holds(instruction->condition, cpu->pstate)) {
-            if ((instruction->flags & 1u) != 0) {
-                union { uint64_t bits; double value; } lhs = {cpu->v[instruction->rn].low};
-                union { uint64_t bits; double value; } rhs = {cpu->v[instruction->rm].low};
-                flags = fp_compare_nzcv_double(lhs.value, rhs.value);
-            } else {
-                union { uint32_t bits; float value; } lhs = {(uint32_t)cpu->v[instruction->rn].low};
-                union { uint32_t bits; float value; } rhs = {(uint32_t)cpu->v[instruction->rm].low};
-                flags = fp_compare_nzcv_float(lhs.value, rhs.value);
-            }
-        } else {
-            flags = ((uint64_t)instruction->immediate & UINT64_C(0xf)) << 28;
-        }
-        cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | flags;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_SCALAR_COMPARE: {
-        int is_double = (instruction->flags & 1) != 0;
-        int compare_zero = (instruction->flags & 2) != 0;
-        uint64_t flags;
-        if (is_double) {
-            union { uint64_t bits; double value; } lhs = {cpu->v[instruction->rn].low};
-            union { uint64_t bits; double value; } rhs = {compare_zero ? 0 : cpu->v[instruction->rm].low};
-            flags = fp_compare_nzcv_double(lhs.value, rhs.value);
-        } else {
-            union { uint32_t bits; float value; } lhs = {(uint32_t)cpu->v[instruction->rn].low};
-            union { uint32_t bits; float value; } rhs = {compare_zero ? 0 : (uint32_t)cpu->v[instruction->rm].low};
-            flags = fp_compare_nzcv_float(lhs.value, rhs.value);
-        }
-        cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | (flags & UINT64_C(0xf0000000));
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_FP_SCALAR_CONVERT_TO_INTEGER: {
-        int is_double = (instruction->flags & 1) != 0;
-        int is_unsigned = (instruction->flags & 4) != 0;
-        int vector_destination = (instruction->flags & 8) != 0;
-        unsigned bits = instruction->bits == 0 ? 64 : instruction->bits;
-        double value;
-        if (is_double) {
-            union { uint64_t bits; double value; } source = {cpu->v[instruction->rn].low};
-            value = source.value;
-        } else {
-            union { uint32_t bits; float value; } source = {(uint32_t)cpu->v[instruction->rn].low};
-            value = (double)source.value;
-        }
-        if (instruction->shift_amount != 0u) {
-            value = ldexp(value, instruction->shift_amount);
-        }
-        value = round_fp_to_integral(value, (instruction->flags >> 4) & 7u);
-        uint64_t converted = is_unsigned
-            ? unsigned_integer_bits_from_fp(value, bits)
-            : signed_integer_bits_from_fp(value, bits);
-        if (bits == 32) {
-            converted &= UINT64_C(0xffffffff);
-        }
-        if (vector_destination) {
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){converted, 0};
-        } else {
-            write_register(cpu, instruction->rd, converted);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_FP_CONVERT_TO_INTEGER: {
-        int is_double = (instruction->flags & 1u) != 0u;
-        int is_unsigned = (instruction->flags & 2u) != 0u;
-        int is_q = (instruction->flags & 4u) != 0u;
-        unsigned rounding_mode = (instruction->flags >> 3) & 7u;
-        AVZNativeVectorRegister result = {0, 0};
-#if defined(__aarch64__) && defined(__ARM_NEON)
-        if (is_double) {
-            float64x2_t source;
-            memcpy(&source, &cpu->v[instruction->rn], sizeof(source));
-            if (is_unsigned) {
-                uint64x2_t converted;
-                switch (rounding_mode) {
-                case 1: converted = vcvtnq_u64_f64(source); break;
-                case 2: converted = vcvtpq_u64_f64(source); break;
-                case 3: converted = vcvtmq_u64_f64(source); break;
-                case 4: converted = vcvtaq_u64_f64(source); break;
-                default: converted = vcvtq_u64_f64(source); break;
-                }
-                memcpy(&result, &converted, sizeof(result));
-            } else {
-                int64x2_t converted;
-                switch (rounding_mode) {
-                case 1: converted = vcvtnq_s64_f64(source); break;
-                case 2: converted = vcvtpq_s64_f64(source); break;
-                case 3: converted = vcvtmq_s64_f64(source); break;
-                case 4: converted = vcvtaq_s64_f64(source); break;
-                default: converted = vcvtq_s64_f64(source); break;
-                }
-                memcpy(&result, &converted, sizeof(result));
-            }
-        } else if (is_q) {
-            float32x4_t source;
-            memcpy(&source, &cpu->v[instruction->rn], sizeof(source));
-            if (is_unsigned) {
-                uint32x4_t converted;
-                switch (rounding_mode) {
-                case 1: converted = vcvtnq_u32_f32(source); break;
-                case 2: converted = vcvtpq_u32_f32(source); break;
-                case 3: converted = vcvtmq_u32_f32(source); break;
-                case 4: converted = vcvtaq_u32_f32(source); break;
-                default: converted = vcvtq_u32_f32(source); break;
-                }
-                memcpy(&result, &converted, sizeof(result));
-            } else {
-                int32x4_t converted;
-                switch (rounding_mode) {
-                case 1: converted = vcvtnq_s32_f32(source); break;
-                case 2: converted = vcvtpq_s32_f32(source); break;
-                case 3: converted = vcvtmq_s32_f32(source); break;
-                case 4: converted = vcvtaq_s32_f32(source); break;
-                default: converted = vcvtq_s32_f32(source); break;
-                }
-                memcpy(&result, &converted, sizeof(result));
-            }
-        } else {
-            float32x2_t source;
-            memcpy(&source, &cpu->v[instruction->rn].low, sizeof(source));
-            if (is_unsigned) {
-                uint32x2_t converted;
-                switch (rounding_mode) {
-                case 1: converted = vcvtn_u32_f32(source); break;
-                case 2: converted = vcvtp_u32_f32(source); break;
-                case 3: converted = vcvtm_u32_f32(source); break;
-                case 4: converted = vcvta_u32_f32(source); break;
-                default: converted = vcvt_u32_f32(source); break;
-                }
-                memcpy(&result.low, &converted, sizeof(converted));
-            } else {
-                int32x2_t converted;
-                switch (rounding_mode) {
-                case 1: converted = vcvtn_s32_f32(source); break;
-                case 2: converted = vcvtp_s32_f32(source); break;
-                case 3: converted = vcvtm_s32_f32(source); break;
-                case 4: converted = vcvta_s32_f32(source); break;
-                default: converted = vcvt_s32_f32(source); break;
-                }
-                memcpy(&result.low, &converted, sizeof(converted));
-            }
-        }
-#else
-        unsigned element_bits = is_double ? 64u : 32u;
-        unsigned vector_bits = is_q ? 128u : 64u;
-        for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-            uint64_t source_bits = read_vector_element(
-                cpu, instruction->rn, lane, element_bits
-            );
-            double value;
-            if (is_double) {
-                union { uint64_t bits; double value; } source = {source_bits};
-                value = source.value;
-            } else {
-                union { uint32_t bits; float value; } source = {(uint32_t)source_bits};
-                value = (double)source.value;
-            }
-            value = round_fp_to_integral(value, rounding_mode);
-            uint64_t converted = is_unsigned
-                ? unsigned_integer_bits_from_fp(value, element_bits)
-                : signed_integer_bits_from_fp(value, element_bits);
-            write_vector_element(&result, lane, element_bits, converted);
-        }
-#endif
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_SCALAR_SIGNED_INTEGER_TO_FP: {
-        int is_unsigned = (instruction->flags & 2) != 0;
-        if ((instruction->flags & 4u) != 0u) {
-            unsigned element_bits = (instruction->flags & 1u) != 0u ? 64u : 32u;
-            unsigned vector_bits = (instruction->flags & 8u) != 0u ? 128u : 64u;
-            AVZNativeVectorRegister converted_vector = {0, 0};
-            for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-                uint64_t source = read_vector_element(cpu, instruction->rn, lane, element_bits);
-                uint64_t converted_bits;
-                if (element_bits == 64u) {
-                    union { double value; uint64_t bits; } converted;
-                    converted.value = is_unsigned ? (double)source : (double)(int64_t)source;
-                    converted_bits = converted.bits;
-                } else {
-                    union { float value; uint32_t bits; } converted;
-                    converted.value = is_unsigned
-                        ? (float)(uint32_t)source
-                        : (float)(int32_t)(uint32_t)source;
-                    converted_bits = converted.bits;
-                }
-                write_vector_element(&converted_vector, lane, element_bits, converted_bits);
-            }
-            cpu->v[instruction->rd] = converted_vector;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        if ((instruction->flags & 1) != 0) {
-            union { double value; uint64_t bits; } converted;
-            converted.value = is_unsigned
-                ? (double)cpu->v[instruction->rn].low
-                : (double)(int64_t)cpu->v[instruction->rn].low;
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){converted.bits, 0};
-        } else {
-            union { float value; uint32_t bits; } converted;
-            converted.value = is_unsigned
-                ? (float)(uint32_t)cpu->v[instruction->rn].low
-                : (float)(int32_t)(uint32_t)cpu->v[instruction->rn].low;
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){(uint64_t)converted.bits, 0};
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_INSERT_GENERAL_TO_ELEMENT: {
-        AVZNativeVectorRegister vector = cpu->v[instruction->rd];
-        write_vector_element(
-            &vector,
-            instruction->condition,
-            instruction->bits,
-            read_register(cpu, instruction->rn)
-        );
-        cpu->v[instruction->rd] = vector;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_INSERT_VECTOR_ELEMENT: {
-        uint64_t value = read_vector_element(
-            cpu,
-            instruction->rn,
-            instruction->shift_amount,
-            instruction->bits
-        );
-        AVZNativeVectorRegister vector = cpu->v[instruction->rd];
-        write_vector_element(
-            &vector,
-            instruction->condition,
-            instruction->bits,
-            value
-        );
-        cpu->v[instruction->rd] = vector;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_SIGNED_SHIFT_LONG_S_TO_D: {
-        unsigned shift = instruction->shift_amount;
-        unsigned source_lane_base = instruction->condition;
-        unsigned source_bits = instruction->bits != 0 ? instruction->bits : 32u;
-        unsigned destination_bits = source_bits * 2u;
-        unsigned destination_lane_count = 128u / destination_bits;
-        AVZNativeVectorRegister result = {0, 0};
-
-        if (!(source_bits == 8u || source_bits == 16u || source_bits == 32u) ||
-            shift > source_bits) {
-            return 0;
-        }
-
-        for (unsigned lane = 0; lane < destination_lane_count; lane++) {
-            uint64_t source = (instruction->flags & 1u) != 0u
-                ? read_vector_element(
-                    cpu, instruction->rn, source_lane_base + lane, source_bits
-                )
-                : sign_extend_vector_element(
-                    cpu, instruction->rn, source_lane_base + lane, source_bits
-                );
-            uint64_t value = source << shift;
-            write_vector_element(&result, lane, destination_bits, value);
-        }
-
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_TABLE_LOOKUP: {
-        unsigned lane_count = (instruction->flags & 1) != 0 ? 16u : 8u;
-        unsigned table_register_count = instruction->condition;
-        unsigned table_byte_count = table_register_count * 16u;
-        int preserve_destination = (instruction->flags & 2) != 0;
-        AVZNativeVectorRegister result = {0, 0};
-        if (preserve_destination) {
-            result.low = cpu->v[instruction->rd].low;
-            result.high = lane_count == 16u ? cpu->v[instruction->rd].high : 0;
-        }
-
-        for (unsigned lane = 0; lane < lane_count; lane++) {
-            uint64_t index = read_vector_element(cpu, instruction->rm, lane, 8);
-            uint64_t byte = 0;
-            if (index < table_byte_count) {
-                unsigned table_register_offset = (unsigned)(index >> 4);
-                unsigned table_lane = (unsigned)(index & 0xfu);
-                unsigned source_register = (instruction->rn + table_register_offset) & 0x1fu;
-                byte = read_vector_element(cpu, source_register, table_lane, 8);
-            } else if (preserve_destination) {
-                byte = read_vector_element(cpu, instruction->rd, lane, 8);
-            }
-            write_vector_element(&result, lane, 8, byte);
-        }
-
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_EXTRACT_VECTOR: {
-        unsigned byte_count = (instruction->flags & 1u) != 0 ? 16u : 8u;
-        unsigned byte_offset = instruction->shift_amount;
-        AVZNativeVectorRegister first = cpu->v[instruction->rn];
-        AVZNativeVectorRegister second = cpu->v[instruction->rm];
-        AVZNativeVectorRegister result = {0, 0};
-
-        if (byte_count == 8u) {
-            if (byte_offset == 0u) {
-                result.low = first.low;
-            } else {
-                unsigned shift = byte_offset * 8u;
-                result.low = (first.low >> shift) | (second.low << (64u - shift));
-            }
-        } else if (byte_offset == 0u) {
-            result = first;
-        } else if (byte_offset < 8u) {
-            unsigned shift = byte_offset * 8u;
-            result.low = (first.low >> shift) | (first.high << (64u - shift));
-            result.high = (first.high >> shift) | (second.low << (64u - shift));
-        } else if (byte_offset == 8u) {
-            result.low = first.high;
-            result.high = second.low;
-        } else {
-            unsigned shift = (byte_offset - 8u) * 8u;
-            result.low = (first.high >> shift) | (second.low << (64u - shift));
-            result.high = (second.low >> shift) | (second.high << (64u - shift));
-        }
-
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_PERMUTE_TWO_VECTOR: {
-        unsigned element_bits = instruction->bits;
-        unsigned vector_bits = instruction->condition != 0 ? 128u : 64u;
-        unsigned lane_count = vector_bits / element_bits;
-        unsigned half_lane_count = lane_count / 2u;
-        unsigned op = instruction->flags & 7u;
-        unsigned operation = op & 3u;
-        unsigned second_part = (op & 4u) != 0;
-        AVZNativeVectorRegister result = {0, 0};
-
-        if (lane_count < 2u || operation == 0u) {
-            return 0;
-        }
-
-        for (unsigned lane = 0; lane < lane_count; lane++) {
-            unsigned source_register = instruction->rn;
-            unsigned source_lane = 0;
-            switch (operation) {
-            case 1u:
-                if (lane < half_lane_count) {
-                    source_lane = lane * 2u + second_part;
-                } else {
-                    source_register = instruction->rm;
-                    source_lane = (lane - half_lane_count) * 2u + second_part;
-                }
-                break;
-            case 2u:
-                source_register = (lane & 1u) == 0 ? instruction->rn : instruction->rm;
-                source_lane = (lane / 2u) * 2u + second_part;
-                break;
-            case 3u:
-                source_register = (lane & 1u) == 0 ? instruction->rn : instruction->rm;
-                source_lane = (lane / 2u) + (second_part ? half_lane_count : 0u);
-                break;
-            default:
-                return 0;
-            }
-
-            write_vector_element(
-                &result,
-                lane,
-                element_bits,
-                read_vector_element(cpu, source_register, source_lane, element_bits)
-            );
-        }
-
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_ADD_VECTOR: {
-        unsigned element_bits = instruction->bits;
-        if ((instruction->flags & 32u) != 0u) {
-            unsigned vector_bits = (instruction->flags & 1u) != 0u ? 128u : 64u;
-            int is_unsigned = (instruction->flags & 64u) != 0u;
-            uint64_t lane_mask = mask_for_bits(element_bits);
-            AVZNativeVectorRegister result = {0, 0};
-            for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-                int64_t lhs = is_unsigned
-                    ? (int64_t)read_vector_element(cpu, instruction->rn, lane, element_bits)
-                    : (int64_t)sign_extend_vector_element(cpu, instruction->rn, lane, element_bits);
-                int64_t rhs = is_unsigned
-                    ? (int64_t)read_vector_element(cpu, instruction->rm, lane, element_bits)
-                    : (int64_t)sign_extend_vector_element(cpu, instruction->rm, lane, element_bits);
-                /* At most 32-bit operands: their full difference fits int64_t. */
-                uint64_t value = (uint64_t)(lhs >= rhs ? lhs - rhs : rhs - lhs);
-                if ((instruction->flags & 128u) != 0u) {
-                    value += read_vector_element(cpu, instruction->rd, lane, element_bits);
-                }
-                write_vector_element(&result, lane, element_bits, value & lane_mask);
-            }
-            cpu->v[instruction->rd] = result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        if ((instruction->flags & 4u) != 0u) {
-            unsigned destination_bits = element_bits * 2u;
-            unsigned lane_count = 128u / destination_bits;
-            unsigned source_lane_base = (instruction->flags & 1u) != 0u
-                ? 64u / element_bits
-                : 0u;
-            int subtract = (instruction->flags & 2u) != 0u;
-            int is_unsigned = (instruction->flags & 8u) != 0u;
-            int lhs_is_wide = (instruction->flags & 16u) != 0u;
-            uint64_t destination_mask = mask_for_bits(destination_bits);
-            AVZNativeVectorRegister result = {0, 0};
-
-            for (unsigned lane = 0; lane < lane_count; lane++) {
-                uint64_t lhs = lhs_is_wide
-                    ? read_vector_element(cpu, instruction->rn, lane, destination_bits)
-                    : (is_unsigned
-                        ? read_vector_element(
-                            cpu, instruction->rn, source_lane_base + lane, element_bits
-                        )
-                        : sign_extend_vector_element(
-                            cpu, instruction->rn, source_lane_base + lane, element_bits
-                        ));
-                uint64_t rhs = is_unsigned
-                    ? read_vector_element(
-                        cpu, instruction->rm, source_lane_base + lane, element_bits
-                    )
-                    : sign_extend_vector_element(
-                        cpu, instruction->rm, source_lane_base + lane, element_bits
-                    );
-                uint64_t value = subtract ? lhs - rhs : lhs + rhs;
-                write_vector_element(
-                    &result, lane, destination_bits, value & destination_mask
-                );
-            }
-
-            cpu->v[instruction->rd] = result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        unsigned vector_bits = (instruction->flags & 1) != 0 ? 128 : 64;
-        int subtract = (instruction->flags & 2u) != 0;
-        uint64_t lane_mask = mask_for_bits(element_bits);
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-            uint64_t lhs = read_vector_element(cpu, instruction->rn, lane, element_bits);
-            uint64_t rhs = read_vector_element(cpu, instruction->rm, lane, element_bits);
-            uint64_t value = subtract ? lhs - rhs : lhs + rhs;
-            write_vector_element(&result, lane, element_bits, value & lane_mask);
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_UNSIGNED_SHIFT_REGISTER: {
-        unsigned element_bits = instruction->bits;
-        unsigned vector_bits = (instruction->flags & 1u) != 0 ? 128u : 64u;
-        uint64_t lane_mask = mask_for_bits(element_bits);
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-            uint64_t value = read_vector_element(cpu, instruction->rn, lane, element_bits);
-            uint64_t raw_shift = read_vector_element(cpu, instruction->rm, lane, element_bits);
-            int shift = (int)(int8_t)(raw_shift & UINT64_C(0xff));
-            uint64_t shifted = 0;
-            if (shift >= 0) {
-                shifted = (unsigned)shift < element_bits
-                    ? (value << (unsigned)shift) & lane_mask
-                    : 0;
-            } else {
-                unsigned magnitude = (unsigned)(-shift);
-                int negative = (instruction->flags & 2u) != 0u &&
-                    (value & (UINT64_C(1) << (element_bits - 1u))) != 0u;
-                if (magnitude >= element_bits) {
-                    shifted = negative ? lane_mask : 0u;
-                } else {
-                    shifted = value >> magnitude;
-                    if (negative) {
-                        shifted |= lane_mask ^ (lane_mask >> magnitude);
-                    }
-                }
-            }
-            write_vector_element(&result, lane, element_bits, shifted);
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_INTEGER_NEGATE: {
-        unsigned element_bits = instruction->bits;
-        unsigned vector_bits = (instruction->flags & 2u) != 0u
-            ? 64u
-            : ((instruction->flags & 1u) != 0u ? 128u : 64u);
-        uint64_t lane_mask = mask_for_bits(element_bits);
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-            uint64_t source = read_vector_element(cpu, instruction->rn, lane, element_bits);
-            int absolute = (instruction->flags & 4u) != 0u;
-            uint64_t value = absolute && (source >> (element_bits - 1u)) == 0u
-                ? source : (UINT64_C(0) - source) & lane_mask;
-            write_vector_element(&result, lane, element_bits, value);
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_SHIFT_LEFT_IMMEDIATE: {
-        if (!execute_simd_shift_left_immediate_portable(cpu, instruction)) {
-            return 0;
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_MULTIPLY_LONG: {
-#if defined(__aarch64__) && defined(__ARM_NEON)
-        if (execute_simd_multiply_long_neon(cpu, instruction)) {
-            cpu->pc = pc + 4;
-            return 1;
-        }
-#endif
-        if ((instruction->flags & 4u) != 0u) {
-            unsigned element_bits = instruction->bits;
-            unsigned vector_bits = (instruction->flags & 8u) != 0u ? 128u : 64u;
-            unsigned lane_count = vector_bits / element_bits;
-            uint64_t lane_mask = mask_for_bits(element_bits);
-            unsigned operation = (instruction->flags >> 4) & 3u;
-            int by_element = (instruction->flags & 64u) != 0u;
-            uint64_t selected_rhs = by_element
-                ? read_vector_element(
-                    cpu,
-                    instruction->rm,
-                    instruction->condition,
-                    element_bits
-                )
-                : 0u;
-            AVZNativeVectorRegister result = {0, 0};
-            for (unsigned lane = 0; lane < lane_count; lane++) {
-                uint64_t lhs = read_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                );
-                uint64_t rhs = by_element
-                    ? selected_rhs
-                    : read_vector_element(cpu, instruction->rm, lane, element_bits);
-                uint64_t value = (lhs * rhs) & lane_mask;
-                if (operation != 0u) {
-                    uint64_t accumulator = read_vector_element(
-                        cpu, instruction->rd, lane, element_bits
-                    );
-                    value = operation == 1u
-                        ? (accumulator + value) & lane_mask
-                        : (accumulator - value) & lane_mask;
-                }
-                write_vector_element(
-                    &result,
-                    lane,
-                    element_bits,
-                    value
-                );
-            }
-            cpu->v[instruction->rd] = result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-
-        unsigned source_bits = instruction->bits;
-        unsigned destination_bits = source_bits * 2u;
-        unsigned source_lane_base = (instruction->flags & 1u) != 0 ? 64u / source_bits : 0u;
-        unsigned destination_lanes = 128u / destination_bits;
-        int is_unsigned = (instruction->flags & 2u) != 0;
-        int accumulates = (instruction->flags & 8u) != 0;
-        int subtracts = (instruction->flags & 16u) != 0;
-        int by_element = (instruction->flags & 64u) != 0;
-        uint64_t selected_rhs = by_element
-            ? read_vector_element(
-                cpu, instruction->rm, instruction->condition, source_bits
-            )
-            : 0u;
-        uint64_t destination_mask = mask_for_bits(destination_bits);
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < destination_lanes; lane++) {
-            unsigned source_lane = source_lane_base + lane;
-            uint64_t product;
-            if (is_unsigned) {
-                uint64_t lhs = read_vector_element(cpu, instruction->rn, source_lane, source_bits);
-                uint64_t rhs = by_element
-                    ? selected_rhs
-                    : read_vector_element(cpu, instruction->rm, source_lane, source_bits);
-                product = lhs * rhs;
-            } else {
-                int64_t lhs = (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rn, source_lane, source_bits
-                );
-                int64_t rhs = by_element
-                    ? sign_extend_u64(selected_rhs, source_bits)
-                    : (int64_t)sign_extend_vector_element(
-                        cpu, instruction->rm, source_lane, source_bits
-                    );
-                product = (uint64_t)(lhs * rhs);
-            }
-            if (accumulates) {
-                uint64_t accumulator = read_vector_element(
-                    cpu, instruction->rd, lane, destination_bits
-                );
-                product = subtracts
-                    ? (accumulator - product) & destination_mask
-                    : (accumulator + product) & destination_mask;
-            }
-            write_vector_element(&result, lane, destination_bits, product);
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_NARROW_HIGH: {
-        if ((instruction->flags & 64u) != 0u) {
-            unsigned source_bits = instruction->bits;
-            unsigned destination_bits = source_bits / 2u;
-            unsigned lanes = (instruction->flags & 128u) ? 1u : 128u / source_bits;
-            unsigned upper = instruction->flags & 1u;
-            uint64_t maximum = instruction->condition == 1u
-                ? (UINT64_C(1) << (destination_bits - 1u)) - 1u
-                : mask_for_bits(destination_bits);
-            int64_t minimum = instruction->condition == 1u
-                ? -(INT64_C(1) << (destination_bits - 1u)) : 0;
-            AVZNativeVectorRegister result = upper ? cpu->v[instruction->rd]
-                : (AVZNativeVectorRegister){0, 0};
-            for (unsigned lane = 0; lane < lanes; lane++) {
-                uint64_t value;
-                int saturated = 0;
-                if (instruction->condition == 2u) {
-                    value = read_vector_element(cpu, instruction->rn, lane, source_bits);
-                    if ((instruction->flags & 16u) != 0u) {
-                        __uint128_t wide = value;
-                        if ((instruction->flags & 8u) != 0u) {
-                            wide += ((__uint128_t)1) << (instruction->shift_amount - 1u);
-                        }
-                        value = (uint64_t)(wide >> instruction->shift_amount);
-                    }
-                    if (value > maximum) {
-                        value = maximum;
-                        saturated = 1;
-                    }
-                } else {
-                    int64_t source = (int64_t)sign_extend_vector_element(
-                        cpu, instruction->rn, lane, source_bits);
-                    if ((instruction->flags & 16u) != 0u) {
-                        __int128 wide = source;
-                        if ((instruction->flags & 8u) != 0u) {
-                            wide += ((__int128)1) << (instruction->shift_amount - 1u);
-                        }
-                        source = (int64_t)(wide >> instruction->shift_amount);
-                    }
-                    if (source < minimum) {
-                        source = minimum;
-                        saturated = 1;
-                    } else if (source > (int64_t)maximum) {
-                        source = (int64_t)maximum;
-                        saturated = 1;
-                    }
-                    value = (uint64_t)source;
-                }
-                if (saturated) {
-                    cpu->fpsr |= UINT64_C(1) << 27;
-                }
-                write_vector_element(&result, lane + (upper ? lanes : 0u), destination_bits, value);
-            }
-            cpu->v[instruction->rd] = result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-#if defined(__aarch64__) && defined(__ARM_NEON)
-        if (execute_simd_narrow_high_neon(cpu, instruction)) {
-            cpu->pc = pc + 4;
-            return 1;
-        }
-#endif
-        unsigned source_bits = instruction->bits;
-        unsigned destination_bits = source_bits / 2u;
-        unsigned lane_count = 128u / source_bits;
-        unsigned writes_upper_half = instruction->flags & 1u;
-        if ((instruction->flags & 32u) != 0u) {
-            AVZNativeVectorRegister result = writes_upper_half != 0u
-                ? cpu->v[instruction->rd]
-                : (AVZNativeVectorRegister){0, 0};
-            for (unsigned lane = 0; lane < lane_count; lane++) {
-                write_vector_element(
-                    &result,
-                    lane + (writes_upper_half != 0u ? lane_count : 0u),
-                    destination_bits,
-                    read_vector_element(cpu, instruction->rn, lane, source_bits)
-                );
-            }
-            cpu->v[instruction->rd] = result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        if ((instruction->flags & 8u) != 0) {
-            uint64_t source_mask = mask_for_bits(source_bits);
-            uint64_t rounding = (instruction->flags & 16u) != 0u
-                ? UINT64_C(1) << (instruction->shift_amount - 1u)
-                : 0u;
-            AVZNativeVectorRegister result = writes_upper_half != 0
-                ? cpu->v[instruction->rd]
-                : (AVZNativeVectorRegister){0, 0};
-            for (unsigned lane = 0; lane < lane_count; lane++) {
-                uint64_t value = read_vector_element(cpu, instruction->rn, lane, source_bits);
-                value = ((value + rounding) & source_mask) >> instruction->shift_amount;
-                write_vector_element(
-                    &result,
-                    lane + (writes_upper_half != 0 ? lane_count : 0u),
-                    destination_bits,
-                    value
-                );
-            }
-            cpu->v[instruction->rd] = result;
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        unsigned rounds = instruction->flags & 2u;
-        unsigned subtracts = instruction->flags & 4u;
-        uint64_t source_mask = mask_for_bits(source_bits);
-        uint64_t rounding = rounds != 0 ? UINT64_C(1) << (destination_bits - 1u) : 0;
-        AVZNativeVectorRegister result = writes_upper_half != 0
-            ? cpu->v[instruction->rd]
-            : (AVZNativeVectorRegister){0, 0};
-
-        for (unsigned lane = 0; lane < lane_count; lane++) {
-            uint64_t lhs = read_vector_element(cpu, instruction->rn, lane, source_bits);
-            uint64_t rhs = read_vector_element(cpu, instruction->rm, lane, source_bits);
-            uint64_t wide_result = subtracts != 0 ? lhs - rhs : lhs + rhs;
-            wide_result = (wide_result + rounding) & source_mask;
-            write_vector_element(
-                &result,
-                lane + (writes_upper_half != 0 ? lane_count : 0u),
-                destination_bits,
-                wide_result >> destination_bits
-            );
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_COMPARE_EQUAL_VECTOR: {
-        unsigned element_bits = instruction->bits;
-        unsigned vector_bits = (instruction->flags & 1) != 0 ? 128 : 64;
-        unsigned comparison = instruction->flags >> 1;
-        uint64_t lane_mask = mask_for_bits(element_bits);
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-            uint64_t lhs = read_vector_element(cpu, instruction->rn, lane, element_bits);
-            uint64_t rhs = read_vector_element(cpu, instruction->rm, lane, element_bits);
-            int matches;
-            switch (comparison) {
-            case 0:
-                matches = lhs == rhs;
-                break;
-            case 1:
-                matches = (lhs & rhs) != 0;
-                break;
-            case 2:
-                matches = lhs > rhs;
-                break;
-            case 3:
-                matches = lhs >= rhs;
-                break;
-            case 4:
-                matches = lhs == 0;
-                break;
-            case 5:
-                matches = (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                ) > 0;
-                break;
-            case 6:
-                matches = (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                ) >= 0;
-                break;
-            case 7:
-                matches = (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                ) < 0;
-                break;
-            case 8:
-                matches = (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                ) <= 0;
-                break;
-            case 9:
-                matches = (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                ) > (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rm, lane, element_bits
-                );
-                break;
-            case 10:
-                matches = (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rn, lane, element_bits
-                ) >= (int64_t)sign_extend_vector_element(
-                    cpu, instruction->rm, lane, element_bits
-                );
-                break;
-            default:
-                return 0;
-            }
-            write_vector_element(&result, lane, element_bits, matches ? lane_mask : 0);
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_FP_COMPARE_VECTOR: {
-        unsigned element_bits = instruction->bits;
-        unsigned vector_bits = (instruction->flags & 1u) != 0u ? 128u : 64u;
-        unsigned comparison = instruction->flags >> 1;
-        uint64_t lane_mask = mask_for_bits(element_bits);
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-            uint64_t lhs_bits =
-                read_vector_element(cpu, instruction->rn, lane, element_bits);
-            uint64_t rhs_bits = comparison >= 5u
-                ? 0u
-                : read_vector_element(cpu, instruction->rm, lane, element_bits);
-            int matches;
-            if (element_bits == 32u) {
-                union { uint32_t bits; float value; } lhs = {(uint32_t)lhs_bits};
-                union { uint32_t bits; float value; } rhs = {(uint32_t)rhs_bits};
-                switch (comparison) {
-                case 0: matches = lhs.value == rhs.value; break;
-                case 1: matches = lhs.value > rhs.value; break;
-                case 2: matches = lhs.value >= rhs.value; break;
-                case 3: matches = fabsf(lhs.value) > fabsf(rhs.value); break;
-                case 4: matches = fabsf(lhs.value) >= fabsf(rhs.value); break;
-                case 5: matches = lhs.value == 0.0f; break;
-                case 6: matches = lhs.value > 0.0f; break;
-                case 7: matches = lhs.value >= 0.0f; break;
-                case 8: matches = lhs.value < 0.0f; break;
-                case 9: matches = lhs.value <= 0.0f; break;
-                default: return 0;
-                }
-            } else {
-                union { uint64_t bits; double value; } lhs = {lhs_bits};
-                union { uint64_t bits; double value; } rhs = {rhs_bits};
-                switch (comparison) {
-                case 0: matches = lhs.value == rhs.value; break;
-                case 1: matches = lhs.value > rhs.value; break;
-                case 2: matches = lhs.value >= rhs.value; break;
-                case 3: matches = fabs(lhs.value) > fabs(rhs.value); break;
-                case 4: matches = fabs(lhs.value) >= fabs(rhs.value); break;
-                case 5: matches = lhs.value == 0.0; break;
-                case 6: matches = lhs.value > 0.0; break;
-                case 7: matches = lhs.value >= 0.0; break;
-                case 8: matches = lhs.value < 0.0; break;
-                case 9: matches = lhs.value <= 0.0; break;
-                default: return 0;
-                }
-            }
-            write_vector_element(
-                &result,
-                lane,
-                element_bits,
-                matches ? lane_mask : 0u
-            );
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_REVERSE_ELEMENTS: {
-        unsigned element_bits = instruction->bits;
-        unsigned container_bits = instruction->shift_amount;
-        unsigned vector_bits = (instruction->flags & 1u) != 0 ? 128u : 64u;
-        unsigned elements_per_container = container_bits / element_bits;
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-            unsigned container_start = (lane / elements_per_container) * elements_per_container;
-            unsigned offset = lane % elements_per_container;
-            unsigned source_lane = container_start + elements_per_container - 1u - offset;
-            write_vector_element(
-                &result,
-                lane,
-                element_bits,
-                read_vector_element(cpu, instruction->rn, source_lane, element_bits)
-            );
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_COUNT_SET_BITS: {
-        unsigned vector_bits = (instruction->flags & 1) != 0 ? 128 : 64;
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < vector_bits / 8u; lane++) {
-            uint8_t byte = (uint8_t)read_vector_element(cpu, instruction->rn, lane, 8);
-            write_vector_element(&result, lane, 8, popcount_u8(byte));
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_COUNT_LEADING_ZEROS: {
-        unsigned element_bits = instruction->bits;
-        unsigned vector_bits = (instruction->flags & 1u) != 0u ? 128u : 64u;
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
-            uint64_t value = read_vector_element(
-                cpu, instruction->rn, lane, element_bits
-            );
-            write_vector_element(
-                &result, lane, element_bits,
-                count_leading_zeros_width(value, element_bits)
-            );
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_BITWISE_NOT:
-        cpu->v[instruction->rd] = (AVZNativeVectorRegister){
-            ~cpu->v[instruction->rn].low,
-            (instruction->flags & 1u) != 0 ? ~cpu->v[instruction->rn].high : 0
-        };
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_SIMD_SATURATING_ADD_SUBTRACT: {
-#if defined(__aarch64__) && defined(__ARM_NEON)
-        if (execute_simd_saturating_add_subtract_neon(cpu, instruction)) {
-            cpu->pc = pc + 4;
-            return 1;
-        }
-#endif
-        if (!execute_simd_saturating_add_subtract_portable(cpu, instruction)) {
-            return 0;
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_SHIFT_RIGHT_IMMEDIATE: {
-#if defined(__aarch64__) && defined(__ARM_NEON)
-        if (execute_simd_shift_right_immediate_neon(cpu, instruction)) {
-            cpu->pc = pc + 4;
-            return 1;
-        }
-#endif
-        if (!execute_simd_shift_right_immediate_portable(cpu, instruction)) {
-            return 0;
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_ORR_VECTOR: {
-        unsigned operation = instruction->flags >> 1;
-        AVZNativeVectorRegister destination = cpu->v[instruction->rd];
-        AVZNativeVectorRegister lhs = cpu->v[instruction->rn];
-        AVZNativeVectorRegister rhs = cpu->v[instruction->rm];
-        AVZNativeVectorRegister result = {0, 0};
-        switch (operation) {
-        case 0:
-            result.low = lhs.low | rhs.low;
-            break;
-        case 1:
-            result.low = lhs.low ^ rhs.low;
-            break;
-        case 2:
-            result.low = (destination.low & lhs.low) | (~destination.low & rhs.low);
-            break;
-        case 3:
-            result.low = (destination.low & ~rhs.low) | (lhs.low & rhs.low);
-            break;
-        case 4:
-            result.low = (destination.low & rhs.low) | (lhs.low & ~rhs.low);
-            break;
-        case 5:
-            result.low = lhs.low & rhs.low;
-            break;
-        case 6:
-            result.low = lhs.low & ~rhs.low;
-            break;
-        case 7:
-            result.low = lhs.low | ~rhs.low;
-            break;
-        default:
-            return 0;
-        }
-        if ((instruction->flags & 1u) != 0) {
-            switch (operation) {
-            case 0:
-                result.high = lhs.high | rhs.high;
-                break;
-            case 1:
-                result.high = lhs.high ^ rhs.high;
-                break;
-            case 2:
-                result.high = (destination.high & lhs.high) | (~destination.high & rhs.high);
-                break;
-            case 3:
-                result.high = (destination.high & ~rhs.high) | (lhs.high & rhs.high);
-                break;
-            case 4:
-                result.high = (destination.high & rhs.high) | (lhs.high & ~rhs.high);
-                break;
-            case 5:
-                result.high = lhs.high & rhs.high;
-                break;
-            case 6:
-                result.high = lhs.high & ~rhs.high;
-                break;
-            case 7:
-                result.high = lhs.high | ~rhs.high;
-                break;
-            }
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_UNSIGNED_MAX_PAIRWISE: {
-        unsigned element_bits = instruction->bits;
-        unsigned vector_bits = (instruction->flags & 1u) != 0 ? 128 : 64;
-        unsigned source_lanes = vector_bits / element_bits;
-        unsigned half_lanes = source_lanes / 2u;
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < half_lanes; lane++) {
-            uint64_t lhs0 = read_vector_element(cpu, instruction->rn, lane * 2u, element_bits);
-            uint64_t lhs1 = read_vector_element(cpu, instruction->rn, lane * 2u + 1u, element_bits);
-            uint64_t rhs0 = read_vector_element(cpu, instruction->rm, lane * 2u, element_bits);
-            uint64_t rhs1 = read_vector_element(cpu, instruction->rm, lane * 2u + 1u, element_bits);
-            write_vector_element(&result, lane, element_bits, lhs0 > lhs1 ? lhs0 : lhs1);
-            write_vector_element(&result, half_lanes + lane, element_bits, rhs0 > rhs1 ? rhs0 : rhs1);
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_DUPLICATE_GENERAL:
-        execute_simd_duplicate_general(cpu, instruction);
-        return 1;
-    case AVZ_NATIVE_OP_SIMD_MOVI_ZERO:
-        cpu->v[instruction->rd] = (AVZNativeVectorRegister){0, 0};
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_SIMD_MOVI_BYTE: {
-        uint64_t byte = (uint64_t)instruction->immediate & UINT64_C(0xff);
-        uint64_t repeated = 0;
-        for (unsigned lane = 0; lane < 8; lane++) {
-            repeated |= byte << (lane * 8u);
-        }
-        cpu->v[instruction->rd] = (AVZNativeVectorRegister){
-            repeated,
-            (instruction->flags & 1) != 0 ? repeated : 0
-        };
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_MOVI_WORD_IMMEDIATE: {
-        AVZNativeVectorRegister immediate = duplicate_simd_element(
-            (uint64_t)instruction->immediate,
-            instruction->bits,
-            (instruction->flags & 1) != 0
-        );
-        if ((instruction->flags & 2u) != 0u) {
-            cpu->v[instruction->rd].low |= immediate.low;
-            if ((instruction->flags & 1u) != 0u) {
-                cpu->v[instruction->rd].high |= immediate.high;
-            } else {
-                cpu->v[instruction->rd].high = 0;
-            }
-        } else if ((instruction->flags & 4u) != 0u) {
-            cpu->v[instruction->rd].low &= ~immediate.low;
-            if ((instruction->flags & 1u) != 0u) {
-                cpu->v[instruction->rd].high &= ~immediate.high;
-            } else {
-                cpu->v[instruction->rd].high = 0;
-            }
-        } else {
-            cpu->v[instruction->rd] = immediate;
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_MVNI_IMMEDIATE:
-        cpu->v[instruction->rd] = duplicate_simd_element(
-            (uint64_t)instruction->immediate,
-            instruction->bits,
-            (instruction->flags & 1) != 0
-        );
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_SIMD_MOVI_D_IMMEDIATE:
-        cpu->v[instruction->rd] = (AVZNativeVectorRegister){
-            (uint64_t)instruction->immediate,
-            (instruction->flags & 1) != 0 ? (uint64_t)instruction->immediate : 0
-        };
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_LOAD_STORE_SIGNED_IMMEDIATE: {
-        uint64_t base = read_base_register(cpu, instruction->rn);
-        uint64_t address = add_signed_offset(base, instruction->immediate);
-        uint64_t value = 0;
-        if ((instruction->flags & 1u) != 0u) {
-            if (!avz_native_dispatch_memory_read(
-                    read_memory, uses_fast_memory_context, memory_context,
-                    address, instruction->width, &value)) {
-                return 0;
-            }
-            if ((instruction->flags & 2u) != 0u) {
-                value = sign_extend_loaded(value, instruction->bits);
-                if ((instruction->flags & 4u) != 0u) {
-                    value &= UINT64_C(0xffffffff);
-                }
-            }
-            write_register(cpu, instruction->rt, value);
-        } else {
-            value = read_register(cpu, instruction->rt) &
-                mask_for_bits(instruction->bits);
-            if (!avz_native_dispatch_memory_write(
-                    write_memory, uses_fast_memory_context, memory_context,
-                    address, instruction->width, value)) {
-                return 0;
-            }
-            clear_exclusive_reservation(cpu);
-        }
-        if ((instruction->flags & 8u) != 0u) {
-            write_base_register(
-                cpu,
-                instruction->rn,
-                add_signed_offset(base, instruction->immediate2)
-            );
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_LOAD_STORE_REGISTER_OFFSET: {
-        uint64_t offset = extended_register_value(read_register(cpu, instruction->rm), instruction->condition)
-            << instruction->shift_amount;
-        uint64_t address = read_base_register(cpu, instruction->rn) + offset;
-        uint64_t value = 0;
-        if ((instruction->flags & 1u) != 0u) {
-            if (!avz_native_dispatch_memory_read(
-                    read_memory, uses_fast_memory_context, memory_context,
-                    address, instruction->width, &value)) {
-                return 0;
-            }
-            if ((instruction->flags & 2u) != 0u) {
-                value = sign_extend_loaded(value, instruction->bits);
-                if ((instruction->flags & 4u) != 0u) {
-                    value &= UINT64_C(0xffffffff);
-                }
-            }
-            write_register(cpu, instruction->rt, value);
-        } else {
-            value = read_register(cpu, instruction->rt) &
-                mask_for_bits(instruction->bits);
-            if (!avz_native_dispatch_memory_write(
-                    write_memory, uses_fast_memory_context, memory_context,
-                    address, instruction->width, value)) {
-                return 0;
-            }
-            clear_exclusive_reservation(cpu);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_LOAD_STORE_PAIR: {
-        uint64_t base = read_base_register(cpu, instruction->rn);
-        uint64_t first_address = add_signed_offset(base, instruction->immediate);
-        uint64_t second_address = first_address + instruction->width;
-        if ((instruction->flags & 1) != 0) {
-            uint64_t first = 0;
-            uint64_t second = 0;
-            int used_fast_pair = uses_fast_memory_context &&
-                avz_native_fast_memory_read_pair(
-                    memory_context,
-                    first_address,
-                    instruction->width,
-                    &first,
-                    &second
-                );
-            if (!used_fast_pair &&
-                (can_access_memory == 0 ||
-                 !can_access_memory(
-                     memory_context,
-                     first_address,
-                     instruction->width,
-                     0
-                 ) ||
-                 !can_access_memory(
-                     memory_context,
-                     second_address,
-                     instruction->width,
-                     0
-                 ) ||
-                 read_memory == 0 ||
-                 !read_memory(
-                     memory_context,
-                     first_address,
-                     instruction->width,
-                     &first
-                 ) ||
-                 !read_memory(
-                     memory_context,
-                     second_address,
-                     instruction->width,
-                     &second
-                 ))) {
-                return 0;
-            }
-            if ((instruction->flags & 2) != 0) {
-                first = sign_extend_loaded(first, 32);
-                second = sign_extend_loaded(second, 32);
-            }
-            write_register(cpu, instruction->rt, first);
-            write_register(cpu, instruction->rd, second);
-        } else {
-            uint64_t mask = mask_for_bits(instruction->bits);
-            uint64_t first = read_register(cpu, instruction->rt) & mask;
-            uint64_t second = read_register(cpu, instruction->rd) & mask;
-            int used_fast_pair = uses_fast_memory_context &&
-                avz_native_fast_memory_write_pair(
-                    memory_context,
-                    first_address,
-                    instruction->width,
-                    first,
-                    second
-                );
-            if (!used_fast_pair &&
-                (can_access_memory == 0 ||
-                 !can_access_memory(
-                     memory_context,
-                     first_address,
-                     instruction->width,
-                     1
-                 ) ||
-                 !can_access_memory(
-                     memory_context,
-                     second_address,
-                     instruction->width,
-                     1
-                 ) ||
-                 write_memory == 0 ||
-                 !write_memory(
-                     memory_context,
-                     first_address,
-                     instruction->width,
-                     first
-                 ) ||
-                 !write_memory(
-                     memory_context,
-                     second_address,
-                     instruction->width,
-                     second
-                 ))) {
-                return 0;
-            }
-            clear_exclusive_reservation(cpu);
-        }
-        if ((instruction->flags & 8) != 0) {
-            write_base_register(
-                cpu,
-                instruction->rn,
-                add_signed_offset(base, instruction->immediate2)
-            );
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_LOAD_STORE_EXCLUSIVE: {
-        uint64_t address = read_base_register(cpu, instruction->rn);
-        uint64_t value = 0;
-        if ((instruction->flags & 1) != 0) {
-            if (uses_fast_memory_context) {
-                if (!avz_native_fast_memory_exclusive_read(
-                        memory_context,
-                        address,
-                        instruction->width,
-                        &value,
-                        &cpu->exclusive_generation
-                    )) {
-                    return 0;
-                }
-            } else if (read_memory == 0 ||
-                       !read_memory(memory_context, address, instruction->width, &value)) {
-                return 0;
-            }
-            if ((instruction->flags & 2u) != 0u) {
-                atomic_thread_fence(memory_order_acquire);
-            }
-            write_register(cpu, instruction->rt, value & mask_for_bits(instruction->bits));
-            cpu->exclusive_address = address;
-            cpu->exclusive_size = instruction->width;
-            cpu->exclusive_valid = 1;
-        } else {
-            if ((instruction->flags & 2u) != 0u) {
-                atomic_thread_fence(memory_order_release);
-            }
-            int reservation_matches = cpu->exclusive_valid != 0 &&
-                cpu->exclusive_address == address &&
-                cpu->exclusive_size == instruction->width;
-            if (reservation_matches) {
-                uint64_t store_value = read_register(cpu, instruction->rt) &
-                    mask_for_bits(instruction->bits);
-                if (uses_fast_memory_context) {
-                    int exclusive_result = avz_native_fast_memory_exclusive_write(
-                        memory_context,
-                        address,
-                        instruction->width,
-                        store_value,
-                        cpu->exclusive_generation
-                    );
-                    if (exclusive_result < 0) {
-                        return 0;
-                    }
-                    reservation_matches = exclusive_result;
-                } else if (write_memory == 0 ||
-                           !write_memory(
-                               memory_context,
-                               address,
-                               instruction->width,
-                               store_value
-                           )) {
-                    return 0;
-                }
-            }
-            write_register(cpu, instruction->rd, reservation_matches ? 0 : 1);
-            clear_exclusive_reservation(cpu);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_LOAD_STORE_EXCLUSIVE_PAIR: {
-        uint64_t address = read_base_register(cpu, instruction->rn);
-        uint64_t second_address = address + instruction->width;
-        uint8_t reservation_size = (uint8_t)(instruction->width * 2u);
-        if ((instruction->flags & 1) != 0) {
-            uint64_t first = 0;
-            uint64_t second = 0;
-            if (uses_fast_memory_context) {
-                if (!avz_native_fast_memory_exclusive_read_pair(
-                        memory_context,
-                        address,
-                        instruction->width,
-                        &first,
-                        &second,
-                        &cpu->exclusive_generation
-                    )) {
-                    return 0;
-                }
-            } else if (read_memory == 0 ||
-                       !read_memory(memory_context, address, instruction->width, &first) ||
-                       !read_memory(memory_context, second_address, instruction->width, &second)) {
-                return 0;
-            }
-            if ((instruction->flags & 2u) != 0u) {
-                atomic_thread_fence(memory_order_acquire);
-            }
-            write_register(cpu, instruction->rt, first & mask_for_bits(instruction->bits));
-            write_register(cpu, instruction->rd, second & mask_for_bits(instruction->bits));
-            cpu->exclusive_address = address;
-            cpu->exclusive_size = reservation_size;
-            cpu->exclusive_valid = 1;
-        } else {
-            if ((instruction->flags & 2u) != 0u) {
-                atomic_thread_fence(memory_order_release);
-            }
-            int reservation_matches = cpu->exclusive_valid != 0 &&
-                cpu->exclusive_address == address &&
-                cpu->exclusive_size == reservation_size;
-            if (reservation_matches) {
-                uint64_t mask = mask_for_bits(instruction->bits);
-                uint64_t first_value = read_register(cpu, instruction->rt) & mask;
-                uint64_t second_value = read_register(cpu, instruction->rd) & mask;
-                if (uses_fast_memory_context) {
-                    int exclusive_result =
-                        avz_native_fast_memory_exclusive_write_pair(
-                            memory_context,
-                            address,
-                            instruction->width,
-                            first_value,
-                            second_value,
-                            cpu->exclusive_generation
-                        );
-                    if (exclusive_result < 0) {
-                        return 0;
-                    }
-                    reservation_matches = exclusive_result;
-                } else if (write_memory == 0 ||
-                           !write_memory(
-                               memory_context,
-                               address,
-                               instruction->width,
-                               first_value
-                           ) ||
-                           !write_memory(
-                               memory_context,
-                               second_address,
-                               instruction->width,
-                               second_value
-                           )) {
-                    return 0;
-                }
-            }
-            write_register(cpu, instruction->rm, reservation_matches ? 0 : 1);
-            clear_exclusive_reservation(cpu);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_FP_LOAD_STORE_IMMEDIATE: {
-        uint64_t base = read_base_register(cpu, instruction->rn);
-        uint64_t address = add_signed_offset(base, instruction->immediate);
-        if ((instruction->flags & 1) != 0) {
-            AVZNativeVectorRegister value;
-            if (!read_simd_fp_register_memory(
-                    read_memory, uses_fast_memory_context, memory_context,
-                    address, instruction->width, &value)) {
-                return 0;
-            }
-            cpu->v[instruction->rt] = value;
-        } else if (!write_simd_fp_register_memory(
-            write_memory,
-            uses_fast_memory_context,
-            memory_context,
-            address,
-            instruction->width,
-            cpu->v[instruction->rt]
-        )) {
-            return 0;
-        } else {
-            clear_exclusive_reservation(cpu);
-        }
-        if ((instruction->flags & 8) != 0) {
-            write_base_register(
-                cpu,
-                instruction->rn,
-                add_signed_offset(base, instruction->immediate2)
-            );
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_FP_LOAD_STORE_REGISTER_OFFSET: {
-        uint64_t offset = extended_register_value(
-            read_register(cpu, instruction->rm),
-            instruction->condition
-        ) << instruction->shift_amount;
-        uint64_t address = read_base_register(cpu, instruction->rn) + offset;
-        if ((instruction->flags & 1) != 0) {
-            AVZNativeVectorRegister value;
-            if (!read_simd_fp_register_memory(
-                read_memory,
-                uses_fast_memory_context,
-                memory_context,
-                address,
-                instruction->width,
-                &value
-            )) {
-                return 0;
-            }
-            cpu->v[instruction->rt] = value;
-        } else if (!write_simd_fp_register_memory(
-            write_memory,
-            uses_fast_memory_context,
-            memory_context,
-            address,
-            instruction->width,
-            cpu->v[instruction->rt]
-        )) {
-            return 0;
-        } else {
-            clear_exclusive_reservation(cpu);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_FP_LOAD_STORE_PAIR: {
-        uint64_t base = read_base_register(cpu, instruction->rn);
-        uint64_t first_address = add_signed_offset(base, instruction->immediate);
-        uint64_t second_address = first_address + instruction->width;
-        if ((instruction->flags & 1) != 0) {
-            AVZNativeVectorRegister first;
-            AVZNativeVectorRegister second;
-            if (!read_simd_fp_register_memory(
-                    read_memory, uses_fast_memory_context, memory_context,
-                    first_address, instruction->width, &first) ||
-                !read_simd_fp_register_memory(
-                    read_memory, uses_fast_memory_context, memory_context,
-                    second_address, instruction->width, &second)) {
-                return 0;
-            }
-            cpu->v[instruction->rt] = first;
-            cpu->v[instruction->rd] = second;
-        } else if (!write_simd_fp_register_memory(
-                write_memory,
-                uses_fast_memory_context,
-                memory_context,
-                first_address,
-                instruction->width,
-                cpu->v[instruction->rt]
-            ) ||
-            !write_simd_fp_register_memory(
-                write_memory,
-                uses_fast_memory_context,
-                memory_context,
-                second_address,
-                instruction->width,
-                cpu->v[instruction->rd]
-            )) {
-            return 0;
-        } else {
-            clear_exclusive_reservation(cpu);
-        }
-        if ((instruction->flags & 8) != 0) {
-            write_base_register(
-                cpu,
-                instruction->rn,
-                add_signed_offset(base, instruction->immediate2)
-            );
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_LOAD_STORE_SINGLE_STRUCTURE_LANE:
-        return execute_simd_load_store_single_structure_lane(
-            cpu, instruction, read_memory, write_memory,
-            uses_fast_memory_context, memory_context);
-    case AVZ_NATIVE_OP_SIMD_LOAD_STORE_MULTIPLE_STRUCTURE: {
-        uint64_t base = read_base_register(cpu, instruction->rn);
-        unsigned register_count = instruction->condition;
-        if (register_count < 1 || register_count > 4 ||
-            (instruction->width != 8 && instruction->width != 16)) {
-            return 0;
-        }
-
-        if (try_execute_simd_multiple_structure_bulk(
-                cpu,
-                instruction,
-                read_memory,
-                write_memory,
-                memory_context
-            )) {
-            return 1;
-        }
-
-        if ((instruction->flags & 32u) != 0) {
-            unsigned element_bits = instruction->bits;
-            unsigned element_bytes = element_bits / 8u;
-            unsigned lane_count = (instruction->width * 8u) / element_bits;
-            AVZNativeVectorRegister vectors[4] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
-            size_t transfer_size =
-                (size_t)lane_count * register_count * element_bytes;
-            uint8_t transfer[64];
-            int used_bulk_access = 0;
-            if ((instruction->flags & 1u) != 0 &&
-                uses_fast_memory_context) {
-                used_bulk_access = avz_native_fast_memory_read_bytes(
-                    memory_context,
-                    base,
-                    transfer,
-                    transfer_size
-                );
-            } else if ((instruction->flags & 1u) == 0 &&
-                       uses_fast_memory_context) {
-                for (unsigned structure = 0; structure < register_count; structure++) {
-                    vectors[structure] =
-                        cpu->v[(instruction->rt + structure) & 0x1fu];
-                }
-                if (pack_interleaved_vectors(
-                        vectors,
-                        register_count,
-                        lane_count,
-                        element_bytes,
-                        transfer
-                    )) {
-                    used_bulk_access = avz_native_fast_memory_write_bytes(
-                        memory_context,
-                        base,
-                        transfer,
-                        transfer_size
-                    );
-                }
-            }
-
-            if (used_bulk_access) {
-                if ((instruction->flags & 1u) != 0) {
-                    if (!unpack_interleaved_vectors(
-                            transfer,
-                            register_count,
-                            lane_count,
-                            element_bytes,
-                            vectors
-                        )) {
-                        return 0;
-                    }
-                    for (unsigned structure = 0; structure < register_count; structure++) {
-                        cpu->v[(instruction->rt + structure) & 0x1fu] =
-                            vectors[structure];
-                    }
-                } else {
-                    clear_exclusive_reservation(cpu);
-                }
-                if ((instruction->flags & 8u) != 0) {
-                    uint64_t increment = (instruction->flags & 16u) != 0
-                        ? read_register(cpu, instruction->rm)
-                        : (uint64_t)instruction->width * register_count;
-                    write_base_register(cpu, instruction->rn, base + increment);
-                }
-                cpu->pc = pc + 4;
-                return 1;
-            }
-
-            if ((instruction->flags & 1u) == 0) {
-                for (unsigned structure = 0; structure < register_count; structure++) {
-                    vectors[structure] = cpu->v[(instruction->rt + structure) & 0x1fu];
-                }
-            }
-            for (unsigned lane = 0; lane < lane_count; lane++) {
-                for (unsigned structure = 0; structure < register_count; structure++) {
-                    uint64_t address = base +
-                        ((uint64_t)lane * register_count + structure) * element_bytes;
-                    if ((instruction->flags & 1u) != 0) {
-                        uint64_t value;
-                        if (!avz_native_dispatch_memory_read(
-                                read_memory,
-                                uses_fast_memory_context,
-                                memory_context,
-                                address,
-                                (uint8_t)element_bytes,
-                                &value
-                            )) {
-                            return 0;
-                        }
-                        write_vector_element(&vectors[structure], lane, element_bits, value);
-                    } else {
-                        uint64_t value = read_vector_element(
-                            cpu,
-                            (instruction->rt + structure) & 0x1fu,
-                            lane,
-                            element_bits
-                        );
-                        if (!avz_native_dispatch_memory_write(
-                                write_memory,
-                                uses_fast_memory_context,
-                                memory_context,
-                                address,
-                                (uint8_t)element_bytes,
-                                value
-                            )) {
-                            return 0;
-                        }
-                    }
-                }
-            }
-            if ((instruction->flags & 1u) != 0) {
-                for (unsigned structure = 0; structure < register_count; structure++) {
-                    cpu->v[(instruction->rt + structure) & 0x1fu] = vectors[structure];
-                }
-            } else {
-                clear_exclusive_reservation(cpu);
-            }
-            if ((instruction->flags & 8u) != 0) {
-                uint64_t increment = (instruction->flags & 16u) != 0
-                    ? read_register(cpu, instruction->rm)
-                    : (uint64_t)instruction->width * register_count;
-                write_base_register(cpu, instruction->rn, base + increment);
-            }
-            cpu->pc = pc + 4;
-            return 1;
-        }
-
-        for (unsigned index = 0; index < register_count; index++) {
-            unsigned vector_register = (instruction->rt + index) & 0x1fu;
-            uint64_t address = base + (uint64_t)index * instruction->width;
-            if ((instruction->flags & 1u) != 0) {
-                AVZNativeVectorRegister value;
-                if (!read_simd_fp_register_memory(
-                    read_memory,
-                    uses_fast_memory_context,
-                    memory_context,
-                    address,
-                    instruction->width,
-                    &value
-                )) {
-                    return 0;
-                }
-                cpu->v[vector_register] = value;
-            } else if (!write_simd_fp_register_memory(
-                write_memory,
-                uses_fast_memory_context,
-                memory_context,
-                address,
-                instruction->width,
-                cpu->v[vector_register]
-            )) {
-                return 0;
-            }
-        }
-        if ((instruction->flags & 1u) == 0) {
-            clear_exclusive_reservation(cpu);
-        }
-        if ((instruction->flags & 8u) != 0) {
-            uint64_t increment = (instruction->flags & 16u) != 0
-                ? read_register(cpu, instruction->rm)
-                : (uint64_t)instruction->width * register_count;
-            write_base_register(cpu, instruction->rn, base + increment);
-        }
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_DUPLICATE_VECTOR_ELEMENT:
-        execute_simd_duplicate_vector_element(cpu, instruction);
-        return 1;
-    case AVZ_NATIVE_OP_SIMD_SCALAR_SHIFT_LEFT_IMMEDIATE:
-        cpu->v[instruction->rd] = (AVZNativeVectorRegister){
-            cpu->v[instruction->rn].low << instruction->shift_amount,
-            0
-        };
-        cpu->pc = pc + 4;
-        return 1;
-    case AVZ_NATIVE_OP_SIMD_ADD_ACROSS_VECTOR: {
-        unsigned vector_bits = (instruction->flags & 1u) != 0 ? 128u : 64u;
-        unsigned lane_count = vector_bits / instruction->bits;
-        unsigned widens = instruction->flags & 2u;
-        unsigned is_unsigned = instruction->flags & 4u;
-        unsigned result_bits = widens != 0 ? instruction->bits * 2u : instruction->bits;
-        uint64_t result = 0;
-        if ((instruction->flags & 8u) != 0) {
-            int is_minimum = (instruction->flags & 16u) != 0;
-            result = read_vector_element(cpu, instruction->rn, 0, instruction->bits);
-            for (unsigned lane = 1; lane < lane_count; lane++) {
-                uint64_t element = read_vector_element(cpu, instruction->rn, lane, instruction->bits);
-                if (is_unsigned != 0) {
-                    if ((is_minimum && element < result) || (!is_minimum && element > result)) {
-                        result = element;
-                    }
-                } else {
-                    int64_t signed_result = sign_extend_u64(result, instruction->bits);
-                    int64_t signed_element = sign_extend_u64(element, instruction->bits);
-                    if ((is_minimum && signed_element < signed_result) ||
-                        (!is_minimum && signed_element > signed_result)) {
-                        result = element;
-                    }
-                }
-            }
-        } else {
-            for (unsigned lane = 0; lane < lane_count; lane++) {
-                result += widens != 0 && is_unsigned == 0
-                    ? sign_extend_vector_element(cpu, instruction->rn, lane, instruction->bits)
-                    : read_vector_element(cpu, instruction->rn, lane, instruction->bits);
-            }
-        }
-        cpu->v[instruction->rd] = (AVZNativeVectorRegister){
-            result & mask_for_bits(result_bits),
-            0
-        };
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_PAIRWISE_ADD_LONG: {
-        unsigned source_vector_bits = (instruction->flags & 1u) != 0 ? 128u : 64u;
-        unsigned source_lane_count = source_vector_bits / instruction->bits;
-        unsigned destination_bits = instruction->bits * 2u;
-        int is_unsigned = (instruction->flags & 2u) != 0;
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < source_lane_count / 2u; lane++) {
-            uint64_t sum;
-            if (is_unsigned) {
-                uint64_t first = read_vector_element(cpu, instruction->rn, lane * 2u, instruction->bits);
-                uint64_t second = read_vector_element(cpu, instruction->rn, lane * 2u + 1u, instruction->bits);
-                sum = first + second;
-            } else {
-                int64_t first = (int64_t)sign_extend_vector_element(
-                    cpu,
-                    instruction->rn,
-                    lane * 2u,
-                    instruction->bits
-                );
-                int64_t second = (int64_t)sign_extend_vector_element(
-                    cpu,
-                    instruction->rn,
-                    lane * 2u + 1u,
-                    instruction->bits
-                );
-                sum = (uint64_t)(first + second);
-            }
-            if ((instruction->flags & 4u) != 0u) {
-                sum += read_vector_element(cpu, instruction->rd, lane, destination_bits);
-            }
-            write_vector_element(&result, lane, destination_bits, sum);
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    case AVZ_NATIVE_OP_SIMD_PAIRWISE_ADD: {
-        if ((instruction->flags & 2u) != 0u) {
-            cpu->v[instruction->rd] = (AVZNativeVectorRegister){
-                cpu->v[instruction->rn].low + cpu->v[instruction->rn].high,
-                0
-            };
-            cpu->pc = pc + 4;
-            return 1;
-        }
-        unsigned vector_bits = (instruction->flags & 1u) != 0u ? 128u : 64u;
-        unsigned lane_count = vector_bits / instruction->bits;
-        unsigned result_half = lane_count / 2u;
-        uint64_t element_mask = mask_for_bits(instruction->bits);
-        AVZNativeVectorRegister result = {0, 0};
-        for (unsigned lane = 0; lane < result_half; lane++) {
-            uint64_t lhs = read_vector_element(
-                cpu,
-                instruction->rn,
-                lane * 2u,
-                instruction->bits
-            );
-            uint64_t rhs = read_vector_element(
-                cpu,
-                instruction->rn,
-                lane * 2u + 1u,
-                instruction->bits
-            );
-            write_vector_element(
-                &result,
-                lane,
-                instruction->bits,
-                (lhs + rhs) & element_mask
-            );
-
-            lhs = read_vector_element(
-                cpu,
-                instruction->rm,
-                lane * 2u,
-                instruction->bits
-            );
-            rhs = read_vector_element(
-                cpu,
-                instruction->rm,
-                lane * 2u + 1u,
-                instruction->bits
-            );
-            write_vector_element(
-                &result,
-                result_half + lane,
-                instruction->bits,
-                (lhs + rhs) & element_mask
-            );
-        }
-        cpu->v[instruction->rd] = result;
-        cpu->pc = pc + 4;
-        return 1;
-    }
-    default:
-        return 0;
-    }
+    const AVZNativeInstruction *first = &instructions[0];
+    const AVZNativeInstruction *subtract = &instructions[count - 2];
+    const AVZNativeInstruction *branch = &instructions[count - 1];
+    return first->kind == AVZ_NATIVE_OP_LOAD_STORE_PAIR &&
+        (first->flags & 1) == 0 &&
+        first->width == 8 &&
+        first->rt == first->rd &&
+        first->rt != first->rn &&
+        subtract->kind == AVZ_NATIVE_OP_ADD_SUB_IMMEDIATE &&
+        (subtract->flags & 3) == 3 &&
+        subtract->rd == subtract->rn &&
+        subtract->rd != first->rn &&
+        subtract->bits == 64 &&
+        subtract->immediate > 0 &&
+        branch->kind == AVZ_NATIVE_OP_BCOND &&
+        branch->immediate == -(int64_t)((count - 1) * 4);
 }
 
 static int try_execute_store_pair_fill_loop(
@@ -8995,23 +6363,13 @@ static int try_execute_store_pair_fill_loop(
     uint64_t *executed_steps
 ) {
     if (fill_memory == 0 || executed_steps == 0 || remaining_steps == 0 ||
-        cpu->pc != base_pc || instruction_count < 3) {
+        cpu->pc != base_pc || !is_store_pair_fill_loop_candidate(instructions, instruction_count)) {
         return 0;
     }
 
     const AVZNativeInstruction *subtract = &instructions[instruction_count - 2];
     const AVZNativeInstruction *branch = &instructions[instruction_count - 1];
     uint64_t branch_pc = base_pc + ((uint64_t)instruction_count - 1) * 4;
-    if (branch->kind != AVZ_NATIVE_OP_BCOND ||
-        (uint64_t)((int64_t)branch_pc + branch->immediate) != base_pc ||
-        subtract->kind != AVZ_NATIVE_OP_ADD_SUB_IMMEDIATE ||
-        (subtract->flags & 3) != 3 ||
-        subtract->rd != subtract->rn ||
-        subtract->bits != 64 ||
-        subtract->immediate <= 0) {
-        return 0;
-    }
-
     size_t store_count = instruction_count - 2;
     uint8_t base_register = instructions[0].rn;
     uint8_t fill_register = instructions[0].rt;
@@ -9020,10 +6378,6 @@ static int try_execute_store_pair_fill_loop(
     int64_t range_start = 0;
     int64_t range_end = 0;
     int saw_range = 0;
-
-    if (store_width != 8 || fill_register == base_register || subtract->rd == base_register) {
-        return 0;
-    }
 
     for (size_t index = 0; index < store_count; index++) {
         const AVZNativeInstruction *store = &instructions[index];
@@ -9227,6 +6581,117 @@ static int try_execute_simd_solid_fill_loop(
     return 1;
 }
 
+/* Linux's arm64 memset implementation uses DC ZVA for large zero fills:
+ *
+ *     dc      zva, address
+ *     add     address, address, block_size
+ *     subs    remaining, remaining, block_size
+ *     b.ge    loop
+ *
+ * DC ZVA normally enters the system-instruction callback once per cache
+ * block.  Collapsing the validated loop into the bulk fill callback avoids
+ * that boundary while retaining the architectural register, NZCV and PC
+ * state at either the loop exit or an execution-budget boundary. */
+static int try_execute_dc_zva_fill_loop(
+    const AVZNativeInstruction *instructions,
+    size_t instruction_count,
+    uint64_t base_pc,
+    uint64_t remaining_steps,
+    AVZNativeCPU *cpu,
+    AVZNativeMemoryFillCallback fill_memory,
+    void *memory_context,
+    uint64_t *executed_steps
+) {
+    if (instructions == NULL || cpu == NULL || fill_memory == NULL ||
+        executed_steps == NULL || instruction_count != 4 ||
+        remaining_steps < 4 || cpu->pc != base_pc) {
+        return 0;
+    }
+
+    const AVZNativeInstruction *zero = &instructions[0];
+    const AVZNativeInstruction *advance = &instructions[1];
+    const AVZNativeInstruction *subtract = &instructions[2];
+    const AVZNativeInstruction *branch = &instructions[3];
+    const uint8_t address_register = zero->rt;
+    const uint8_t block_size_register = advance->rm;
+    const uint8_t remaining_register = subtract->rd;
+    const uint64_t branch_pc = base_pc + 12;
+
+    if (zero->kind != AVZ_NATIVE_OP_SYSTEM_INSTRUCTION ||
+        (zero->raw & UINT32_C(0xffffffe0)) != UINT32_C(0xd50b7420) ||
+        address_register >= 31 ||
+        advance->kind != AVZ_NATIVE_OP_ADD_SUB_SHIFTED_REGISTER ||
+        advance->flags != 0 || advance->bits != 64 ||
+        advance->shift_type != 0 || advance->shift_amount != 0 ||
+        advance->rd != address_register || advance->rn != address_register ||
+        subtract->kind != AVZ_NATIVE_OP_ADD_SUB_SHIFTED_REGISTER ||
+        subtract->flags != 3 || subtract->bits != 64 ||
+        subtract->shift_type != 0 || subtract->shift_amount != 0 ||
+        subtract->rd != remaining_register ||
+        subtract->rn != remaining_register ||
+        subtract->rm != block_size_register ||
+        remaining_register >= 31 || block_size_register >= 31 ||
+        address_register == block_size_register ||
+        address_register == remaining_register ||
+        remaining_register == block_size_register ||
+        branch->kind != AVZ_NATIVE_OP_BCOND || branch->condition != 0xa ||
+        (uint64_t)((int64_t)branch_pc + branch->immediate) != base_pc) {
+        return 0;
+    }
+
+    const uint64_t block_size = read_register(cpu, block_size_register);
+    const uint64_t start = read_register(cpu, address_register);
+    if (block_size < 4 || block_size > UINT64_C(131072) ||
+        (block_size & (block_size - 1)) != 0 ||
+        (start & (block_size - 1)) != 0) {
+        return 0;
+    }
+
+    const uint64_t max_iterations = remaining_steps / 4;
+    uint64_t iterations = 0;
+    uint64_t remaining = read_register(cpu, remaining_register);
+    uint64_t final_pstate = cpu->pstate;
+    uint64_t final_pc = base_pc;
+    while (iterations < max_iterations) {
+        uint64_t result_value = 0;
+        const uint64_t flags = add_with_carry_nzcv(
+            remaining,
+            ~block_size,
+            1,
+            64,
+            &result_value
+        );
+        remaining = result_value;
+        final_pstate =
+            (final_pstate & ~UINT64_C(0xf0000000)) |
+            (flags & UINT64_C(0xf0000000));
+        iterations++;
+        if (condition_holds(branch->condition, final_pstate)) {
+            final_pc = base_pc;
+        } else {
+            final_pc = branch_pc + 4;
+            break;
+        }
+    }
+
+    if (iterations == 0 || iterations > UINT64_MAX / block_size) {
+        return 0;
+    }
+    const uint64_t byte_count = iterations * block_size;
+    if (start > UINT64_MAX - byte_count ||
+        !fill_memory(memory_context, start, byte_count, 0, 1)) {
+        return 0;
+    }
+
+    clear_exclusive_reservation(cpu);
+    write_register(cpu, address_register, start + byte_count);
+    write_register(cpu, remaining_register, remaining);
+    cpu->pstate = final_pstate;
+    cpu->pc = final_pc;
+    *executed_steps = iterations * 4;
+    return 1;
+}
+
 typedef struct {
     uint16_t offset;
     uint32_t raw;
@@ -9245,6 +6710,232 @@ static int trace_contains_raw_instruction(
         }
     }
     return 0;
+}
+
+/* This kallsyms-style scan walks a newest-to-oldest
+ * chain of symbol segments, maps a global symbol index into one segment, and
+ * checks the five-bit symbol type before doing the expensive name compare.
+ *
+ * Only those mismatch iterations are batched here.  A type match, terminal
+ * index, invalid segment range, read failure, or an untrained traversal path
+ * leaves the next iteration at the original block entry for ordinary guest
+ * execution. */
+static int try_execute_kernel_segmented_symbol_type_scan_loop(
+    const AVZNativeInstruction *instructions,
+    const uint64_t *instruction_pcs,
+    size_t instruction_count,
+    uint8_t *validated_hint,
+    uint64_t base_pc,
+    uint64_t remaining_steps,
+    AVZNativeCPU *cpu,
+    AVZNativeMemoryReadCallback read_memory,
+    void *memory_context,
+    uint64_t *executed_steps
+) {
+    static const AVZPixmanSourceOverInstruction common_shape[] = {
+        {0x00, UINT32_C(0x110006b5)}, /* add  w21, w21, #1 */
+        {0x04, UINT32_C(0x6b1602bf)}, /* cmp  w21, w22 */
+        {0x08, UINT32_C(0x540004c0)}, /* b.eq scan_done */
+        {0x0c, UINT32_C(0x6b1702bf)}, /* cmp  w21, w23 */
+        {0x10, UINT32_C(0xaa1303e8)}, /* mov  x8, x19 */
+        {0x14, UINT32_C(0x2a1703e9)}, /* mov  w9, w23 */
+        {0x18, UINT32_C(0x540000c2)}, /* b.hs segment_found */
+        {0x30, UINT32_C(0xb940490a)}, /* ldr  w10, [x8, #0x48] */
+        {0x34, UINT32_C(0x4b0902a9)}, /* sub  w9, w21, w9 */
+        {0x38, UINT32_C(0x6b0a013f)}, /* cmp  w9, w10 */
+        {0x3c, UINT32_C(0x54000082)}, /* b.hs invalid_entry */
+        {0x40, UINT32_C(0xf9400508)}, /* ldr  x8, [x8, #8] */
+        {0x44, UINT32_C(0xf8695908)}, /* ldr  x8, [x8, w9, uxtw #3] */
+        {0x48, UINT32_C(0x14000002)}, /* b    type_check */
+        {0x50, UINT32_C(0x39401d09)}, /* ldrb w9, [x8, #7] */
+        {0x54, UINT32_C(0x12001129)}, /* and  w9, w9, #0x1f */
+        {0x58, UINT32_C(0x6b18013f)}, /* cmp  w9, w24 */
+        {0x5c, UINT32_C(0x54fffd21)}  /* b.ne scan_loop */
+    };
+    static const AVZPixmanSourceOverInstruction traversal_shape[] = {
+        {0x1c, UINT32_C(0xaa1303e8)}, /* mov  x8, x19 */
+        {0x20, UINT32_C(0xf9404908)}, /* ldr  x8, [x8, #0x90] */
+        {0x24, UINT32_C(0xb9409909)}, /* ldr  w9, [x8, #0x98] */
+        {0x28, UINT32_C(0x6b0902bf)}, /* cmp  w21, w9 */
+        {0x2c, UINT32_C(0x54ffffa3)}  /* b.lo segment_next */
+    };
+    enum {
+        minimum_steps_per_iteration = 18,
+        maximum_iterations = 16,
+        maximum_segment_links = 16,
+        validated_common_shape = 1,
+        validated_traversal_shape = 2
+    };
+
+    if (instructions == NULL || instruction_pcs == NULL || cpu == NULL ||
+        executed_steps == NULL || cpu->pc != base_pc ||
+        remaining_steps < minimum_steps_per_iteration ||
+        read_memory != avz_native_fast_memory_read ||
+        base_pc > UINT64_MAX - UINT64_C(0xa0)) {
+        return 0;
+    }
+
+    uint8_t shape = validated_hint == NULL ? 0 : *validated_hint;
+    if ((shape & validated_common_shape) == 0) {
+        for (size_t index = 0;
+             index < sizeof(common_shape) / sizeof(common_shape[0]); index++) {
+            if (!trace_contains_raw_instruction(
+                    instructions,
+                    instruction_pcs,
+                    instruction_count,
+                    base_pc + common_shape[index].offset,
+                    common_shape[index].raw)) {
+                return 0;
+            }
+        }
+        shape = validated_common_shape;
+        int has_traversal_shape = 1;
+        for (size_t index = 0;
+             index < sizeof(traversal_shape) / sizeof(traversal_shape[0]); index++) {
+            if (!trace_contains_raw_instruction(
+                    instructions,
+                    instruction_pcs,
+                    instruction_count,
+                    base_pc + traversal_shape[index].offset,
+                    traversal_shape[index].raw)) {
+                has_traversal_shape = 0;
+                break;
+            }
+        }
+        if (has_traversal_shape) {
+            shape |= validated_traversal_shape;
+        }
+        if (validated_hint != NULL) {
+            *validated_hint = shape;
+        }
+    }
+
+    const uint64_t root_segment = read_register(cpu, 19);
+    const uint32_t total_symbols = (uint32_t)read_register(cpu, 22);
+    const uint32_t root_base = (uint32_t)read_register(cpu, 23);
+    const uint32_t requested_type = (uint32_t)read_register(cpu, 24);
+    uint32_t symbol_index = (uint32_t)read_register(cpu, 21);
+    uint64_t total_steps = 0;
+    uint64_t completed = 0;
+    uint64_t final_symbol = 0;
+    uint32_t final_type = 0;
+    uint32_t final_segment_count = 0;
+    uint64_t final_pstate = cpu->pstate;
+
+    while (completed < maximum_iterations &&
+           remaining_steps - total_steps >= minimum_steps_per_iteration) {
+        const uint32_t candidate = symbol_index + UINT32_C(1);
+        /* The equality path exits after three instructions and is deliberately
+         * left to the ordinary engine: this fast path batches mismatches only. */
+        if (candidate == total_symbols) {
+            break;
+        }
+
+        uint64_t segment = root_segment;
+        uint32_t segment_base = root_base;
+        uint64_t segment_links = 0;
+        if (candidate < root_base) {
+            if ((shape & validated_traversal_shape) == 0) {
+                break;
+            }
+            while (candidate < segment_base &&
+                   segment_links < maximum_segment_links) {
+                uint64_t next_segment = 0;
+                uint64_t next_base = 0;
+                if (segment > UINT64_MAX - UINT64_C(0x90) ||
+                    !avz_native_dispatch_memory_read(
+                        read_memory, 1, memory_context,
+                        segment + UINT64_C(0x90), 8, &next_segment) ||
+                    next_segment == 0 ||
+                    next_segment > UINT64_MAX - UINT64_C(0x98) ||
+                    !avz_native_dispatch_memory_read(
+                        read_memory, 1, memory_context,
+                        next_segment + UINT64_C(0x98), 4, &next_base)) {
+                    segment_links = maximum_segment_links;
+                    break;
+                }
+                segment = next_segment;
+                segment_base = (uint32_t)next_base;
+                segment_links++;
+            }
+            if (candidate < segment_base ||
+                segment_links == maximum_segment_links) {
+                break;
+            }
+        }
+
+        uint64_t segment_count_value = 0;
+        if (segment > UINT64_MAX - UINT64_C(0x48) ||
+            !avz_native_dispatch_memory_read(
+                read_memory, 1, memory_context,
+                segment + UINT64_C(0x48), 4, &segment_count_value)) {
+            break;
+        }
+        const uint32_t segment_count = (uint32_t)segment_count_value;
+        const uint32_t segment_offset = candidate - segment_base;
+        if (segment_offset >= segment_count) {
+            break;
+        }
+
+        uint64_t symbol_table = 0;
+        uint64_t symbol = 0;
+        uint64_t type_byte = 0;
+        if (segment > UINT64_MAX - 8 ||
+            !avz_native_dispatch_memory_read(
+                read_memory, 1, memory_context,
+                segment + 8, 8, &symbol_table) ||
+            (uint64_t)segment_offset > (UINT64_MAX - symbol_table) / 8 ||
+            !avz_native_dispatch_memory_read(
+                read_memory, 1, memory_context,
+                symbol_table + (uint64_t)segment_offset * 8, 8, &symbol) ||
+            symbol > UINT64_MAX - 7 ||
+            !avz_native_dispatch_memory_read(
+                read_memory, 1, memory_context,
+                symbol + 7, 1, &type_byte)) {
+            break;
+        }
+        const uint32_t symbol_type = (uint32_t)type_byte & UINT32_C(0x1f);
+        if (symbol_type == requested_type) {
+            break;
+        }
+
+        const uint64_t iteration_steps = candidate >= root_base
+            ? UINT64_C(18)
+            : UINT64_C(19) + segment_links * UINT64_C(4);
+        if (iteration_steps > remaining_steps - total_steps) {
+            break;
+        }
+
+        uint64_t ignored_result = 0;
+        const uint64_t flags = add_with_carry_nzcv(
+            symbol_type,
+            (~(uint64_t)requested_type) & UINT32_MAX,
+            1,
+            32,
+            &ignored_result
+        );
+        final_pstate =
+            (final_pstate & ~UINT64_C(0xf0000000)) |
+            (flags & UINT64_C(0xf0000000));
+        symbol_index = candidate;
+        final_symbol = symbol;
+        final_type = symbol_type;
+        final_segment_count = segment_count;
+        total_steps += iteration_steps;
+        completed++;
+    }
+
+    if (completed == 0) {
+        return 0;
+    }
+    write_register(cpu, 8, final_symbol);
+    write_register(cpu, 9, final_type);
+    write_register(cpu, 10, final_segment_count);
+    write_register(cpu, 21, symbol_index);
+    cpu->pstate = final_pstate;
+    cpu->pc = base_pc;
+    *executed_steps = total_steps;
+    return 1;
 }
 
 static const uint32_t avz_musl_memcmp_body[] = {
@@ -9842,7 +7533,6 @@ static int try_execute_musl_memcpy_64_loop(
         }
     }
     iterations = completed;
-    size_t byte_count = (size_t)iterations * bytes_per_iteration;
 
     uint64_t pipeline[8];
     for (unsigned index = 0; index < 8; index++) {
@@ -10689,8 +8379,127 @@ typedef enum {
     AVZ_NATIVE_SEMANTIC_MUSL_MEMCPY_64,
     AVZ_NATIVE_SEMANTIC_PIXMAN_NEON_COPY,
     AVZ_NATIVE_SEMANTIC_SIMD_SOLID_FILL,
-    AVZ_NATIVE_SEMANTIC_STORE_PAIR_FILL
+    AVZ_NATIVE_SEMANTIC_STORE_PAIR_FILL,
+    AVZ_NATIVE_SEMANTIC_DC_ZVA_FILL,
+    AVZ_NATIVE_SEMANTIC_KERNEL_SEGMENTED_SYMBOL_TYPE_SCAN,
+    AVZ_NATIVE_SEMANTIC_COMPARE_BRANCH,
+    AVZ_NATIVE_SEMANTIC_BYTE_COMPARE,
+    AVZ_NATIVE_SEMANTIC_BYTE_TEST,
+    AVZ_NATIVE_SEMANTIC_RELATIVE_JUMP
 } AVZNativeSemanticCandidate;
+
+/* Recognize short sequences ending at a branch while copying a decoded
+ * block into an immutable trace. The existing per-instruction candidate
+ * byte records the shape. No guest address or memory value is cached. */
+static inline int avz_is_cmp_w_imm(const AVZNativeInstruction *op) {
+    return op->kind == AVZ_NATIVE_OP_ADD_SUB_IMMEDIATE && op->bits == 32 &&
+        op->flags == 3 && op->rd == 31 && op->rn < 31;
+}
+
+static inline int avz_is_register_move(const AVZNativeInstruction *op) {
+    return op->kind == AVZ_NATIVE_OP_LOGICAL_SHIFTED_REGISTER &&
+        op->rn == 31 && op->flags == 1 && !op->shift_amount;
+}
+
+static uint8_t avz_classify_trace_suffix(const AVZNativeInstruction *op, size_t n) {
+    if (n < 2 || n > 5) return AVZ_NATIVE_SEMANTIC_NONE;
+    const AVZNativeInstruction *last = op + n - 1;
+    /* CMP Wn, #imm followed by zero to two MOV aliases and B.cond. */
+    if (last->kind == AVZ_NATIVE_OP_BCOND && n <= 4 && avz_is_cmp_w_imm(op)) {
+        for (size_t i = 1; i + 1 < n; ++i)
+            if (!avz_is_register_move(op + i)) return AVZ_NATIVE_SEMANTIC_NONE;
+        return AVZ_NATIVE_SEMANTIC_COMPARE_BRANCH;
+    }
+    /* Byte load with writeback, followed by CMP + B.cond or an
+     * independent arithmetic destination and a test of the loaded byte. */
+    if (n == 3 && op->kind == AVZ_NATIVE_OP_LOAD_STORE_SIGNED_IMMEDIATE &&
+        op->width == 1 && (op->flags & 9) == 9 && op->rn < 31 && op->rt < 31 &&
+        op->rn != op->rt) {
+        if (last->kind == AVZ_NATIVE_OP_BCOND && op->flags == 9 &&
+            avz_is_cmp_w_imm(op + 1) && op[1].rn == op->rt)
+            return AVZ_NATIVE_SEMANTIC_BYTE_COMPARE;
+        if (last->kind == AVZ_NATIVE_OP_TBZ && last->rt == op->rt &&
+            op[1].kind == AVZ_NATIVE_OP_ADD_SUB_IMMEDIATE && op[1].flags < 2 &&
+            op[1].rd != op->rt && op[1].rd < 31 && op[1].rn < 31)
+            return AVZ_NATIVE_SEMANTIC_BYTE_TEST;
+    }
+    /* ADR, LDRSW [base, index, LSL #2], ADD, optional ADD/SUB, BR.
+     * The table address must not depend on the ADR result because the load
+     * is attempted before the first register write. */
+    if ((n == 4 || n == 5) && op->kind == AVZ_NATIVE_OP_ADR && !op->flags &&
+        op->rd < 31 && last->kind == AVZ_NATIVE_OP_REGISTER_BRANCH &&
+        !last->flags && last->rn == op->rd &&
+        op[1].kind == AVZ_NATIVE_OP_LOAD_STORE_REGISTER_OFFSET &&
+        op[1].width == 4 && op[1].flags == 3 && op[1].condition == 3 &&
+        op[1].shift_amount == 2 && op[1].rn != op->rd && op[1].rm != op->rd &&
+        op[1].rt < 31 && op[1].rt != op->rd &&
+        op[2].kind == AVZ_NATIVE_OP_ADD_SUB_SHIFTED_REGISTER &&
+        !op[2].flags && op[2].bits == 64 && !op[2].shift_amount &&
+        op[2].rn == op->rd && op[2].rm == op[1].rt && op[2].rd == op->rd &&
+        (n == 4 || (op[3].kind == AVZ_NATIVE_OP_ADD_SUB_IMMEDIATE &&
+            op[3].flags < 2 && op[3].rn < 31 && op[3].rd < 31 && op[3].rd != op->rd)))
+        return AVZ_NATIVE_SEMANTIC_RELATIVE_JUMP;
+    return AVZ_NATIVE_SEMANTIC_NONE;
+}
+
+static inline void avz_trace_add_imm(AVZNativeCPU *cpu, const AVZNativeInstruction *op) {
+    uint64_t a = cpu->x[op->rn], b = (uint64_t)op->immediate;
+    uint64_t value = op->flags ? a - b : a + b;
+    cpu->x[op->rd] = op->bits == 32 ? (uint32_t)value : value;
+}
+
+static inline void avz_trace_cmp_w(AVZNativeCPU *cpu, const AVZNativeInstruction *op) {
+    uint64_t ignored;
+    uint64_t flags = add_with_carry_nzcv((uint32_t)cpu->x[op->rn],
+        ~(uint32_t)op->immediate, 1, 32, &ignored);
+    cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | flags;
+}
+
+/* Try only observer-free RAM. Complete every fallible check before modifying
+ * the CPU so that translation misses and faults resume on the exact scalar PC. */
+static inline int avz_execute_trace_suffix(AVZNativeCPU *cpu, uint8_t kind,
+        const AVZNativeInstruction *op, size_t n, AVZNativeMemoryFastPath *ram) {
+    const AVZNativeInstruction *last = op + n - 1;
+    uint64_t value;
+    if (kind == AVZ_NATIVE_SEMANTIC_RELATIVE_JUMP) {
+        uint64_t table = read_base_register(cpu, op[1].rn);
+        uint64_t offset = read_register(cpu, op[1].rm) << 2;
+        if (!avz_native_fast_memory_try_read_hot(ram, table + offset, 4, &value))
+            return 0;
+        uint64_t delta = (uint64_t)(int64_t)(int32_t)value;
+        cpu->x[op[1].rt] = delta;
+        cpu->x[op->rd] = cpu->pc + (uint64_t)op->immediate + delta;
+        if (n == 5) avz_trace_add_imm(cpu, op + 3);
+        cpu->pc = cpu->x[op->rd];
+        return 1;
+    }
+    uint64_t branch_pc = cpu->pc + (n - 1) * 4;
+    if (kind == AVZ_NATIVE_SEMANTIC_COMPARE_BRANCH) {
+        avz_trace_cmp_w(cpu, op);
+        for (size_t i = 1; i + 1 < n; ++i) {
+            uint64_t x = read_register(cpu, op[i].rm);
+            write_register(cpu, op[i].rd, op[i].bits == 32 ? (uint32_t)x : x);
+        }
+    } else {
+        uint64_t base = cpu->x[op->rn];
+        if (!avz_native_fast_memory_try_read_hot(ram, base + (uint64_t)op->immediate, 1, &value))
+            return 0;
+        if (op->flags & 2) value = (uint64_t)(int64_t)(int8_t)value;
+        if (op->flags & 4) value = (uint32_t)value;
+        cpu->x[op->rt] = value;
+        cpu->x[op->rn] = base + (uint64_t)op->immediate2;
+        if (kind == AVZ_NATIVE_SEMANTIC_BYTE_TEST) {
+            avz_trace_add_imm(cpu, op + 1);
+            int take = ((value >> last->shift_amount) & 1) == (last->flags & 1);
+            cpu->pc = branch_pc + (take ? (uint64_t)last->immediate : 4);
+            return 1;
+        }
+        avz_trace_cmp_w(cpu, op + 1);
+    }
+    cpu->pc = branch_pc + (condition_holds(last->condition, cpu->pstate)
+        ? (uint64_t)last->immediate : 4);
+    return 1;
+}
 
 static int avz_native_is_elf_plt_thunk_shape(
     const AVZNativeInstruction *instructions,
@@ -10768,6 +8577,10 @@ uint8_t avz_native_classify_semantic_candidate(
         instruction->raw == UINT32_C(0xb94000a6)) {
         return AVZ_NATIVE_SEMANTIC_MUSL_GNU_HASH_CHAIN;
     }
+    if (has_mapped_trace &&
+        instruction->raw == UINT32_C(0x110006b5)) {
+        return AVZ_NATIVE_SEMANTIC_KERNEL_SEGMENTED_SYMBOL_TYPE_SCAN;
+    }
     if (is_block_start &&
         avz_native_is_musl_memcmp_body_shape(
             block,
@@ -10792,9 +8605,15 @@ uint8_t avz_native_classify_semantic_candidate(
             AVZ_NATIVE_OP_SIMD_LOAD_STORE_MULTIPLE_STRUCTURE) {
         return AVZ_NATIVE_SEMANTIC_SIMD_SOLID_FILL;
     }
-    if (is_block_start && block_instruction_count >= 3 &&
-        instruction->kind == AVZ_NATIVE_OP_LOAD_STORE_PAIR) {
+    if (is_block_start && instruction->kind == AVZ_NATIVE_OP_LOAD_STORE_PAIR &&
+        is_store_pair_fill_loop_candidate(block, block_instruction_count)) {
         return AVZ_NATIVE_SEMANTIC_STORE_PAIR_FILL;
+    }
+    if (is_block_start && block_instruction_count == 4 &&
+        instruction->kind == AVZ_NATIVE_OP_SYSTEM_INSTRUCTION &&
+        (instruction->raw & UINT32_C(0xffffffe0)) ==
+            UINT32_C(0xd50b7420)) {
+        return AVZ_NATIVE_SEMANTIC_DC_ZVA_FILL;
     }
     return AVZ_NATIVE_SEMANTIC_NONE;
 }
@@ -10831,6 +8650,11 @@ static void copy_registers_to_cpu(
     cpu->exclusive_size = exclusive_size;
     cpu->exclusive_valid = exclusive_valid;
     cpu->halted = halted;
+    cpu->atomic_instruction = NULL;
+    cpu->atomic_instruction_context = NULL;
+    cpu->local_el0_registers = 0;
+    cpu->native_fp_environment = 0;
+    cpu->cache_preserving_callbacks = 0;
 }
 
 static void copy_cpu_to_registers(
@@ -10864,7 +8688,7 @@ static void copy_cpu_to_registers(
         *fpcr = cpu->fpcr;
     }
     if (fpsr != 0) {
-        *fpsr = cpu->fpsr;
+        *fpsr = avz_native_cpu_fpsr(cpu);
     }
     if (exclusive_address != 0) {
         *exclusive_address = cpu->exclusive_address;
@@ -11112,7 +8936,109 @@ static inline int avz_native_execution_span_is_current(
         span, code_epoch, shared_epoch);
 }
 
-static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_span(
+/* A plan refers only to the raw guest words from one validated basic block.
+ * Scalar instructions run through the ordinary dispatcher at the original PC. */
+static unsigned avz_ace_execute_step(const ACEPlan *plan, size_t index,
+                                     uint64_t remaining, AVZNativeCPU *cpu) {
+    if (!plan || index >= plan->count || !plan->step_at[index]) return 0;
+    const ACEPlanStep *step = &plan->steps[plan->step_at[index] - 1];
+    if (!step->token || step->length > remaining) return 0;
+    cpu->pc = ace_plan_execute_arch(plan, step, cpu->x, cpu->pc, &cpu->pstate);
+    return step->length;
+}
+
+/* ADD Xd,Xd,#imm ; SUBS Xn,Xn,#1 ; B.NE .-8. The registers must
+ * be independent. Retain the last subtraction's carry and overflow. */
+static int avz_ace_counted_loop_operands(const AVZNativeInstruction *ins, size_t count,
+                                         ace_ir *add, unsigned *counter) {
+    if (count != 3 || ins[2].raw != UINT32_C(0x54ffffc1)) return 0;
+    uint32_t sub = ins[1].raw;
+    *counter = sub & 31;
+    if ((sub & UINT32_C(0xfffffc00)) != UINT32_C(0xf1000400) ||
+        *counter == 31 || ((sub >> 5) & 31) != *counter) return 0;
+    *add = ace_normalize(ins[0].raw);
+    return add->kind == ACE_ADDI && add->width == 64 &&
+           add->rd == add->rn && add->rd != *counter;
+}
+
+static unsigned avz_ace_counted_loop(const AVZNativeInstruction *ins,
+        size_t count, uint64_t remaining, int checkpoint_backedges,
+        AVZNativeCPU *cpu) {
+    ace_ir add;
+    unsigned counter;
+    if (remaining < 3 || !avz_ace_counted_loop_operands(ins, count, &add, &counter)) return 0;
+    uint64_t iterations = remaining / 3;
+    if (iterations > 64) iterations = 64;
+    if (checkpoint_backedges) iterations = 1;
+    uint64_t initial = cpu->x[counter];
+    if (initial && iterations > initial) iterations = initial;
+    cpu->x[add.rd] += iterations * ace_immediate(add);
+    uint64_t flags = add_with_carry_nzcv(initial - (iterations - 1),
+        ~UINT64_C(1), 1, 64, &cpu->x[counter]);
+    cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | flags;
+    if (!cpu->x[counter]) cpu->pc += 12;
+    return (unsigned)(iterations * 3);
+}
+
+typedef struct {
+    const ACEPlan *plan;
+    uint64_t entry_steps, entry_savings;
+    ACEPlanTrial trial;
+    uint64_t entry_pc;
+    size_t count;
+} AVZACETraceCursor;
+
+static inline uint32_t avz_ace_trace_position(const AVZNativeExecutionSpan *, size_t);
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline void avz_ace_finish_trace_block(ACEPlanCache *cache, AVZACETraceCursor *cursor,
+        const AVZNativeACEStatistics *stats, uint64_t steps, uint64_t pc) {
+    if (cursor->trial.begin && steps - cursor->entry_steps == cursor->count) {
+        uint64_t end = ace_clock_ns();
+        if (end > cursor->trial.begin)
+            ace_plan_observe_time(cache, cursor->plan, cursor->trial.arm,
+                end - cursor->trial.begin, pc - cursor->entry_pc, true);
+    }
+    if (!cursor->plan || cursor->trial.arm == 1) return;
+    uint64_t retired = steps - cursor->entry_steps;
+    uint64_t saved = stats->fused_steps - stats->token_dispatches;
+    uint64_t dispatches = retired - (saved - cursor->entry_savings);
+    ace_plan_feedback(cache, cursor->plan,
+        retired > UINT32_MAX ? UINT32_MAX : (unsigned)retired,
+        dispatches > UINT32_MAX ? UINT32_MAX : (unsigned)dispatches);
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline const ACEPlan *avz_ace_enter_trace_block(ACEPlanCache *cache, AVZACETraceCursor *cursor,
+        AVZNativeACEStatistics *stats, const AVZNativeInstruction *instructions,
+        size_t index, size_t count, uint64_t steps, uint64_t pc,
+        const AVZNativeExecutionSpan *span, size_t block) {
+    avz_ace_finish_trace_block(cache, cursor, stats, steps, pc);
+    cursor->plan = ace_plan_sampled_lookup(cache, instructions + index, (unsigned)count,
+        avz_ace_trace_position(span, block), &cursor->trial);
+    cursor->entry_steps = steps;
+    if (cursor->plan)
+        cursor->entry_savings = stats->fused_steps - stats->token_dispatches;
+    if (cursor->trial.begin) {
+        cursor->entry_pc = pc;
+        cursor->count = count;
+    }
+    ++stats->block_visits;
+    stats->planned_blocks += cursor->plan != NULL;
+    return cursor->trial.arm == 1 ? NULL : cursor->plan;
+}
+
+/* Generate the scalar trace and general loops from one set of handlers.
+ * Constants at the scalar call site remove ACE and backedge checks without
+ * changing the publication, fault and budget checks shared by both paths. */
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline AVZNativeBlockResult avz_native_execute_span_loop(
     const AVZNativeInstruction *restrict instructions,
     size_t instruction_count,
     uint64_t base_pc,
@@ -11133,12 +9059,16 @@ static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_spa
     const uint8_t *restrict semantic_candidates,
     const uint64_t *restrict instruction_pcs,
     const uint16_t *restrict block_offsets,
+    size_t first_block,
+    size_t first_index,
     size_t fused_block_count,
     const AVZNativeBlockCache *block_cache,
     uint64_t code_mutation_epoch,
     uint64_t shared_code_mutation_epoch,
     int uses_fast_memory_context,
-    const AVZNativeExecutionSpan *execution_span
+    const AVZNativeExecutionSpan *execution_span, int checkpoint_backedges,
+    const ACEPlan *ace_plan, int loop_candidate, AVZNativeACEStatistics *ace_stats,
+    ACEPlanCache *trace_cache
 ) {
     AVZNativeBlockResult result = {
         .steps = 0,
@@ -11152,6 +9082,9 @@ static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_spa
         return result;
     }
 
+    AVZACETraceCursor trace_cursor = {0};
+    size_t plan_offset = 0;
+    if(checkpoint_backedges&&max_steps>256)max_steps=256;
     const uint64_t *code_epoch_token =
         avz_native_block_cache_code_mutation_epoch_token(block_cache);
     const uint64_t *shared_code_epoch_token =
@@ -11170,8 +9103,9 @@ static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_spa
 #if !defined(AVZ_DISABLE_COMPUTED_GOTO)
     const AVZNativeInstruction *instruction = 0;
     AVZNativeInstruction callback_instruction;
-    uint64_t index64 = 0;
-    size_t boundary_cursor = 1;
+    uint64_t index64 = first_index;
+    uint64_t checkpoint_instruction_pc=cpu.pc;
+    size_t boundary_cursor = first_block + 1;
 
 #define AVZ_THREADED_FINISH(next_status) \
     do { \
@@ -11190,7 +9124,7 @@ static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_spa
 
 #define AVZ_PRESERVE_CALLBACK_INSTRUCTION() \
     do { \
-        if (block_cache != NULL && instruction_pcs == NULL) { \
+        if (block_cache != NULL && !cpu.cache_preserving_callbacks && instruction_pcs == NULL) { \
             callback_instruction = *instruction; \
             instruction = &callback_instruction; \
         } \
@@ -11202,7 +9136,7 @@ callback_step:
     if (instruction_pcs != NULL) index64++;
     /* Callbacks may write code, remap it, or recycle a resident single block.
      * Copied traces do not depend on resident entries while executing. */
-    if (block_cache != NULL &&
+    if (block_cache != NULL && !cpu.cache_preserving_callbacks &&
         (!avz_native_execution_span_is_current(execution_span,
              code_epoch_token, &code_mutation_epoch,
              shared_code_epoch_token, &shared_code_mutation_epoch) ||
@@ -11212,6 +9146,8 @@ callback_step:
     }
 
 dispatch:
+    if(checkpoint_backedges&&result.steps&&cpu.pc<=checkpoint_instruction_pc)AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
+    checkpoint_instruction_pc=cpu.pc;
     if (result.steps >= max_steps) {
         AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_MAX_STEPS);
     }
@@ -11228,7 +9164,7 @@ dispatch:
          * mapped trace at entry and after each terminator instead of loading
          * and comparing the expected PC for every guest instruction.
          */
-        if (index64 == 0) {
+        if (index64 == first_index) {
             if (instruction_pcs[index64] != cpu.pc) {
                 AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
             }
@@ -11246,6 +9182,17 @@ dispatch:
             result.mapped_blocks++;
             boundary_cursor++;
         }
+        /* A semantic loop can resume at the same index after a partial
+         * chunk. Start just one ACE trial for the entire block. */
+        if (trace_cache && (at_block_boundary ||
+            (!result.steps && index64 == block_offsets[first_block]))) {
+            size_t end = block_offsets[boundary_cursor];
+            if (end > instruction_count) end = instruction_count;
+            ace_plan = avz_ace_enter_trace_block(trace_cache, &trace_cursor, ace_stats,
+                instructions, index64, end - index64, result.steps, cpu.pc,
+                execution_span, boundary_cursor - 1);
+            plan_offset = index64;
+        }
     } else {
         if (cpu.pc < base_pc || ((cpu.pc - base_pc) & 3) != 0) {
             AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
@@ -11253,6 +9200,33 @@ dispatch:
         index64 = (cpu.pc - base_pc) >> 2;
         if (index64 >= instruction_count) {
             AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
+        }
+    }
+    if (ace_plan || loop_candidate) {
+        if (!avz_native_execution_span_is_current(execution_span, code_epoch_token,
+                &code_mutation_epoch, shared_code_epoch_token, &shared_code_mutation_epoch))
+            AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
+        unsigned retired = 0;
+        if (loop_candidate && index64 == 0)
+            retired = avz_ace_counted_loop(instructions, instruction_count, max_steps - result.steps,
+                                           checkpoint_backedges, &cpu);
+        if (retired) ace_stats->loop_iterations += retired / 3;
+        else {
+            retired = avz_ace_execute_step(ace_plan, index64 - plan_offset, max_steps - result.steps, &cpu);
+            if (retired) {
+                unsigned step = ace_plan->step_at[index64 - plan_offset] - 1u;
+                ++ace_stats->token_counts[ace_plan->steps[step].token];
+                checkpoint_instruction_pc += 4u * (retired - 1);
+                if (instruction_pcs) index64 += retired;
+            }
+        }
+        if (retired) {
+            ace_stats->token_dispatches++;
+            ace_stats->fused_steps += retired;
+            result.steps += retired;
+            result.fast_path_steps += retired;
+            result.fast_path_hits++;
+            goto dispatch;
         }
     }
     /*
@@ -11295,6 +9269,28 @@ dispatch:
         )
         : semantic_candidates[index64];
     switch ((AVZNativeSemanticCandidate)semantic_candidate) {
+    case AVZ_NATIVE_SEMANTIC_COMPARE_BRANCH:
+    case AVZ_NATIVE_SEMANTIC_BYTE_COMPARE:
+    case AVZ_NATIVE_SEMANTIC_BYTE_TEST:
+    case AVZ_NATIVE_SEMANTIC_RELATIVE_JUMP: {
+        /* Preserve the fast scalar suffix on blocks without a selected plan,
+         * including the planner's timed scalar reference. */
+        if (instruction_pcs && block_offsets && !ace_plan && !checkpoint_backedges &&
+            execution_span && execution_span->superblock && uses_fast_memory_context) {
+            size_t end = block_offsets[boundary_cursor];
+            size_t count = end - index64;
+            if (end <= instruction_count && count <= max_steps - result.steps &&
+                avz_execute_trace_suffix(&cpu, semantic_candidate, instructions + index64,
+                    count, memory_context)) {
+                result.steps += count;
+                result.fast_path_steps += count;
+                result.fast_path_hits++;
+                index64 = end;
+                goto dispatch;
+            }
+        }
+        goto ordinary_instruction_dispatch;
+    }
     case AVZ_NATIVE_SEMANTIC_ELF_PLT_THUNK:
         used_semantic_fast_path =
             try_execute_elf_plt_thunk(
@@ -11464,6 +9460,35 @@ dispatch:
         );
         semantic_fast_path_exits_mapped_block = used_semantic_fast_path;
         break;
+    case AVZ_NATIVE_SEMANTIC_DC_ZVA_FILL:
+        used_semantic_fast_path = try_execute_dc_zva_fill_loop(
+            fast_instructions,
+            fast_instruction_count,
+            fast_base_pc,
+            max_steps - result.steps,
+            &cpu,
+            fill_memory,
+            memory_context,
+            &fast_steps
+        );
+        semantic_fast_path_exits_mapped_block = used_semantic_fast_path;
+        break;
+    case AVZ_NATIVE_SEMANTIC_KERNEL_SEGMENTED_SYMBOL_TYPE_SCAN:
+        used_semantic_fast_path =
+            try_execute_kernel_segmented_symbol_type_scan_loop(
+                instructions,
+                instruction_pcs,
+                instruction_count,
+                semantic_hints == NULL ? NULL : &semantic_hints[index64],
+                cpu.pc,
+                max_steps - result.steps,
+                &cpu,
+                read_memory,
+                memory_context,
+                &fast_steps
+            );
+        semantic_fast_path_exits_mapped_block = used_semantic_fast_path;
+        break;
     case AVZ_NATIVE_SEMANTIC_NONE:
         break;
     }
@@ -11534,6 +9559,7 @@ ordinary_instruction_dispatch:
     case AVZ_NATIVE_OP_LOAD_STORE_REGISTER_OFFSET: goto op_load_store_register_offset;
     case AVZ_NATIVE_OP_LOAD_STORE_PAIR: goto op_load_store_pair;
     case AVZ_NATIVE_OP_LOGICAL_SHIFTED_REGISTER: goto op_logical_shifted_register;
+    case AVZ_NATIVE_OP_EXTRACT_REGISTER: goto op_extract_register;
     case AVZ_NATIVE_OP_LOGICAL_IMMEDIATE: goto op_logical_immediate;
     case AVZ_NATIVE_OP_REGISTER_BRANCH: goto op_register_branch;
     case AVZ_NATIVE_OP_CONDITIONAL_SELECT: goto op_conditional_select;
@@ -11541,6 +9567,7 @@ ordinary_instruction_dispatch:
     case AVZ_NATIVE_OP_DATA_PROCESSING_ONE_SOURCE: goto op_data_processing_one_source;
     case AVZ_NATIVE_OP_DATA_PROCESSING_TWO_SOURCE: goto op_data_processing_two_source;
     case AVZ_NATIVE_OP_LOAD_LITERAL: goto op_load_literal;
+    case AVZ_NATIVE_OP_SIMD_FP_LOAD_LITERAL: goto op_simd_fp_load_literal;
     case AVZ_NATIVE_OP_CONDITIONAL_COMPARE_REGISTER:
     case AVZ_NATIVE_OP_CONDITIONAL_COMPARE_IMMEDIATE: goto op_conditional_compare;
     case AVZ_NATIVE_OP_ADD_SUB_EXTENDED_REGISTER: goto op_add_sub_extended_register;
@@ -11552,9 +9579,11 @@ ordinary_instruction_dispatch:
     case AVZ_NATIVE_OP_UNSIGNED_MULTIPLY_HIGH: goto op_unsigned_multiply_high;
     case AVZ_NATIVE_OP_LOAD_ACQUIRE_STORE_RELEASE: goto op_load_acquire_store_release;
     case AVZ_NATIVE_OP_LOAD_STORE_EXCLUSIVE: goto op_load_store_exclusive;
+    case AVZ_NATIVE_OP_LSE_ATOMIC: goto op_lse_atomic;
     case AVZ_NATIVE_OP_SYSTEM_REGISTER_READ: goto op_system_register_read;
     case AVZ_NATIVE_OP_SYSTEM_REGISTER_WRITE: goto op_system_register_write;
     case AVZ_NATIVE_OP_BARRIER: goto op_barrier;
+    case AVZ_NATIVE_OP_CLEAR_EXCLUSIVE: goto op_clear_exclusive;
     case AVZ_NATIVE_OP_SYSTEM_INSTRUCTION: goto op_system_instruction;
     case AVZ_NATIVE_OP_EXCEPTION_RETURN: goto op_exception_return;
     case AVZ_NATIVE_OP_PSTATE_IMMEDIATE: goto op_pstate_immediate;
@@ -11562,6 +9591,9 @@ ordinary_instruction_dispatch:
     case AVZ_NATIVE_OP_WAIT: goto op_wait;
     case AVZ_NATIVE_OP_SIMD_MOVE_VECTOR_ELEMENT_TO_GENERAL: goto op_simd_move_vector_element_to_general;
     case AVZ_NATIVE_OP_SIMD_MULTIPLY_LONG: goto op_simd_multiply_long;
+    case AVZ_NATIVE_OP_SIMD_SHA256: goto op_simd_sha256;
+    case AVZ_NATIVE_OP_SIMD_HALVING_ADD_SUBTRACT: goto op_simd_halving_add_subtract;
+    case AVZ_NATIVE_OP_SIMD_SATURATING_MULTIPLY_HIGH: goto op_simd_saturating_multiply_high;
     case AVZ_NATIVE_OP_SIMD_NARROW_HIGH: goto op_simd_narrow_high;
     case AVZ_NATIVE_OP_SIMD_BITWISE_NOT: goto op_simd_bitwise_not;
     case AVZ_NATIVE_OP_SIMD_SATURATING_ADD_SUBTRACT: goto op_simd_saturating_add_subtract;
@@ -11574,6 +9606,18 @@ ordinary_instruction_dispatch:
     case AVZ_NATIVE_OP_SIMD_COMPARE_EQUAL_VECTOR: goto op_simd_compare_equal_vector;
     case AVZ_NATIVE_OP_SIMD_COUNT_SET_BITS: goto op_simd_count_set_bits;
     case AVZ_NATIVE_OP_SIMD_COUNT_LEADING_ZEROS: goto op_simd_count_leading_zeros;
+    case AVZ_NATIVE_OP_SIMD_INSERT_GENERAL_TO_ELEMENT: goto op_simd_insert_general_to_element;
+    case AVZ_NATIVE_OP_SIMD_INSERT_VECTOR_ELEMENT: goto op_simd_insert_vector_element;
+    case AVZ_NATIVE_OP_SIMD_TABLE_LOOKUP: goto op_simd_table_lookup;
+    case AVZ_NATIVE_OP_SIMD_EXTRACT_VECTOR: goto op_simd_extract_vector;
+    case AVZ_NATIVE_OP_SIMD_INTEGER_NEGATE: goto op_simd_integer_negate;
+    case AVZ_NATIVE_OP_SIMD_REVERSE_ELEMENTS: goto op_simd_reverse_elements;
+    case AVZ_NATIVE_OP_SIMD_ORR_VECTOR: goto op_simd_orr_vector;
+    case AVZ_NATIVE_OP_SIMD_MOVI_ZERO: goto op_simd_movi_zero;
+    case AVZ_NATIVE_OP_SIMD_MOVI_BYTE: goto op_simd_movi_byte;
+    case AVZ_NATIVE_OP_SIMD_MOVI_WORD_IMMEDIATE: goto op_simd_movi_word_immediate;
+    case AVZ_NATIVE_OP_SIMD_MVNI_IMMEDIATE: goto op_simd_mvni_immediate;
+    case AVZ_NATIVE_OP_SIMD_MOVI_D_IMMEDIATE: goto op_simd_movi_d_immediate;
     default: goto op_generic;
     }
 
@@ -11630,6 +9674,15 @@ op_bcond: {
 }
 
 op_add_sub_immediate: {
+    /* Cached preparation proves ordinary-register, non-flag arithmetic and
+     * precomputes the signed addend. Public/raw decoded instructions retain
+     * width=0 and continue through the general semantics below. */
+    if (block_cache != NULL && (instruction->width & AVZ_PREPARED_ARITHMETIC)) {
+        uint64_t value = cpu.x[instruction->rn] + (uint64_t)instruction->immediate2;
+        cpu.x[instruction->rd] = (instruction->width & 1) ? (uint32_t)value : value;
+        cpu.pc += 4;
+        AVZ_THREADED_STEP();
+    }
     unsigned bits = instruction->bits;
     int subtract = (instruction->flags & 1) != 0;
     int set_flags = (instruction->flags & 2) != 0;
@@ -11693,6 +9746,16 @@ op_move_wide: {
 }
 
 op_add_sub_shifted_register: {
+    /* Plain LSL and non-flag arithmetic need only one narrowing step. */
+    if (instruction->flags < 2 && !instruction->shift_type &&
+        instruction->rn < 31 && instruction->rm < 31 && instruction->rd < 31) {
+        uint64_t a = cpu.x[instruction->rn];
+        uint64_t b = cpu.x[instruction->rm] << instruction->shift_amount;
+        uint64_t out = instruction->flags ? a - b : a + b;
+        cpu.x[instruction->rd] = instruction->bits == 32 ? (uint32_t)out : out;
+        cpu.pc += 4;
+        AVZ_THREADED_STEP();
+    }
     unsigned bits = instruction->bits;
     uint64_t mask = mask_for_bits(bits);
     uint64_t lhs = masked_operand(read_register(&cpu, instruction->rn), bits);
@@ -11877,6 +9940,15 @@ op_data_processing_two_source: {
             bits
         );
         break;
+    case 0x10 ... 0x17: {
+        unsigned byte_count = 1u << (instruction->flags & 3u);
+        uint32_t polynomial = instruction->flags >= 0x14
+            ? UINT32_C(0x82f63b78)
+            : UINT32_C(0xedb88320);
+        value = crc32_update((uint32_t)source, rhs, byte_count, polynomial);
+        bits = 32;
+        break;
+    }
     default:
         result.unsupported_instruction = instruction->raw;
         AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_UNSUPPORTED);
@@ -11894,7 +9966,33 @@ op_load_literal: {
     }
     uint64_t address = add_signed_offset(cpu.pc, instruction->immediate);
     uint64_t value = 0;
-    if (!avz_native_dispatch_memory_read(
+    int memory_dispatch = avz_native_dispatch_memory_read(
+            read_memory,
+            uses_fast_memory_context,
+            memory_context,
+            address,
+            instruction->width,
+            &value
+        );
+    if (memory_dispatch == AVZ_NATIVE_MEMORY_DISPATCH_FAILED) {
+        AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
+    }
+    if (instruction->flags == 2u) {
+        value = sign_extend_loaded(value, 32);
+    }
+    write_register(&cpu, instruction->rt, value);
+    cpu.pc += 4;
+    if (memory_dispatch == AVZ_NATIVE_MEMORY_DISPATCH_HOT_RAM) {
+        AVZ_THREADED_STEP();
+    }
+    goto callback_step;
+}
+
+op_simd_fp_load_literal: {
+    AVZ_PRESERVE_CALLBACK_INSTRUCTION();
+    uint64_t address = add_signed_offset(cpu.pc, instruction->immediate);
+    AVZNativeVectorRegister value;
+    if (!read_simd_fp_register_memory(
             read_memory,
             uses_fast_memory_context,
             memory_context,
@@ -11904,10 +10002,7 @@ op_load_literal: {
         )) {
         AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
     }
-    if (instruction->flags == 2u) {
-        value = sign_extend_loaded(value, 32);
-    }
-    write_register(&cpu, instruction->rt, value);
+    cpu.v[instruction->rt] = value;
     cpu.pc += 4;
     goto callback_step;
 }
@@ -12052,7 +10147,8 @@ op_system_register_read: {
     int use_local_system_registers =
         read_system_register == NULL ||
         read_system_register == avz_native_fast_read_system_register;
-    switch (use_local_system_registers ? key : UINT16_MAX) {
+    switch ((use_local_system_registers || (cpu.local_el0_registers &&
+        avz_native_is_local_el0_register(key))) ? key : UINT16_MAX) {
     case (3u << 14) | (0u << 11) | (4u << 7) | (2u << 3) | 2u:
         value = cpu.pstate & UINT64_C(0xc);
         break;
@@ -12066,7 +10162,7 @@ op_system_register_read: {
         value = cpu.fpcr;
         break;
     case (3u << 14) | (3u << 11) | (4u << 7) | (4u << 3) | 1u:
-        value = cpu.fpsr;
+        value = avz_native_cpu_fpsr(&cpu);
         break;
     default:
         if (read_system_register == NULL ||
@@ -12094,7 +10190,8 @@ op_system_register_write: {
     int use_local_system_registers =
         write_system_register == NULL ||
         write_system_register == avz_native_fast_write_system_register;
-    switch (use_local_system_registers ? key : UINT16_MAX) {
+    switch ((use_local_system_registers || (cpu.local_el0_registers &&
+        avz_native_is_local_el0_register(key))) ? key : UINT16_MAX) {
     case (3u << 14) | (0u << 11) | (4u << 7) | (2u << 3) | 2u:
         break;
     case (3u << 14) | (3u << 11) | (4u << 7) | (2u << 3) | 0u:
@@ -12108,10 +10205,10 @@ op_system_register_write: {
             (value & UINT64_C(0x3c0));
         break;
     case (3u << 14) | (3u << 11) | (4u << 7) | (4u << 3) | 0u:
-        cpu.fpcr = value;
+        avz_native_cpu_write_fpcr(&cpu, value);
         break;
     case (3u << 14) | (3u << 11) | (4u << 7) | (4u << 3) | 1u:
-        cpu.fpsr = value;
+        avz_native_cpu_write_fpsr(&cpu, value);
         break;
     default:
         if (write_system_register == NULL ||
@@ -12133,6 +10230,22 @@ op_system_register_write: {
 
 op_barrier:
     atomic_thread_fence(memory_order_seq_cst);
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+
+op_clear_exclusive:
+    if (cpu.atomic_instruction != NULL) {
+        AVZ_PRESERVE_CALLBACK_INSTRUCTION();
+        int atomic_result = cpu.atomic_instruction(
+            cpu.atomic_instruction_context, instruction, &cpu);
+        if (atomic_result != 1) {
+            result.unsupported_instruction = instruction->raw;
+            AVZ_THREADED_FINISH(atomic_result == 0
+                ? AVZ_NATIVE_STATUS_OUTSIDE_BLOCK : AVZ_NATIVE_STATUS_UNSUPPORTED);
+        }
+        goto callback_step;
+    }
+    clear_exclusive_reservation(&cpu);
     cpu.pc += 4;
     AVZ_THREADED_STEP();
 
@@ -12213,7 +10326,26 @@ op_simd_move_vector_element_to_general:
     cpu.pc += 4;
     AVZ_THREADED_STEP();
 
+op_simd_sha256:
+    if (!execute_simd_sha256(&cpu, instruction)) goto op_generic;
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+
+op_simd_halving_add_subtract:
+    if (!execute_simd_halving_add_subtract(&cpu, instruction)) goto op_generic;
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+
+op_simd_saturating_multiply_high:
+    if (!execute_simd_saturating_multiply_high(&cpu, instruction)) goto op_generic;
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+
 op_simd_multiply_long:
+    if (execute_simd_polynomial_multiply(&cpu, instruction)) {
+        cpu.pc += 4;
+        AVZ_THREADED_STEP();
+    }
 #if defined(__aarch64__) && defined(__ARM_NEON)
     if (execute_simd_multiply_long_neon(&cpu, instruction)) {
         cpu.pc += 4;
@@ -12292,14 +10424,13 @@ op_simd_load_store_multiple_structure:
 
 op_logical_shifted_register: {
     unsigned bits = instruction->bits;
-    uint64_t mask = mask_for_bits(bits);
-    uint64_t lhs = masked_operand(read_register(&cpu, instruction->rn), bits);
-    uint64_t rhs = shifted_register_value(
-        read_register(&cpu, instruction->rm),
-        instruction->shift_type,
-        instruction->shift_amount,
-        bits
-    );
+    uint64_t mask = bits == 32 ? UINT32_MAX : UINT64_MAX;
+    uint64_t lhs = read_register(&cpu, instruction->rn) & mask;
+    uint64_t rhs = read_register(&cpu, instruction->rm);
+    if (instruction->shift_type == 0)
+        rhs = (rhs << instruction->shift_amount) & mask;
+    else
+        rhs = shifted_register_value(rhs, instruction->shift_type, instruction->shift_amount, bits);
     uint8_t opcode = instruction->flags & 3;
     if ((instruction->flags & 4) != 0) {
         rhs = (~rhs) & mask;
@@ -12332,6 +10463,20 @@ op_logical_shifted_register: {
     }
 
     write_register(&cpu, instruction->rd, value & mask);
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+}
+
+op_extract_register: {
+    unsigned bits = instruction->bits;
+    unsigned lsb = instruction->shift_amount;
+    uint64_t low = read_register(&cpu, instruction->rm);
+    uint64_t high = read_register(&cpu, instruction->rn);
+    /* Shift the high word in 64 bits so a zero 32-bit shift is defined. */
+    uint64_t value = bits == 32
+        ? (uint32_t)((high << (32 - lsb)) | ((uint32_t)low >> lsb))
+        : (lsb ? (high << (64 - lsb)) | (low >> lsb) : low);
+    write_register(&cpu, instruction->rd, value);
     cpu.pc += 4;
     AVZ_THREADED_STEP();
 }
@@ -12384,15 +10529,17 @@ op_load_store_register_offset: {
     ) << instruction->shift_amount;
     uint64_t address = read_base_register(&cpu, instruction->rn) + offset;
     uint64_t value = 0;
+    int memory_dispatch = AVZ_NATIVE_MEMORY_DISPATCH_CALLBACK_REQUIRED;
     if ((instruction->flags & 1u) != 0u) {
-        if (!avz_native_dispatch_memory_read(
+        memory_dispatch = avz_native_dispatch_memory_read(
                 read_memory,
                 uses_fast_memory_context,
                 memory_context,
                 address,
                 instruction->width,
                 &value
-            )) {
+            );
+        if (memory_dispatch == AVZ_NATIVE_MEMORY_DISPATCH_FAILED) {
             AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
         }
         if ((instruction->flags & 2u) != 0u) {
@@ -12418,6 +10565,9 @@ op_load_store_register_offset: {
         clear_exclusive_reservation(&cpu);
     }
     cpu.pc += 4;
+    if (memory_dispatch == AVZ_NATIVE_MEMORY_DISPATCH_HOT_RAM) {
+        AVZ_THREADED_STEP();
+    }
     goto callback_step;
 }
 
@@ -12425,15 +10575,17 @@ op_load_acquire_store_release: {
     AVZ_PRESERVE_CALLBACK_INSTRUCTION();
     uint64_t address = read_base_register(&cpu, instruction->rn);
     uint64_t value = 0;
+    int memory_dispatch = AVZ_NATIVE_MEMORY_DISPATCH_CALLBACK_REQUIRED;
     if ((instruction->flags & 1) != 0) {
-        if (!avz_native_dispatch_memory_read(
+        memory_dispatch = avz_native_dispatch_memory_read(
                 read_memory,
                 uses_fast_memory_context,
                 memory_context,
                 address,
                 instruction->width,
                 &value
-            )) {
+            );
+        if (memory_dispatch == AVZ_NATIVE_MEMORY_DISPATCH_FAILED) {
             AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
         }
         atomic_thread_fence(memory_order_acquire);
@@ -12454,10 +10606,48 @@ op_load_acquire_store_release: {
         clear_exclusive_reservation(&cpu);
     }
     cpu.pc += 4;
+    if (memory_dispatch == AVZ_NATIVE_MEMORY_DISPATCH_HOT_RAM) {
+        AVZ_THREADED_STEP();
+    }
+    goto callback_step;
+}
+
+op_lse_atomic: {
+    if (cpu.atomic_instruction != NULL) {
+        AVZ_PRESERVE_CALLBACK_INSTRUCTION();
+        int atomic_result = cpu.atomic_instruction(
+            cpu.atomic_instruction_context, instruction, &cpu);
+        if (atomic_result != 1) {
+            result.unsupported_instruction = instruction->raw;
+            AVZ_THREADED_FINISH(atomic_result == 0
+                ? AVZ_NATIVE_STATUS_OUTSIDE_BLOCK : AVZ_NATIVE_STATUS_UNSUPPORTED);
+        }
+        goto callback_step;
+    }
+
+    AVZ_PRESERVE_CALLBACK_INSTRUCTION();
+    if (!execute_lse_atomic(
+            instruction, &cpu, uses_fast_memory_context, memory_context)) {
+        result.unsupported_instruction = instruction->raw;
+        AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_UNSUPPORTED);
+    }
+    cpu.pc += 4;
     goto callback_step;
 }
 
 op_load_store_exclusive: {
+    if (cpu.atomic_instruction != NULL) {
+        AVZ_PRESERVE_CALLBACK_INSTRUCTION();
+        int atomic_result = cpu.atomic_instruction(
+            cpu.atomic_instruction_context, instruction, &cpu);
+        if (atomic_result != 1) {
+            result.unsupported_instruction = instruction->raw;
+            AVZ_THREADED_FINISH(atomic_result == 0
+                ? AVZ_NATIVE_STATUS_OUTSIDE_BLOCK : AVZ_NATIVE_STATUS_UNSUPPORTED);
+        }
+        goto callback_step;
+    }
+
     AVZ_PRESERVE_CALLBACK_INSTRUCTION();
     uint64_t address = read_base_register(&cpu, instruction->rn);
     uint64_t value = 0;
@@ -12536,15 +10726,17 @@ op_load_store_unsigned_immediate: {
     uint64_t address = read_base_register(&cpu, instruction->rn) +
         (uint64_t)instruction->immediate;
     uint64_t value = 0;
+    int memory_dispatch = AVZ_NATIVE_MEMORY_DISPATCH_CALLBACK_REQUIRED;
     if ((instruction->flags & 1u) != 0u) {
-        if (!avz_native_dispatch_memory_read(
+        memory_dispatch = avz_native_dispatch_memory_read(
                 read_memory,
                 uses_fast_memory_context,
                 memory_context,
                 address,
                 instruction->width,
                 &value
-            )) {
+            );
+        if (memory_dispatch == AVZ_NATIVE_MEMORY_DISPATCH_FAILED) {
             AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
         }
         if ((instruction->flags & 2u) != 0u) {
@@ -12570,6 +10762,9 @@ op_load_store_unsigned_immediate: {
         clear_exclusive_reservation(&cpu);
     }
     cpu.pc += 4;
+    if (memory_dispatch == AVZ_NATIVE_MEMORY_DISPATCH_HOT_RAM) {
+        AVZ_THREADED_STEP();
+    }
     goto callback_step;
 }
 
@@ -12674,20 +10869,250 @@ op_simd_count_leading_zeros: {
     AVZ_THREADED_STEP();
 }
 
+op_simd_insert_general_to_element: {
+    AVZNativeVectorRegister vector = cpu.v[instruction->rd];
+    write_vector_element(
+        &vector,
+        instruction->condition,
+        instruction->bits,
+        read_register(&cpu, instruction->rn)
+    );
+    cpu.v[instruction->rd] = vector;
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+}
+
+op_simd_insert_vector_element: {
+    uint64_t value = read_vector_element(
+        &cpu,
+        instruction->rn,
+        instruction->shift_amount,
+        instruction->bits
+    );
+    AVZNativeVectorRegister vector = cpu.v[instruction->rd];
+    write_vector_element(
+        &vector,
+        instruction->condition,
+        instruction->bits,
+        value
+    );
+    cpu.v[instruction->rd] = vector;
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+}
+
+op_simd_table_lookup: {
+    unsigned lane_count = (instruction->flags & 1u) != 0u ? 16u : 8u;
+    unsigned table_register_count = instruction->condition;
+    unsigned table_byte_count = table_register_count * 16u;
+    int preserve_destination = (instruction->flags & 2u) != 0u;
+    AVZNativeVectorRegister vector_result = {0, 0};
+    if (preserve_destination) {
+        vector_result.low = cpu.v[instruction->rd].low;
+        vector_result.high = lane_count == 16u ? cpu.v[instruction->rd].high : 0;
+    }
+
+    for (unsigned lane = 0; lane < lane_count; lane++) {
+        uint64_t index = read_vector_element(&cpu, instruction->rm, lane, 8u);
+        uint64_t byte = 0;
+        if (index < table_byte_count) {
+            unsigned table_register_offset = (unsigned)(index >> 4);
+            unsigned table_lane = (unsigned)(index & 0xfu);
+            unsigned source_register =
+                (instruction->rn + table_register_offset) & 0x1fu;
+            byte = read_vector_element(
+                &cpu, source_register, table_lane, 8u
+            );
+        } else if (preserve_destination) {
+            byte = read_vector_element(&cpu, instruction->rd, lane, 8u);
+        }
+        write_vector_element(&vector_result, lane, 8u, byte);
+    }
+
+    cpu.v[instruction->rd] = vector_result;
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+}
+
+op_simd_extract_vector: {
+    unsigned byte_count = (instruction->flags & 1u) != 0u ? 16u : 8u;
+    unsigned byte_offset = instruction->shift_amount;
+    AVZNativeVectorRegister first = cpu.v[instruction->rn];
+    AVZNativeVectorRegister second = cpu.v[instruction->rm];
+    AVZNativeVectorRegister vector_result = {0, 0};
+
+    if (byte_count == 8u) {
+        if (byte_offset == 0u) {
+            vector_result.low = first.low;
+        } else {
+            unsigned shift = byte_offset * 8u;
+            vector_result.low =
+                (first.low >> shift) | (second.low << (64u - shift));
+        }
+    } else if (byte_offset == 0u) {
+        vector_result = first;
+    } else if (byte_offset < 8u) {
+        unsigned shift = byte_offset * 8u;
+        vector_result.low =
+            (first.low >> shift) | (first.high << (64u - shift));
+        vector_result.high =
+            (first.high >> shift) | (second.low << (64u - shift));
+    } else if (byte_offset == 8u) {
+        vector_result.low = first.high;
+        vector_result.high = second.low;
+    } else {
+        unsigned shift = (byte_offset - 8u) * 8u;
+        vector_result.low =
+            (first.high >> shift) | (second.low << (64u - shift));
+        vector_result.high =
+            (second.low >> shift) | (second.high << (64u - shift));
+    }
+
+    cpu.v[instruction->rd] = vector_result;
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+}
+
+op_simd_integer_negate: {
+    unsigned element_bits = instruction->bits;
+    unsigned vector_bits = (instruction->flags & 2u) != 0u
+        ? 64u
+        : ((instruction->flags & 1u) != 0u ? 128u : 64u);
+    uint64_t lane_mask = mask_for_bits(element_bits);
+    AVZNativeVectorRegister vector_result = {0, 0};
+    for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
+        uint64_t source = read_vector_element(
+            &cpu, instruction->rn, lane, element_bits
+        );
+        int absolute = (instruction->flags & 4u) != 0u;
+        uint64_t value = absolute &&
+                (source >> (element_bits - 1u)) == 0u
+            ? source
+            : (UINT64_C(0) - source) & lane_mask;
+        write_vector_element(&vector_result, lane, element_bits, value);
+    }
+    cpu.v[instruction->rd] = vector_result;
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+}
+
+op_simd_reverse_elements: {
+    unsigned element_bits = instruction->bits;
+    unsigned container_bits = instruction->shift_amount;
+    unsigned vector_bits = (instruction->flags & 1u) != 0u ? 128u : 64u;
+    unsigned elements_per_container = container_bits / element_bits;
+    AVZNativeVectorRegister vector_result = {0, 0};
+    for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
+        unsigned container_start =
+            (lane / elements_per_container) * elements_per_container;
+        unsigned offset = lane % elements_per_container;
+        unsigned source_lane =
+            container_start + elements_per_container - 1u - offset;
+        write_vector_element(
+            &vector_result,
+            lane,
+            element_bits,
+            read_vector_element(&cpu, instruction->rn, source_lane, element_bits)
+        );
+    }
+    cpu.v[instruction->rd] = vector_result;
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+}
+
+op_simd_orr_vector: {
+    if ((instruction->flags >> 1) > 7) {
+        result.unsupported_instruction = instruction->raw;
+        AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_UNSUPPORTED);
+    }
+    cpu.v[instruction->rd] = avz_native_simd_logical_value(
+        instruction->flags, cpu.v[instruction->rd],
+        cpu.v[instruction->rn], cpu.v[instruction->rm]);
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+}
+
+op_simd_movi_zero:
+    cpu.v[instruction->rd] = (AVZNativeVectorRegister){0, 0};
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+
+op_simd_movi_byte: {
+    uint64_t byte = (uint64_t)instruction->immediate & UINT64_C(0xff);
+    uint64_t repeated = 0;
+    for (unsigned lane = 0; lane < 8u; lane++) {
+        repeated |= byte << (lane * 8u);
+    }
+    cpu.v[instruction->rd] = (AVZNativeVectorRegister){
+        repeated,
+        (instruction->flags & 1u) != 0u ? repeated : 0
+    };
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+}
+
+op_simd_movi_word_immediate: {
+    AVZNativeVectorRegister immediate = duplicate_simd_element(
+        (uint64_t)instruction->immediate,
+        instruction->bits,
+        (instruction->flags & 1u) != 0u
+    );
+    if ((instruction->flags & 2u) != 0u) {
+        cpu.v[instruction->rd].low |= immediate.low;
+        if ((instruction->flags & 1u) != 0u) {
+            cpu.v[instruction->rd].high |= immediate.high;
+        } else {
+            cpu.v[instruction->rd].high = 0;
+        }
+    } else if ((instruction->flags & 4u) != 0u) {
+        cpu.v[instruction->rd].low &= ~immediate.low;
+        if ((instruction->flags & 1u) != 0u) {
+            cpu.v[instruction->rd].high &= ~immediate.high;
+        } else {
+            cpu.v[instruction->rd].high = 0;
+        }
+    } else {
+        cpu.v[instruction->rd] = immediate;
+    }
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+}
+
+op_simd_mvni_immediate:
+    cpu.v[instruction->rd] = duplicate_simd_element(
+        (uint64_t)instruction->immediate,
+        instruction->bits,
+        (instruction->flags & 1u) != 0u
+    );
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+
+op_simd_movi_d_immediate:
+    cpu.v[instruction->rd] = (AVZNativeVectorRegister){
+        (uint64_t)instruction->immediate,
+        (instruction->flags & 1u) != 0u
+            ? (uint64_t)instruction->immediate
+            : 0
+    };
+    cpu.pc += 4;
+    AVZ_THREADED_STEP();
+
 op_load_store_signed_immediate: {
     AVZ_PRESERVE_CALLBACK_INSTRUCTION();
     uint64_t base = read_base_register(&cpu, instruction->rn);
     uint64_t address = add_signed_offset(base, instruction->immediate);
     uint64_t value = 0;
+    int memory_dispatch = AVZ_NATIVE_MEMORY_DISPATCH_CALLBACK_REQUIRED;
     if ((instruction->flags & 1u) != 0u) {
-        if (!avz_native_dispatch_memory_read(
+        memory_dispatch = avz_native_dispatch_memory_read(
                 read_memory,
                 uses_fast_memory_context,
                 memory_context,
                 address,
                 instruction->width,
                 &value
-            )) {
+            );
+        if (memory_dispatch == AVZ_NATIVE_MEMORY_DISPATCH_FAILED) {
             AVZ_THREADED_FINISH(AVZ_NATIVE_STATUS_OUTSIDE_BLOCK);
         }
         if ((instruction->flags & 2u) != 0u) {
@@ -12720,6 +11145,9 @@ op_load_store_signed_immediate: {
         );
     }
     cpu.pc += 4;
+    if (memory_dispatch == AVZ_NATIVE_MEMORY_DISPATCH_HOT_RAM) {
+        AVZ_THREADED_STEP();
+    }
     goto callback_step;
 }
 
@@ -12829,6 +11257,7 @@ op_generic:
     AVZ_PRESERVE_CALLBACK_INSTRUCTION();
     result.generic_dispatches++;
     {
+        uint64_t checkpoint_pc=cpu.pc;
         int execution_status = execute_decoded_instruction(
         instruction,
         &cpu,
@@ -12857,6 +11286,7 @@ op_generic:
     goto callback_step;
 
 done:
+    avz_ace_finish_trace_block(trace_cache, &trace_cursor, ace_stats, result.steps, cpu.pc);
     return result;
 
 #undef AVZ_THREADED_FINISH
@@ -12864,8 +11294,9 @@ done:
 #undef AVZ_PRESERVE_CALLBACK_INSTRUCTION
 #else
     (void)fill_memory;
-    uint64_t index64 = 0;
-    size_t boundary_cursor = 1;
+    uint64_t index64 = first_index;
+    uint64_t checkpoint_instruction_pc=cpu.pc;
+    size_t boundary_cursor = first_block + 1;
     while (result.steps < max_steps) {
         if (block_cache != NULL &&
             (!avz_native_execution_span_is_current(execution_span,
@@ -12893,6 +11324,14 @@ done:
                 result.mapped_blocks++;
                 boundary_cursor++;
             }
+            if (trace_cache && index64 == block_offsets[boundary_cursor - 1]) {
+                size_t end = block_offsets[boundary_cursor];
+                if (end > instruction_count) end = instruction_count;
+                ace_plan = avz_ace_enter_trace_block(trace_cache, &trace_cursor, ace_stats,
+                    instructions, index64, end - index64, result.steps, cpu.pc,
+                    execution_span, boundary_cursor - 1);
+                plan_offset = index64;
+            }
         } else {
             if (cpu.pc < base_pc || ((cpu.pc - base_pc) & 3u) != 0u) {
                 result.status = AVZ_NATIVE_STATUS_OUTSIDE_BLOCK;
@@ -12904,8 +11343,33 @@ done:
                 break;
             }
         }
+        uint64_t token_pc = cpu.pc;
+        unsigned fused = 0;
+        if (loop_candidate && index64 == 0)
+            fused = avz_ace_counted_loop(instructions, instruction_count, max_steps - result.steps,
+                                         checkpoint_backedges, &cpu);
+        if (fused) ace_stats->loop_iterations += fused / 3;
+        else {
+            fused = avz_ace_execute_step(ace_plan, index64 - plan_offset, max_steps - result.steps, &cpu);
+            if (fused) {
+                unsigned step = ace_plan->step_at[index64 - plan_offset] - 1u;
+                ++ace_stats->token_counts[ace_plan->steps[step].token];
+                token_pc += 4u * (fused - 1);
+                if (instruction_pcs) index64 += fused;
+            }
+        }
+        if (fused) {
+            ace_stats->token_dispatches++;
+            ace_stats->fused_steps += fused;
+            result.steps += fused;
+            result.fast_path_steps += fused;
+            result.fast_path_hits++;
+            if (checkpoint_backedges && cpu.pc <= token_pc) break;
+            continue;
+        }
         AVZNativeInstruction instruction_snapshot = instructions[index64];
         const AVZNativeInstruction *instruction = &instruction_snapshot;
+        uint64_t checkpoint_pc=cpu.pc;
         int execution_status = execute_decoded_instruction(
             instruction,
             &cpu,
@@ -12927,6 +11391,7 @@ done:
             break;
         }
         result.steps++;
+        if(checkpoint_backedges&&cpu.pc<=checkpoint_pc){result.status=AVZ_NATIVE_STATUS_OUTSIDE_BLOCK;break;}
         if (execution_status == AVZ_NATIVE_WAIT_YIELD) {
             result.status = AVZ_NATIVE_STATUS_YIELDED;
             break;
@@ -12939,10 +11404,43 @@ done:
         result.status == AVZ_NATIVE_STATUS_OUTSIDE_BLOCK) {
         result.status = AVZ_NATIVE_STATUS_MAX_STEPS;
     }
+    avz_ace_finish_trace_block(trace_cache, &trace_cursor, ace_stats, result.steps, cpu.pc);
     return result;
 #endif
 #undef cpu
 }
+
+static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_span(
+    const AVZNativeInstruction *restrict instructions,
+    size_t instruction_count,
+    uint64_t base_pc,
+    uint64_t max_steps,
+    AVZNativeCPU *cpu_state,
+    AVZNativeMemoryReadCallback read_memory,
+    AVZNativeMemoryWriteCallback write_memory,
+    AVZNativeMemoryCanAccessCallback can_access_memory,
+    AVZNativeMemoryFillCallback fill_memory,
+    AVZNativeSystemRegisterReadCallback read_system_register,
+    AVZNativeSystemRegisterWriteCallback write_system_register,
+    AVZNativeSystemInstructionCallback execute_system_instruction,
+    AVZNativeExceptionReturnCallback exception_return,
+    AVZNativeSynchronousExceptionCallback synchronous_exception,
+    AVZNativeWaitCallback wait,
+    void *restrict memory_context,
+    uint8_t *restrict semantic_hints,
+    const uint8_t *restrict semantic_candidates,
+    const uint64_t *restrict instruction_pcs,
+    const uint16_t *restrict block_offsets,
+    size_t first_block,
+    size_t first_index,
+    size_t fused_block_count,
+    const AVZNativeBlockCache *block_cache,
+    uint64_t code_mutation_epoch,
+    uint64_t shared_code_mutation_epoch,
+    int uses_fast_memory_context,
+    const AVZNativeExecutionSpan *execution_span,
+    const AVZNativeCompactOp *ops, AVZNativeExecutionContext *native_context
+);
 
 static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped(
     const AVZNativeInstruction *restrict instructions,
@@ -12972,8 +11470,8 @@ static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped(
         read_system_register, write_system_register, execute_system_instruction,
         exception_return, synchronous_exception, wait, memory_context,
         semantic_hints, semantic_candidates, instruction_pcs, block_offsets,
-        fused_block_count, block_cache, code_mutation_epoch,
-        shared_code_mutation_epoch, uses_fast_memory_context, NULL);
+        0, 0, fused_block_count, block_cache, code_mutation_epoch,
+        shared_code_mutation_epoch, uses_fast_memory_context, NULL, NULL, NULL);
 }
 
 static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_impl(
@@ -13025,9 +11523,10 @@ static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_impl(
     );
 }
 
-AVZNativeBlockResult avz_native_run_threaded_decoded_block_full_registers_with_exclusive(
+AVZNativeBlockResult avz_native_run_threaded_decoded_block_full_registers_with_exclusive_and_semantic_candidates(
     const AVZNativeInstruction *instructions,
     size_t instruction_count,
+    const uint8_t *semantic_candidates,
     uint64_t base_pc,
     uint64_t max_steps,
     uint64_t *x31,
@@ -13102,7 +11601,7 @@ AVZNativeBlockResult avz_native_run_threaded_decoded_block_full_registers_with_e
         synchronous_exception,
         wait,
         memory_context,
-        NULL,
+        semantic_candidates,
         read_memory == avz_native_fast_memory_read &&
             write_memory == avz_native_fast_memory_write
     );
@@ -13127,6 +11626,69 @@ AVZNativeBlockResult avz_native_run_threaded_decoded_block_full_registers_with_e
     return result;
 }
 
+AVZNativeBlockResult avz_native_run_threaded_decoded_block_full_registers_with_exclusive(
+    const AVZNativeInstruction *instructions,
+    size_t instruction_count,
+    uint64_t base_pc,
+    uint64_t max_steps,
+    uint64_t *x31,
+    uint64_t *v32_low,
+    uint64_t *v32_high,
+    uint64_t *sp,
+    uint64_t *pc,
+    uint64_t *pstate,
+    uint64_t *fpcr,
+    uint64_t *fpsr,
+    uint64_t *exclusive_address,
+    uint64_t *exclusive_generation,
+    uint8_t *exclusive_size,
+    uint8_t *exclusive_valid,
+    uint8_t *halted,
+    AVZNativeMemoryReadCallback read_memory,
+    AVZNativeMemoryWriteCallback write_memory,
+    AVZNativeMemoryCanAccessCallback can_access_memory,
+    AVZNativeMemoryFillCallback fill_memory,
+    AVZNativeSystemRegisterReadCallback read_system_register,
+    AVZNativeSystemRegisterWriteCallback write_system_register,
+    AVZNativeSystemInstructionCallback execute_system_instruction,
+    AVZNativeExceptionReturnCallback exception_return,
+    AVZNativeSynchronousExceptionCallback synchronous_exception,
+    AVZNativeWaitCallback wait,
+    void *memory_context
+) {
+    return avz_native_run_threaded_decoded_block_full_registers_with_exclusive_and_semantic_candidates(
+        instructions,
+        instruction_count,
+        NULL,
+        base_pc,
+        max_steps,
+        x31,
+        v32_low,
+        v32_high,
+        sp,
+        pc,
+        pstate,
+        fpcr,
+        fpsr,
+        exclusive_address,
+        exclusive_generation,
+        exclusive_size,
+        exclusive_valid,
+        halted,
+        read_memory,
+        write_memory,
+        can_access_memory,
+        fill_memory,
+        read_system_register,
+        write_system_register,
+        execute_system_instruction,
+        exception_return,
+        synchronous_exception,
+        wait,
+        memory_context
+    );
+}
+
 #define AVZ_NATIVE_DIRECT_LINK_COUNT 8192
 #define AVZ_NATIVE_DIRECT_LINK_WAYS 4
 #define AVZ_NATIVE_DIRECT_LINK_SET_COUNT \
@@ -13147,7 +11709,7 @@ AVZNativeBlockResult avz_native_run_threaded_decoded_block_full_registers_with_e
     (AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS * AVZ_NATIVE_BLOCK_MAX_CODE_PAGES)
 #define AVZ_NATIVE_HOT_PC_SET_COUNT 64
 #define AVZ_NATIVE_HOT_PC_WAYS 4
-#define AVZ_NATIVE_HOT_PC_SAMPLE_INTERVAL 256
+#define AVZ_NATIVE_HOT_PC_SAMPLE_INTERVAL 4096
 #define AVZ_NATIVE_TTBR_BASE_MASK UINT64_C(0x0000fffffffff000)
 
 _Static_assert(
@@ -13196,7 +11758,7 @@ _Static_assert(
     "hot-PC sampling interval must be a power of two"
 );
 
-typedef struct {
+typedef struct AVZNativeDirectLink {
     const AVZNativeDecodedBlock *source;
     const AVZNativeDecodedBlock *target;
     const uint64_t *source_serial_token;
@@ -13207,7 +11769,24 @@ typedef struct {
     uint64_t code_mutation_epoch;
     uint64_t shared_code_mutation_epoch;
     uint64_t last_used;
+    const AVZNativeCompactOp *prepared_ops;
+    const AVZNativeInstruction *prepared_instructions;
+    const AVZNativeBlockCache *prepared_cache;
+    uint64_t prepared_reset;
+    uint16_t prepared_count;
+    uint8_t prepared_barrier;
+    struct AVZNativeDirectLink *next[2];
 } AVZNativeDirectLink;
+
+/* Native execution contexts own their cache for their entire lifetime.
+ * A resident slot names an existing flat prepared stream, never owns it. */
+#define AVZ_NATIVE_RESIDENT_DISPATCH_COUNT 2048
+typedef struct {
+    AVZNativeDirectLink entries[AVZ_NATIVE_RESIDENT_DISPATCH_COUNT];
+    const AVZNativeBlockCache *cache;
+    AVZNativeBlockKey context_key;
+    uint64_t entry_hits;
+} AVZNativeResidentDispatch;
 
 struct AVZNativeSuperblock {
     AVZNativeBlockKey key;
@@ -13221,11 +11800,13 @@ struct AVZNativeSuperblock {
     uint64_t *instruction_pcs;
     uint8_t *semantic_hints;
     uint8_t *semantic_candidates;
+    AVZNativeCompactOp *compact_ops;
     const uint64_t
         *code_page_generation_tokens[AVZ_NATIVE_SUPERBLOCK_MAX_CODE_PAGES];
     uint64_t
         code_page_generations[AVZ_NATIVE_SUPERBLOCK_MAX_CODE_PAGES];
     uint16_t block_offsets[AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS + 1];
+    uint32_t ace_trace_first;
     uint64_t reset_epoch;
     uint64_t mutation_epoch;
     uint64_t code_mutation_epoch;
@@ -13235,7 +11816,16 @@ struct AVZNativeSuperblock {
     uint8_t code_page_count;
     uint8_t requires_cache_residency;
     uint8_t valid;
+    uint8_t miss_block;
+    uint8_t miss_count;
+    uint64_t miss_pc;
 };
+
+static inline uint32_t avz_ace_trace_position(const AVZNativeExecutionSpan *span, size_t block) {
+    /* Only the validated, immutable trace executor passes a non-null trace cache. */
+    uint32_t first = span->superblock->ace_trace_first;
+    return first ? first + (uint32_t)block : 0;
+}
 
 static int avz_native_serial_token_matches(
     const uint64_t *token,
@@ -13293,26 +11883,37 @@ static int avz_native_direct_link_is_current(
     return 1;
 }
 
+
+typedef struct {
+    AVZNativeBlockCache *cache;
+    AVZNativeSparseRAM *ram;
+    const AVZNativeBlockKey *key_template;
+    AVZNativeChainCheckpointCallback checkpoint;
+    void *checkpoint_context;
+    uint64_t prior_steps,prior_blocks,max_steps,max_blocks,reset_epoch;
+    uint64_t started_blocks,accounted_steps,accounted_blocks,next_limit,hits;
+    const AVZNativeDecodedBlock *source;
+    uint64_t source_serial;
+    AVZNativeDirectLink *last_edge;
+    const uint64_t *code_token,*shared_token;
+    uint8_t source_barrier,used,stopped;
+} AVZCompactContinuation;
+#define AVZ_NATIVE_HOT_STREAM_IMPLEMENTATION 1
+#include "ARM64VizHotStream.h"
+#undef AVZ_NATIVE_HOT_STREAM_IMPLEMENTATION
+/* Keep complete block samples for the offline dictionary ranker. Formatting
+ * and filesystem access happen only after the vCPU has yielded to its owner. */
+enum { AVZ_ACE_PROFILE_CAPACITY = 256 };
+typedef struct {
+    uint32_t words[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
+    uint8_t count;
+} AVZACEProfileRow;
+
 struct AVZNativeExecutionContext {
     AVZNativeCPU cpu;
-    _Atomic uint64_t assembly_enabled, assembly_blocks, assembly_steps;
-    _Atomic uint64_t assembly_boundaries, assembly_faults;
-    _Atomic uint64_t assembly_chaining_enabled, assembly_chain_runs;
-    _Atomic uint64_t assembly_chain_visits, assembly_chain_steps;
-    _Atomic uint64_t assembly_bounded_enabled, assembly_bounded_runs;
-    _Atomic uint64_t assembly_bounded_visits, assembly_bounded_steps;
-    /* Only the execution owner touches totals; readers use the published atomics. */
-    uint64_t assembly_owner_blocks, assembly_owner_steps;
-    uint64_t assembly_owner_boundaries, assembly_owner_faults;
-    uint64_t assembly_owner_chain_runs, assembly_owner_chain_visits, assembly_owner_chain_steps;
-    uint64_t assembly_owner_bounded_runs, assembly_owner_bounded_visits, assembly_owner_bounded_steps;
-    uint8_t assembly_statistics_dirty;
-    _Atomic uint64_t threaded_prototype_enabled;
-    _Atomic uint64_t threaded_prototype_blocks;
-    _Atomic uint64_t threaded_prototype_steps;
-    _Atomic uint64_t threaded_memory_enabled;
-    _Atomic uint64_t threaded_memory_boundaries;
-    _Atomic uint64_t threaded_memory_faults;
+    ACEPlanCache *ace_cache;
+    AVZACEProfileRow *ace_profile;
+    AVZNativeACEStatistics ace_stats;
     AVZNativeDirectLink direct_links[AVZ_NATIVE_DIRECT_LINK_COUNT];
     AVZNativeDirectLink recent_links[AVZ_NATIVE_RECENT_LINK_COUNT];
     AVZNativeSuperblock superblocks[AVZ_NATIVE_SUPERBLOCK_COUNT];
@@ -13328,9 +11929,535 @@ struct AVZNativeExecutionContext {
     ];
     uint8_t hot_pc_profiling_enabled;
     uint8_t superblock_context_valid;
+    uint32_t ace_trace_last;
     const AVZNativeDecodedBlock *last_block;
     uint64_t last_block_serial;
+    AVZNativeSparseRAM *sparse_ram;
+    uint64_t compact_zero,compact_discard;
+    uint8_t checkpoint_backedges;
+    AVZCompactContinuation *continuation;
+    AVZNativeGuardWindow *guard_window;
+    uint64_t semantic_slice_bypasses;
+    AVZNativeResidentDispatch *resident_dispatch;
+    AVZNativeHotRecord hot_tail_records[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS+1];
+    AVZNativeHotStreamStats hot_stream_stats;
+    uint64_t hot_revocable_slices;
+#if defined(AVZ_NATIVE_TEST_CONTROLS)
+    uint8_t hot_stream_enabled;
+    uint8_t fixed_loop_enabled;
+#endif
+    uint64_t fixed_graph_epoch;
+    AVZNativeFixedLoopStats fixed_loop_stats;
+    AVZFixedBlock fixed_nodes[8];
+    AVZFixedOp fixed_ops[8][16];
+    AVZNativeHotStream *fixed_owners[8];
+    AVZFixedFrame fixed_frame;
+    AVZNativeHotReturns hot_returns;
+    AVZNativeSparseRAMLane hot_stack_read;
+
 };
+_Static_assert(offsetof(AVZNativeExecutionContext,cpu)==0,"compact CPU prefix");
+_Static_assert(sizeof(AVZNativeExecutionContext)<UINT32_MAX,"compact offsets fit");
+uint32_t avz_native_compact_zero_offset(void){return (uint32_t)offsetof(AVZNativeExecutionContext,compact_zero);}
+uint32_t avz_native_compact_discard_offset(void){return (uint32_t)offsetof(AVZNativeExecutionContext,compact_discard);}
+void avz_native_execution_context_bind_sparse_ram(AVZNativeExecutionContext *context,AVZNativeSparseRAM *ram){
+    if(context)context->sparse_ram=ram;
+}
+uint64_t avz_native_execution_context_semantic_slice_bypasses(const AVZNativeExecutionContext *context){
+    return context?context->semantic_slice_bypasses:0;
+}
+
+void avz_native_execution_context_bind_guard_window(AVZNativeExecutionContext *context,AVZNativeGuardWindow *guard){if(context)context->guard_window=guard;}
+/* Native-owner-only window. No borrowed code-page token is touched before the
+ * mapping lease has been acquired and its interrupt state checked. */
+#include "ARM64VizGuardPredicate.inc"
+static inline int avz_native_guard_window_accepts(AVZNativeExecutionContext *context,
+    AVZCompactContinuation *c,uint64_t pc,uint64_t flags){
+    return avz_native_guard_window_accepts_impl(context,c,pc,flags);
+}
+
+static AVZNativeBlockKey avz_native_canonical_block_key(const AVZNativeBlockKey *);
+
+static inline AVZNativeDirectLink *avz_native_resident_slot(
+    AVZNativeResidentDispatch *dispatch, uint64_t pc) {
+    const uint64_t word=pc>>2;
+    /* Fold in the guest page number so matching offsets in neighboring
+     * pages do not collapse into the same two entries. */
+    return &dispatch->entries[(word^(word>>10)^(word>>20))&(AVZ_NATIVE_RESIDENT_DISPATCH_COUNT-1)];
+}
+
+static inline int avz_native_resident_is_current(
+    const AVZNativeDirectLink *slot,uint64_t pc,uint64_t reset,uint64_t code,uint64_t shared) {
+    return slot->prepared_ops&&slot->target_key.pc==pc&&slot->prepared_reset==reset&&
+        slot->code_mutation_epoch==code&&slot->shared_code_mutation_epoch==shared&&
+        *slot->target_serial_token==slot->target_serial;
+}
+
+void avz_native_execution_context_enable_resident_dispatch(
+    AVZNativeExecutionContext *context, AVZNativeBlockCache *cache,
+    const AVZNativeBlockKey *key) {
+    if (!context->resident_dispatch)
+        context->resident_dispatch = calloc(1, sizeof(*context->resident_dispatch));
+    AVZNativeResidentDispatch *resident = context->resident_dispatch;
+    if (!resident)
+        return;
+    AVZNativeBlockKey context_key = *key;
+    context_key.pc = 0;
+    if (resident->cache != cache ||
+        !avz_native_block_keys_match(&resident->context_key, &context_key)) {
+        memset(resident->entries, 0, sizeof(resident->entries));
+        resident->cache = cache;
+        resident->context_key = context_key;
+    }
+}
+
+uint64_t avz_native_execution_context_resident_entry_hits(
+    const AVZNativeExecutionContext *context) {
+    return context && context->resident_dispatch ? context->resident_dispatch->entry_hits : 0;
+}
+static AVZNativeDirectLink *avz_native_find_direct_link(AVZNativeExecutionContext *,AVZNativeBlockCache *,const AVZNativeDecodedBlock *,uint64_t,const AVZNativeBlockKey *);
+static uint64_t avz_native_next_direct_link_clock(AVZNativeExecutionContext *);
+/* This is an outgoing hint in the existing edge table, never a second code
+ * cache. Epochs are read through stable tokens only after the reset check. */
+static int avz_compact_hint_is_current(AVZCompactContinuation *c,
+    AVZNativeDirectLink *link,const AVZNativeBlockKey *key) {
+    if(!link||link->prepared_cache!=c->cache||link->prepared_reset!=c->reset_epoch||
+       link->source!=c->source||link->source_serial!=c->source_serial||
+       !avz_native_block_keys_match(&link->target_key,key)||
+       !avz_native_serial_token_matches(link->source_serial_token,c->source_serial)||
+       !avz_native_serial_token_matches(link->target_serial_token,link->target_serial))return 0;
+    uint64_t code=c->code_token?*c->code_token:0;
+    uint64_t shared=c->shared_token?__atomic_load_n(c->shared_token,__ATOMIC_ACQUIRE):0;
+    if(link->code_mutation_epoch==code&&link->shared_code_mutation_epoch==shared)return 1;
+    return avz_native_direct_link_is_current(link,c->cache,c->source,c->source_serial,key);
+}
+
+static int avz_compact_refreshed_target_is_current(AVZNativeExecutionContext *context,
+    AVZCompactContinuation *c, const AVZNativeDirectLink *slot,
+    uint64_t pc, uint64_t flags) {
+    if(!avz_native_guard_window_accepts(context,c,pc,flags))return 0;
+    AVZNativeBlockKey key=*c->key_template;
+    key.pc=pc;
+    key.current_el=(uint8_t)((flags>>2)&3);
+    key=avz_native_canonical_block_key(&key);
+    return avz_native_block_keys_match(&slot->target_key,&key);
+}
+/* Returns only a currently resident, pre-prepared target. The checkpoint is
+ * exactly the one previously performed by the outer chain after this block.
+ * Borrowed payloads may be freed there: no stream read follows until guards. */
+static AVZNativeDirectLink *avz_compact_checkpoint_edge(
+    AVZNativeExecutionContext *context,AVZCompactContinuation *c,
+    AVZNativeBlockResult *result,uint64_t *pc,uint64_t *flags,int follow,int force) {
+    if(!c)return NULL;
+    if(c->accounted_blocks==c->started_blocks&&c->accounted_steps==result->steps)return NULL;
+    c->used=1;
+    uint64_t remaining=c->max_steps-result->steps;
+    const int guarded=!force&&avz_native_guard_window_accepts(context,c,*pc,*flags);
+    if(guarded){
+        c->next_limit=remaining;
+    }else{
+        context->cpu.pc=*pc;context->cpu.pstate=*flags;
+        c->next_limit=c->checkpoint(c->checkpoint_context,
+            result->steps-c->accounted_steps,c->started_blocks-c->accounted_blocks,
+            c->prior_steps+result->steps,*pc,*flags,remaining);
+        *pc=context->cpu.pc;*flags=context->cpu.pstate;
+    }
+    c->accounted_steps=result->steps;c->accounted_blocks=c->started_blocks;
+    if(!c->next_limit||(c->source_barrier&2)){c->stopped=1;return NULL;}
+    if(!follow||c->source_barrier||context->cpu.halted||!remaining||
+       c->started_blocks>=c->max_blocks||c->next_limit<remaining||
+       context->continuation!=c||!context->cpu.cache_preserving_callbacks||
+       context->sparse_ram!=c->ram||!context->sparse_ram||!context->sparse_ram->enabled||
+       avz_native_block_cache_reset_epoch(c->cache)!=c->reset_epoch)return NULL;
+    AVZNativeResidentDispatch *resident=context->resident_dispatch;
+    if (resident && resident->cache == c->cache) {
+        AVZNativeDirectLink *slot=avz_native_resident_slot(resident,*pc);
+        /* A real checkpoint may have refreshed the page proof or redirected
+         * the PC. Validate the new target before using its resident stream. */
+        if(slot->target_key.current_el==((*flags>>2)&3)&&
+           avz_native_resident_is_current(slot,*pc,c->reset_epoch,*c->code_token,
+              c->shared_token?__atomic_load_n(c->shared_token,__ATOMIC_ACQUIRE):0)&&
+           (guarded||avz_compact_refreshed_target_is_current(context,c,slot,*pc,*flags))){
+            c->last_edge = NULL;
+            c->source = slot->target;
+            c->source_serial = slot->target_serial;
+            c->source_barrier = slot->prepared_barrier;
+            c->started_blocks++;
+            c->hits++;
+            return slot;
+        }
+    }
+    AVZNativeBlockKey key=*c->key_template;key.pc=*pc;key.current_el=(uint8_t)((*flags>>2)&3);key=avz_native_canonical_block_key(&key);
+    AVZNativeDirectLink *owner=c->last_edge,*link=NULL;
+    if(owner&&(owner->prepared_cache!=c->cache||owner->prepared_reset!=c->reset_epoch||
+       owner->target!=c->source||owner->target_serial!=c->source_serial))owner=NULL;
+    if(owner){
+        for(unsigned i=0;i<2;i++)if(avz_compact_hint_is_current(c,owner->next[i],&key)){
+            link=owner->next[i];link->last_used=avz_native_next_direct_link_clock(context);break;
+        }
+    }
+    if(!link)link=avz_native_find_direct_link(context,c->cache,c->source,c->source_serial,&key);
+    if(owner&&link&&owner->next[0]!=link){owner->next[1]=owner->next[0];owner->next[0]=link;}
+    if(!link||link->prepared_cache!=c->cache||link->prepared_reset!=c->reset_epoch||
+       !link->prepared_ops||!link->prepared_count)return NULL;
+    /* find_direct_link has checked both serials and current code epochs. */
+    c->last_edge=link;c->source=link->target;c->source_serial=link->target_serial;
+    c->source_barrier=link->prepared_barrier;c->started_blocks++;c->hits++;
+    return link;
+}
+
+#include "ARM64VizHotStream.inc"
+
+static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_span_selected(
+    const AVZNativeInstruction *restrict instructions,
+    size_t instruction_count,
+    uint64_t base_pc,
+    uint64_t max_steps,
+    AVZNativeCPU *cpu_state,
+    AVZNativeMemoryReadCallback read_memory,
+    AVZNativeMemoryWriteCallback write_memory,
+    AVZNativeMemoryCanAccessCallback can_access_memory,
+    AVZNativeMemoryFillCallback fill_memory,
+    AVZNativeSystemRegisterReadCallback read_system_register,
+    AVZNativeSystemRegisterWriteCallback write_system_register,
+    AVZNativeSystemInstructionCallback execute_system_instruction,
+    AVZNativeExceptionReturnCallback exception_return,
+    AVZNativeSynchronousExceptionCallback synchronous_exception,
+    AVZNativeWaitCallback wait,
+    void *restrict memory_context,
+    uint8_t *restrict semantic_hints,
+    const uint8_t *restrict semantic_candidates,
+    const uint64_t *restrict instruction_pcs,
+    const uint16_t *restrict block_offsets,
+    size_t first_block,
+    size_t first_index,
+    size_t fused_block_count,
+    const AVZNativeBlockCache *block_cache,
+    uint64_t code_mutation_epoch,
+    uint64_t shared_code_mutation_epoch,
+    int uses_fast_memory_context,
+    const AVZNativeExecutionSpan *execution_span,
+    const AVZNativeCompactOp *restrict ops, AVZNativeExecutionContext *native_context,
+    const ACEPlan *ace_plan, int loop_candidate
+) {
+    int compact_eligible=native_context&&native_context->sparse_ram&&native_context->sparse_ram->enabled&&
+       ops&&instruction_count&&cpu_state&&cpu_state==&native_context->cpu&&
+       cpu_state->cache_preserving_callbacks&&memory_context==native_context->sparse_ram&&
+       read_memory==avz_native_sparse_ram_read&&write_memory==avz_native_sparse_ram_write;
+    int needs_semantic=compact_eligible&&(ops[0].opcode&128);
+    if(needs_semantic&&instruction_pcs&&semantic_candidates){
+        needs_semantic=0;
+        for(size_t i=first_index;i<instruction_count;i++)if(semantic_candidates[i]){needs_semantic=1;break;}
+        if(!needs_semantic)native_context->semantic_slice_bypasses++;
+    }
+    const int prepared_entry=compact_eligible&&!instruction_pcs&&native_context->continuation&&avz_use_hot_stream(native_context);
+    if(ace_plan || loop_candidate || !compact_eligible||(needs_semantic&&!prepared_entry)) {
+        const int checkpoint_backedges = native_context && native_context->checkpoint_backedges;
+        ACEPlanCache *trace_cache = native_context && execution_span &&
+            execution_span->superblock && instruction_pcs && block_offsets &&
+            first_block < fused_block_count ? native_context->ace_cache : NULL;
+        if (instruction_pcs && block_offsets && semantic_candidates &&
+            !checkpoint_backedges && !trace_cache && !ace_plan && !loop_candidate) {
+            return avz_native_execute_span_loop(
+                instructions, instruction_count, base_pc, max_steps, cpu_state,
+                read_memory, write_memory, can_access_memory, fill_memory,
+                read_system_register, write_system_register, execute_system_instruction,
+                exception_return, synchronous_exception, wait, memory_context,
+                semantic_hints, semantic_candidates, instruction_pcs, block_offsets,
+                first_block, first_index, fused_block_count, block_cache, code_mutation_epoch,
+                shared_code_mutation_epoch, uses_fast_memory_context, execution_span,
+                0, NULL, 0, NULL, NULL);
+        }
+        uint64_t prior_fused = ace_plan ? native_context->ace_stats.fused_steps : 0;
+        uint64_t prior_tokens = ace_plan ? native_context->ace_stats.token_dispatches : 0;
+        AVZNativeBlockResult execution = avz_native_execute_span_loop(
+            instructions, instruction_count, base_pc, max_steps, cpu_state,
+            read_memory, write_memory, can_access_memory, fill_memory,
+            read_system_register, write_system_register, execute_system_instruction,
+            exception_return, synchronous_exception, wait, memory_context,
+            semantic_hints, semantic_candidates, instruction_pcs, block_offsets,
+            first_block, first_index, fused_block_count, block_cache, code_mutation_epoch,
+            shared_code_mutation_epoch, uses_fast_memory_context, execution_span,
+            checkpoint_backedges, ace_plan, loop_candidate,
+            native_context ? &native_context->ace_stats : NULL, trace_cache);
+        if (ace_plan) {
+            uint64_t fused = native_context->ace_stats.fused_steps - prior_fused;
+            uint64_t tokens = native_context->ace_stats.token_dispatches - prior_tokens;
+            uint64_t dispatches = execution.steps - fused + tokens;
+            ace_plan_feedback(native_context->ace_cache, ace_plan,
+                              execution.steps > UINT32_MAX ? UINT32_MAX : (unsigned)execution.steps,
+                              dispatches > UINT32_MAX ? UINT32_MAX : (unsigned)dispatches);
+        }
+        return execution;
+    }
+    const AVZInstructionCallbacks hot_callbacks={.read_memory=read_memory,.write_memory=write_memory,.can_access_memory=can_access_memory,.read_system_register=read_system_register,.write_system_register=write_system_register,.execute_system_instruction=execute_system_instruction,.exception_return=exception_return,.synchronous_exception=synchronous_exception,.wait=wait,.uses_fast_memory_context=uses_fast_memory_context,.memory_context=memory_context};
+    AVZNativeBlockResult result={.status=AVZ_NATIVE_STATUS_OUTSIDE_BLOCK};
+    const uint64_t *code_token=avz_native_block_cache_code_mutation_epoch_token(block_cache);
+    const uint64_t *shared_token=avz_native_block_cache_shared_code_mutation_epoch_token(block_cache);
+    if(!avz_native_execution_span_is_current(execution_span,code_token,&code_mutation_epoch,shared_token,&shared_code_mutation_epoch))return result;
+    if(!instruction_pcs&&avz_native_hot_stream_run(native_context,ops,instruction_count,base_pc,max_steps,result,&hot_callbacks,&result))return result;
+    uint64_t pc=cpu_state->pc,flags=cpu_state->pstate;
+    size_t index=first_index,boundary=first_block+1;
+    if(instruction_pcs){if(index>=instruction_count||instruction_pcs[index]!=pc)return result;result.mapped_blocks=1;}
+    else {if(pc<base_pc||((pc-base_pc)&3))return result;index=(size_t)((pc-base_pc)>>2);}
+#define C_READ(offset) (*(uint64_t*)((unsigned char*)native_context+(offset)))
+#define C_WRITE(offset,v) (C_READ(offset)=(v))
+#define C_FLAGS(n) (flags=(flags&~UINT64_C(0xf0000000))|((n)&UINT64_C(0xf0000000)))
+#define C_ALU_IMM(bits,subtract,setflags) do {uint64_t a=(bits)==32?(uint32_t)C_READ(op->a):C_READ(op->a),b=(uint32_t)op->immediate,v,n=0; if(setflags){if(subtract)n=add_with_carry_nzcv(a,(~b)&mask_for_bits(bits),1,bits,&v);else n=add_with_carry_nzcv(a,b,0,bits,&v);C_FLAGS(n);}else v=(subtract)?a-b:a+b; C_WRITE(op->dst,(bits)==32?(uint32_t)v:v);}while(0)
+#define C_ALU_REG(bits,subtract,setflags) do {uint64_t a=(bits)==32?(uint32_t)C_READ(op->a):C_READ(op->a),b=C_READ(op->b)<<op->shift,v,n=0;if((bits)==32)b=(uint32_t)b;if(setflags){if(subtract)n=add_with_carry_nzcv(a,(~b)&mask_for_bits(bits),1,bits,&v);else n=add_with_carry_nzcv(a,b,0,bits,&v);C_FLAGS(n);}else v=(subtract)?a-b:a+b; C_WRITE(op->dst,(bits)==32?(uint32_t)v:v);}while(0)
+    static void *const dispatch[C_END+1]={[C_COLD]=&&compact_cold,
+[C_I32+0]=&&thread_C_I32_0,
+[C_I32+1]=&&thread_C_I32_1,
+[C_I32+2]=&&thread_C_I32_2,
+[C_I32+3]=&&thread_C_I32_3,
+[C_I64+0]=&&thread_C_I64_0,
+[C_I64+1]=&&thread_C_I64_1,
+[C_I64+2]=&&thread_C_I64_2,
+[C_I64+3]=&&thread_C_I64_3,
+[C_R32+0]=&&thread_C_R32_0,
+[C_R32+1]=&&thread_C_R32_1,
+[C_R32+2]=&&thread_C_R32_2,
+[C_R32+3]=&&thread_C_R32_3,
+[C_R64+0]=&&thread_C_R64_0,
+[C_R64+1]=&&thread_C_R64_1,
+[C_R64+2]=&&thread_C_R64_2,
+[C_R64+3]=&&thread_C_R64_3,
+[C_B]=&&thread_C_B,
+[C_BCOND]=&&thread_C_BCOND,
+[C_CBZ32]=&&thread_C_CBZ32,
+[C_CBZ64]=&&thread_C_CBZ64,
+[C_TBZ]=&&thread_C_TBZ,
+[C_BR]=&&thread_C_BR,
+[C_UDIV32]=&&thread_C_UDIV32,
+[C_UDIV64]=&&thread_C_UDIV64,
+[C_SDIV32]=&&thread_C_SDIV32,
+[C_SDIV64]=&&thread_C_SDIV64,
+[C_ADC32]=&&thread_C_ADC32,
+[C_ADC64]=&&thread_C_ADC64,
+[C_LD32]=&&thread_C_LD32,
+[C_LD64]=&&thread_C_LD64,
+[C_ST32]=&&thread_C_ST32,
+[C_ST64]=&&thread_C_ST64,
+[C_LOG32]=&&thread_C_LOG32,
+[C_LOG64]=&&thread_C_LOG64,
+[C_CCMP32]=&&thread_C_CCMP32,
+[C_CCMP64]=&&thread_C_CCMP64,
+[C_CCMPI32]=&&thread_C_CCMPI32,
+[C_CCMPI64]=&&thread_C_CCMPI64,
+[C_CSEL32]=&&thread_C_CSEL32,
+[C_CSEL64]=&&thread_C_CSEL64,
+[C_ADR]=&&thread_C_ADR,
+[C_ADRP]=&&thread_C_ADRP,
+[C_MOV32]=&&thread_C_MOV32,
+[C_MOV64]=&&thread_C_MOV64,
+[C_NOP]=&&thread_C_NOP,
+[C_PAIR32]=&&thread_C_PAIR32,
+[C_PAIR64]=&&thread_C_PAIR64,
+[C_REGOFF32]=&&thread_C_REGOFF32,
+[C_REGOFF64]=&&thread_C_REGOFF64,
+[C_LD8]=&&compact_cold,
+[C_LD16]=&&compact_cold,
+[C_ST8]=&&compact_cold,
+[C_ST16]=&&compact_cold,
+[C_REGOFF8]=&&compact_cold,
+[C_REGOFF16]=&&compact_cold,
+[C_LOGI32]=&&thread_C_LOGI32,
+[C_LOGI64]=&&thread_C_LOGI64,
+[C_BFM32]=&&thread_C_BFM32,
+[C_BFM64]=&&thread_C_BFM64,
+[C_VLOG]=&&thread_C_VLOG,
+[C_END]=&&thread_C_END};
+    const AVZNativeCompactOp *op;uint64_t next;int admitted=0;
+#define C_SYNC() do {if(admitted){size_t here=(size_t)(op-ops);result.steps+=here-index;index=here;pc=base_pc+4*here;next=pc+4;}}while(0)
+#define C_CONTROL_ADVANCE() do {if(admitted){result.steps++;pc=next;goto compact_block_done;}else C_ADVANCE();}while(0)
+#define C_DISPATCH() do { \
+    if(result.steps>=max_steps){result.status=AVZ_NATIVE_STATUS_MAX_STEPS;goto compact_block_done;} \
+    if(index>=instruction_count)goto compact_block_done; \
+    if(instruction_pcs&&block_offsets&&boundary<fused_block_count&&index==block_offsets[boundary]){ \
+        if(instruction_pcs[index]!=pc||!avz_native_execution_span_is_current(execution_span,code_token,&code_mutation_epoch,shared_token,&shared_code_mutation_epoch))goto compact_block_done; \
+        result.mapped_blocks++;boundary++; \
+    } \
+    admitted=!instruction_pcs&&native_context->checkpoint_backedges&&max_steps-result.steps>=instruction_count-index; \
+    op=&ops[index];next=pc+4;goto *dispatch[op->opcode<=C_END?op->opcode:C_COLD]; \
+}while(0)
+#define C_ADVANCE() do { \
+    if(admitted){op++;goto *dispatch[op->opcode];} \
+    result.steps++; \
+    if(next==pc+4){pc=next;index++;}else{if(native_context->checkpoint_backedges&&next<=pc){pc=next;goto compact_block_done;}pc=next;if(instruction_pcs){index++;if(index>=instruction_count||instruction_pcs[index]!=pc)goto compact_block_done;}else{if(pc<base_pc||((pc-base_pc)&3))goto compact_block_done;index=(size_t)((pc-base_pc)>>2);}} \
+    C_DISPATCH(); \
+}while(0)
+    C_DISPATCH();
+
+        thread_C_I32_0:;C_ALU_IMM(32,0,0);C_ADVANCE();thread_C_I32_1:;C_ALU_IMM(32,1,0);C_ADVANCE();thread_C_I32_2:;C_ALU_IMM(32,0,1);C_ADVANCE();thread_C_I32_3:;C_ALU_IMM(32,1,1);C_ADVANCE();
+        thread_C_I64_0:;C_ALU_IMM(64,0,0);C_ADVANCE();thread_C_I64_1:;C_ALU_IMM(64,1,0);C_ADVANCE();thread_C_I64_2:;C_ALU_IMM(64,0,1);C_ADVANCE();thread_C_I64_3:;C_ALU_IMM(64,1,1);C_ADVANCE();
+        thread_C_R32_0:;C_ALU_REG(32,0,0);C_ADVANCE();thread_C_R32_1:;C_ALU_REG(32,1,0);C_ADVANCE();thread_C_R32_2:;C_ALU_REG(32,0,1);C_ADVANCE();thread_C_R32_3:;C_ALU_REG(32,1,1);C_ADVANCE();
+        thread_C_R64_0:;C_ALU_REG(64,0,0);C_ADVANCE();thread_C_R64_1:;C_ALU_REG(64,1,0);C_ADVANCE();thread_C_R64_2:;C_ALU_REG(64,0,1);C_ADVANCE();thread_C_R64_3:;C_ALU_REG(64,1,1);C_ADVANCE();
+        thread_C_B:;C_SYNC();if(op->aux&1)cpu_state->x[30]=pc+4;next=pc+(int64_t)op->immediate;C_CONTROL_ADVANCE();
+        thread_C_BCOND:;C_SYNC();if(condition_holds(op->condition,flags))next=pc+(int64_t)op->immediate;C_CONTROL_ADVANCE();
+        thread_C_CBZ32:;C_SYNC();thread_C_CBZ64:;C_SYNC();{uint64_t v=C_READ(op->a);if(op->opcode==C_CBZ32)v=(uint32_t)v;if((v!=0)==!!(op->aux&1))next=pc+(int64_t)op->immediate;C_CONTROL_ADVANCE();}
+        thread_C_TBZ:;C_SYNC();if(((C_READ(op->a)>>op->shift)&1)==!!(op->aux&1))next=pc+(int64_t)op->immediate;C_CONTROL_ADVANCE();
+        thread_C_BR:;C_SYNC();{uint64_t target=C_READ(op->a);if(op->aux&1)cpu_state->x[30]=pc+4;next=target;C_CONTROL_ADVANCE();}
+        thread_C_UDIV32:;thread_C_UDIV64:;{uint64_t a=C_READ(op->a),b=C_READ(op->b);if(op->opcode==C_UDIV32){a=(uint32_t)a;b=(uint32_t)b;}C_WRITE(op->dst,b?a/b:0);C_ADVANCE();}
+        thread_C_SDIV32:;thread_C_SDIV64:;C_WRITE(op->dst,signed_divide_width(C_READ(op->a),C_READ(op->b),op->opcode==C_SDIV64?64:32));C_ADVANCE();
+        thread_C_ADC32:;thread_C_ADC64:;{unsigned bits=op->opcode==C_ADC64?64:32;uint64_t mask=mask_for_bits(bits),a=C_READ(op->a)&mask,b=C_READ(op->b)&mask,v;if(op->aux&1)b=(~b)&mask;uint64_t n=add_with_carry_nzcv(a,b,!!(flags&UINT64_C(0x20000000)),bits,&v);C_WRITE(op->dst,v);if(op->aux&2)C_FLAGS(n);C_ADVANCE();}
+        thread_C_LD32:;thread_C_LD64:;{C_SYNC();cpu_state->pc=pc;cpu_state->pstate=flags;uint64_t v;int ok=op->opcode==C_LD64?avz_native_sparse_ram_read64(memory_context,C_READ(op->a)+(int64_t)op->immediate,&v):avz_native_sparse_ram_read32(memory_context,C_READ(op->a)+(int64_t)op->immediate,&v);if(!ok)goto compact_done;C_WRITE(op->dst,v);C_ADVANCE();}
+        thread_C_ST32:;thread_C_ST64:;{C_SYNC();cpu_state->pc=pc;cpu_state->pstate=flags;int ok=op->opcode==C_ST64?avz_native_sparse_ram_write64(memory_context,C_READ(op->a)+(int64_t)op->immediate,C_READ(op->b)):avz_native_sparse_ram_write32(memory_context,C_READ(op->a)+(int64_t)op->immediate,(uint32_t)C_READ(op->b));if(!ok)goto compact_done;clear_exclusive_reservation(cpu_state);C_ADVANCE();}
+        thread_C_LOG32:;thread_C_LOG64:;{unsigned bits=op->opcode==C_LOG64?64:32;uint64_t mask=mask_for_bits(bits),a=C_READ(op->a)&mask,b=shifted_register_value(C_READ(op->b),op->condition,op->shift,bits),v;if(op->aux&4)b=(~b)&mask;switch(op->aux&3){case 0:v=a&b;break;case 1:v=a|b;break;case 2:v=a^b;break;default:v=a&b;C_FLAGS(((v&sign_bit_for_bits(bits))?UINT64_C(0x80000000):0)|(v==0?UINT64_C(0x40000000):0));break;}C_WRITE(op->dst,v);C_ADVANCE();}
+        thread_C_CCMP32:;thread_C_CCMP64:;thread_C_CCMPI32:;thread_C_CCMPI64:;{unsigned bits=(op->opcode==C_CCMP64||op->opcode==C_CCMPI64)?64:32;uint64_t n=(uint64_t)(op->condition>>4)<<28;if(condition_holds(op->condition&15,flags)){uint64_t mask=mask_for_bits(bits),a=C_READ(op->a)&mask,b=(op->opcode==C_CCMPI32||op->opcode==C_CCMPI64)?(uint32_t)op->immediate:C_READ(op->b)&mask,v;if(op->aux&1)b=(~b)&mask;n=add_with_carry_nzcv(a,b,op->aux&1,bits,&v);}C_FLAGS(n);C_ADVANCE();}
+        thread_C_CSEL32:;thread_C_CSEL64:;{uint64_t v=C_READ(op->a);if(!condition_holds(op->condition,flags)){v=C_READ(op->b);if((op->aux&3)==0){if(op->aux&4)v=~v;}else if((op->aux&3)==1)v=(op->aux&4)?-v:v+1;else goto compact_cold;}if(op->opcode==C_CSEL32)v=(uint32_t)v;C_WRITE(op->dst,v);C_ADVANCE();}
+        thread_C_ADR:;C_SYNC();C_WRITE(op->dst,pc+(int64_t)op->immediate);C_ADVANCE();thread_C_ADRP:;C_SYNC();C_WRITE(op->dst,(pc&~UINT64_C(4095))+(int64_t)op->immediate);C_ADVANCE();
+        thread_C_MOV32:;thread_C_MOV64:;{uint64_t mask=op->opcode==C_MOV64?UINT64_MAX:UINT32_MAX,imm=(uint64_t)(uint32_t)op->immediate<<op->shift,v;if(op->aux==0)v=~imm;else if(op->aux==2)v=imm;else if(op->aux==3)v=(C_READ(op->a)&~(UINT64_C(65535)<<op->shift))|imm;else goto compact_cold;C_WRITE(op->dst,v&mask);C_ADVANCE();}
+        thread_C_BFM32:;thread_C_BFM64:;{unsigned bits=op->opcode==C_BFM64?64:32,r=op->shift,s=op->condition;uint64_t mask=mask_for_bits(bits),source=C_READ(op->a)&mask,v,fieldmask;
+            if(s>=r){unsigned count=s-r+1;fieldmask=mask_for_bits(count);v=(source>>r)&fieldmask;if(op->aux==0&&count<bits&&(v&(UINT64_C(1)<<(count-1))))v|=~fieldmask;}
+            else{unsigned count=s+1,shift=bits-r;fieldmask=mask_for_bits(count)<<shift;v=(source<<shift)&fieldmask;if(op->aux==0){unsigned top=count+shift;if(top<bits&&(source&(UINT64_C(1)<<s)))v|=~mask_for_bits(top);}}
+            if(op->aux==1)v=(C_READ(op->b)&~fieldmask)|v;C_WRITE(op->dst,v&mask);C_ADVANCE();}
+        thread_C_LOGI32:;thread_C_LOGI64:;{unsigned bits=op->opcode==C_LOGI64?64:32;uint64_t mask=mask_for_bits(bits),a=C_READ(op->a)&mask,b=((uint64_t)op->b<<32)|(uint32_t)op->immediate,v;
+            switch(op->aux){case 0:v=a&b;break;case 1:v=a|b;break;case 2:v=a^b;break;default:v=a&b;C_FLAGS(((v&sign_bit_for_bits(bits))?UINT64_C(0x80000000):0)|(v==0?UINT64_C(0x40000000):0));break;}C_WRITE(op->dst,v&mask);C_ADVANCE();}
+        thread_C_NOP:;C_ADVANCE();
+
+        thread_C_VLOG:;avz_native_logical_vector_execute(cpu_state,op);C_ADVANCE();
+
+compact_cold:
+            C_SYNC();cpu_state->pc=pc;cpu_state->pstate=flags;
+            int execution_status=execute_decoded_instruction(&instructions[index],cpu_state,read_memory,write_memory,can_access_memory,read_system_register,write_system_register,execute_system_instruction,exception_return,synchronous_exception,wait,uses_fast_memory_context,memory_context);if(!execution_status){
+                pc=cpu_state->pc;flags=cpu_state->pstate;result.status=AVZ_NATIVE_STATUS_UNSUPPORTED;result.unsupported_instruction=instructions[index].raw;goto compact_done;
+            }
+            result.generic_dispatches++;next=cpu_state->pc;flags=cpu_state->pstate;
+            if(execution_status==AVZ_NATIVE_WAIT_YIELD){pc=next;result.steps++;result.status=AVZ_NATIVE_STATUS_YIELDED;goto compact_done;}
+            if(cpu_state->halted){pc=next;result.steps++;result.status=AVZ_NATIVE_STATUS_HALTED;goto compact_done;}
+            if(next!=pc+4)C_CONTROL_ADVANCE();
+            C_ADVANCE();
+
+        thread_C_PAIR32:;thread_C_PAIR64:;{
+            uint64_t base=C_READ(op->a),address=base+((op->aux&16)?0:(int64_t)op->immediate),first,second;
+            if(op->aux&1){
+                if(!avz_native_sparse_ram_read_pair_hit(memory_context,address,op->shift,&first,&second))goto compact_cold;
+                if(op->aux&2){first=(uint64_t)(int64_t)(int32_t)first;second=(uint64_t)(int64_t)(int32_t)second;}
+                C_WRITE(op->dst,first);C_WRITE(op->b,second);
+            }else{
+                if(!avz_native_sparse_ram_write_pair_hit(memory_context,address,op->shift,C_READ(op->dst),C_READ(op->b)))goto compact_cold;
+                clear_exclusive_reservation(cpu_state);
+            }
+            if(op->aux&8)C_WRITE(op->a,base+(int64_t)op->immediate);
+            C_ADVANCE();
+        }
+        thread_C_REGOFF32:;thread_C_REGOFF64:;{
+            uint64_t offset,value;unsigned width=op->opcode==C_REGOFF64?8:4;
+            if(!avz_native_hot_register_offset(C_READ(op->b),op->condition,op->shift,&offset))goto compact_cold;
+            uint64_t address=C_READ(op->a)+offset;C_SYNC();cpu_state->pc=pc;cpu_state->pstate=flags;
+            if(op->aux&1){
+                int ok=width==8?avz_native_sparse_ram_read64(memory_context,address,&value):avz_native_sparse_ram_read32(memory_context,address,&value);
+                if(!ok)goto compact_done;C_WRITE(op->dst,value);
+            }else{
+                int ok=width==8?avz_native_sparse_ram_write64(memory_context,address,C_READ(op->dst)):avz_native_sparse_ram_write32(memory_context,address,C_READ(op->dst));
+                if(!ok)goto compact_done;clear_exclusive_reservation(cpu_state);
+            }
+            C_ADVANCE();
+        }
+
+thread_C_END:;
+    result.steps+=instruction_count-index;index=instruction_count;pc=base_pc+4*instruction_count;
+    if(result.steps>=max_steps)result.status=AVZ_NATIVE_STATUS_MAX_STEPS;
+    goto compact_block_done;
+compact_block_done:;
+    AVZNativeDirectLink *edge=NULL;
+    if(native_context->continuation)edge=avz_compact_checkpoint_edge(native_context,native_context->continuation,&result,&pc,&flags,result.status==AVZ_NATIVE_STATUS_OUTSIDE_BLOCK,0);
+    if(edge){
+        cpu_state->pc=pc;cpu_state->pstate=flags;
+        if(avz_native_hot_stream_run(native_context,edge->prepared_ops,edge->prepared_count,pc,max_steps,result,&hot_callbacks,&result))return result;
+        instructions=edge->prepared_instructions;instruction_count=edge->prepared_count;
+        ops=edge->prepared_ops;base_pc=pc;index=0;instruction_pcs=NULL;block_offsets=NULL;
+        fused_block_count=0;result.status=AVZ_NATIVE_STATUS_OUTSIDE_BLOCK;
+        C_DISPATCH();
+    }
+    goto compact_finish;
+compact_done:
+    if(native_context->continuation)(void)avz_compact_checkpoint_edge(native_context,native_context->continuation,&result,&pc,&flags,0,0);
+compact_finish:;
+    cpu_state->pc=pc;cpu_state->pstate=flags;
+#undef C_SYNC
+#undef C_CONTROL_ADVANCE
+#undef C_ADVANCE
+#undef C_DISPATCH
+#undef C_READ
+#undef C_WRITE
+#undef C_FLAGS
+#undef C_ALU_IMM
+#undef C_ALU_REG
+    return result;
+
+}
+
+
+static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_span(
+    const AVZNativeInstruction *restrict instructions,
+    size_t instruction_count,
+    uint64_t base_pc,
+    uint64_t max_steps,
+    AVZNativeCPU *cpu_state,
+    AVZNativeMemoryReadCallback read_memory,
+    AVZNativeMemoryWriteCallback write_memory,
+    AVZNativeMemoryCanAccessCallback can_access_memory,
+    AVZNativeMemoryFillCallback fill_memory,
+    AVZNativeSystemRegisterReadCallback read_system_register,
+    AVZNativeSystemRegisterWriteCallback write_system_register,
+    AVZNativeSystemInstructionCallback execute_system_instruction,
+    AVZNativeExceptionReturnCallback exception_return,
+    AVZNativeSynchronousExceptionCallback synchronous_exception,
+    AVZNativeWaitCallback wait,
+    void *restrict memory_context,
+    uint8_t *restrict semantic_hints,
+    const uint8_t *restrict semantic_candidates,
+    const uint64_t *restrict instruction_pcs,
+    const uint16_t *restrict block_offsets,
+    size_t first_block,
+    size_t first_index,
+    size_t fused_block_count,
+    const AVZNativeBlockCache *block_cache,
+    uint64_t code_mutation_epoch,
+    uint64_t shared_code_mutation_epoch,
+    int uses_fast_memory_context,
+    const AVZNativeExecutionSpan *execution_span,
+    const AVZNativeCompactOp *restrict ops, AVZNativeExecutionContext *native_context
+) {
+    const ACEPlan *ace_plan = NULL;
+    ACEPlanTrial trial = {0};
+    int loop_candidate = 0;
+    if (native_context && native_context->ace_cache &&
+        !instruction_pcs && execution_span && execution_span->block && instruction_count &&
+        instruction_count <= AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS && cpu_state->pc == base_pc) {
+        const uint64_t *code = avz_native_block_cache_code_mutation_epoch_token(block_cache);
+        const uint64_t *shared = avz_native_block_cache_shared_code_mutation_epoch_token(block_cache);
+        AVZNativeBlockResult early = {.status = AVZ_NATIVE_STATUS_OUTSIDE_BLOCK};
+        if (!avz_native_execution_span_is_current(execution_span, code, &code_mutation_epoch,
+                                                  shared, &shared_code_mutation_epoch))
+            return early;
+        native_context->ace_stats.block_visits++;
+        ace_ir add;
+        unsigned counter;
+        loop_candidate = avz_ace_counted_loop_operands(instructions, instruction_count, &add, &counter);
+        ace_plan = ace_plan_sampled_lookup(native_context->ace_cache, instructions,
+                                           (unsigned)instruction_count, 0, &trial);
+        if (loop_candidate) trial = (ACEPlanTrial){0};
+        native_context->ace_stats.planned_blocks += ace_plan != NULL;
+    }
+    AVZNativeBlockResult result = avz_native_run_threaded_decoded_block_cpu_mapped_span_selected(
+        instructions, instruction_count, base_pc, max_steps, cpu_state,
+        read_memory, write_memory, can_access_memory, fill_memory, read_system_register,
+        write_system_register, execute_system_instruction, exception_return, synchronous_exception,
+        wait, memory_context, semantic_hints, semantic_candidates, instruction_pcs, block_offsets,
+        first_block, first_index, fused_block_count, block_cache, code_mutation_epoch,
+        shared_code_mutation_epoch, uses_fast_memory_context, execution_span, ops, native_context,
+        trial.arm == 1 ? NULL : ace_plan, loop_candidate);
+    if (trial.begin && result.steps == instruction_count && !result.unsupported_instruction &&
+        (!native_context->continuation || !native_context->continuation->used)) {
+        uint64_t end = ace_clock_ns();
+        if (end > trial.begin)
+            ace_plan_observe_time(native_context->ace_cache, ace_plan, trial.arm,
+                end - trial.begin, cpu_state->pc - base_pc, false);
+    }
+    return result;
+}
 
 static uint64_t avz_native_mix_u64(uint64_t value);
 
@@ -13347,6 +12474,13 @@ static inline void avz_native_sample_hot_pc(
     if ((context->hot_pc_sample_clock &
          (AVZ_NATIVE_HOT_PC_SAMPLE_INTERVAL - 1)) != 0) {
         return;
+    }
+
+    if (context->ace_profile && instruction_count && instruction_count <= AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS) {
+        size_t slot = context->ace_stats.profiled_blocks++ % AVZ_ACE_PROFILE_CAPACITY;
+        AVZACEProfileRow *row = &context->ace_profile[slot];
+        row->count = (uint8_t)instruction_count;
+        for (size_t i = 0; i < instruction_count; ++i) row->words[i] = instructions[i].raw;
     }
 
     uint64_t hash = avz_native_mix_u64(pc >> 2);
@@ -13412,6 +12546,17 @@ static inline void avz_native_sample_hot_pc(
     context->hot_pcs[victim].instruction3 =
         context->hot_pcs[victim].instruction_count > 3
             ? instructions[3].raw : 0;
+}
+
+/* Keep the disabled profiling guard before cross-TU metadata accessors.
+ * Function arguments are otherwise evaluated before sample_hot_pc can return. */
+static inline void avz_native_sample_block_hot_pc(
+    AVZNativeExecutionContext *context, const AVZNativeDecodedBlock *block
+) {
+    if (!context->hot_pc_profiling_enabled) return;
+    avz_native_sample_hot_pc(context, avz_native_decoded_block_pc(block),
+        avz_native_decoded_block_instructions(block),
+        avz_native_decoded_block_instruction_count(block));
 }
 
 static size_t avz_native_source_link_set_base(
@@ -13669,8 +12814,17 @@ static void avz_native_store_direct_link(
             avz_native_block_cache_code_mutation_epoch(cache),
         .shared_code_mutation_epoch =
             avz_native_block_cache_shared_code_mutation_epoch(cache),
-        .last_used = avz_native_next_direct_link_clock(context)
+        .last_used = avz_native_next_direct_link_clock(context),
+        .prepared_cache = cache,
+        .prepared_reset = avz_native_block_cache_reset_epoch(cache),
+        .prepared_count = (uint16_t)avz_native_decoded_block_instruction_count(target),
+        .prepared_instructions = avz_native_decoded_block_instructions(target),
+        .prepared_barrier = avz_native_decoded_block_is_chain_barrier(target)|(avz_native_decoded_block_requires_host_checkpoint(target)<<1)
     };
+    if(context->sparse_ram){
+        const AVZNativeCompactOp *ops=avz_native_decoded_block_compact_ops(cache,target);
+        if(ops&&!(ops[0].opcode&128u))slot->prepared_ops=ops;
+    }
 }
 
 static void avz_native_record_direct_link(
@@ -13680,7 +12834,8 @@ static void avz_native_record_direct_link(
     const AVZNativeDecodedBlock *target,
     uint64_t source_serial,
     uint64_t target_serial,
-    const AVZNativeBlockKey *target_key
+    const AVZNativeBlockKey *target_key,
+    int record_recent
 ) {
     size_t exact_base = avz_native_exact_link_set_base(
         source, source_serial, target_key
@@ -13698,6 +12853,9 @@ static void avz_native_record_direct_link(
         target_key
     );
 
+    /* The prepared stream follows the next PC, so it never queries the
+     * source-only table used to predict targets when composing superblocks. */
+    if (!record_recent) return;
     size_t recent_base = avz_native_source_link_set_base(
         source, source_serial
     );
@@ -13719,263 +12877,102 @@ AVZNativeExecutionContext *avz_native_execution_context_create(void) {
     return calloc(1, sizeof(AVZNativeExecutionContext));
 }
 
-void avz_native_execution_context_set_assembly_executor(
-    AVZNativeExecutionContext *context, uint8_t enabled) {
-    if (!context) return;
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-    atomic_store_explicit(&context->assembly_enabled, enabled && ag_available(), memory_order_relaxed);
-#else
-    (void)enabled;
-    atomic_store_explicit(&context->assembly_enabled, 0, memory_order_relaxed);
-#endif
-}
-AVZNativeAssemblyStatistics avz_native_execution_context_assembly_statistics(
-    const AVZNativeExecutionContext *context) {
-    if (!context) return (AVZNativeAssemblyStatistics){0};
-    return (AVZNativeAssemblyStatistics){
-        .enabled = atomic_load_explicit(&context->assembly_enabled, memory_order_relaxed),
-        .blocks = atomic_load_explicit(&context->assembly_blocks, memory_order_relaxed),
-        .steps = atomic_load_explicit(&context->assembly_steps, memory_order_relaxed),
-        .boundaries = atomic_load_explicit(&context->assembly_boundaries, memory_order_relaxed),
-        .faults = atomic_load_explicit(&context->assembly_faults, memory_order_relaxed)
-    };
-}
 
-void avz_native_execution_context_set_assembly_chaining(
-    AVZNativeExecutionContext *context, uint8_t enabled) {
-    if (!context) return;
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE && AG_SERVICE_CHAIN_ENABLE
-    atomic_store_explicit(&context->assembly_chaining_enabled,
-        enabled && ag_available(), memory_order_relaxed);
-#else
-    (void)enabled;
-    atomic_store_explicit(&context->assembly_chaining_enabled, 0, memory_order_relaxed);
-#endif
-}
-
-AVZNativeAssemblyChainStatistics avz_native_execution_context_assembly_chain_statistics(
-    const AVZNativeExecutionContext *context) {
-    if (!context) return (AVZNativeAssemblyChainStatistics){0};
-    return (AVZNativeAssemblyChainStatistics){
-        .enabled = atomic_load_explicit(&context->assembly_chaining_enabled, memory_order_relaxed),
-        .runs = atomic_load_explicit(&context->assembly_chain_runs, memory_order_relaxed),
-        .visits = atomic_load_explicit(&context->assembly_chain_visits, memory_order_relaxed),
-        .steps = atomic_load_explicit(&context->assembly_chain_steps, memory_order_relaxed),
-        .bounded_enabled = atomic_load_explicit(&context->assembly_bounded_enabled, memory_order_relaxed),
-        .bounded_runs = atomic_load_explicit(&context->assembly_bounded_runs, memory_order_relaxed),
-        .bounded_visits = atomic_load_explicit(&context->assembly_bounded_visits, memory_order_relaxed),
-        .bounded_steps = atomic_load_explicit(&context->assembly_bounded_steps, memory_order_relaxed)
-    };
-}
-
-void avz_native_execution_context_set_assembly_bounded(
-    AVZNativeExecutionContext *context, uint8_t enabled) {
-    if (!context) return;
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE && AG_SERVICE_CHAIN_ENABLE
-    atomic_store_explicit(&context->assembly_bounded_enabled,
-        enabled && ag_available(), memory_order_relaxed);
-#else
-    (void)enabled;
-    atomic_store_explicit(&context->assembly_bounded_enabled, 0, memory_order_relaxed);
-#endif
-}
-
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-typedef struct {
-    const AGProgram *program;
-    AGGuards proof;
-    uint64_t pc, instruction_count;
-} AVZNativePreparedAssembly;
-
-static AVZNativePreparedAssembly avz_native_prepare_assembly_block(
-    AVZNativeBlockCache *cache,
-    const AVZNativeDecodedBlock *block, int allow_memory,
-    const uint64_t *code_token, const uint64_t *shared_token,
-    uint64_t selected_code_epoch, uint64_t selected_shared_epoch) {
-    AVZNativePreparedAssembly prepared = {0};
-    /* These epochs precede selection/validation, not just program preparation.
-     * A later snapshot must not bless instructions selected before a code write. */
-    prepared.proof = (AGGuards){
-        .local = code_token,
-        .shared = {(const _Atomic uint64_t *)shared_token},
-        .expected = {selected_code_epoch, selected_shared_epoch}
-    };
-    prepared.pc = avz_native_decoded_block_pc(block);
-    prepared.instruction_count = avz_native_decoded_block_instruction_count(block);
-    prepared.program = avz_assembly_cache_program(cache, block, allow_memory);
-    return prepared;
-}
-static AVZNativeBlockResult avz_native_run_assembly_block(
-    AVZNativeExecutionContext *context, const AVZNativePreparedAssembly *prepared,
-    uint64_t requested_steps,
-    AVZNativeMemoryFastPath *memory) {
-    /* Borrowed only across callback-free owner code. ag_run_memory pins before
-     * any helper can evict/retire it; never carry this record over a checkpoint. */
-    if (!prepared->program || context->cpu.pc != prepared->pc)
-        return (AVZNativeBlockResult){.status = AVZ_TP_STATUS_REVALIDATE};
-    uint64_t limit = prepared->instruction_count;
-    if (limit > requested_steps) limit = requested_steps;
-    AVZNativeBlockResult result = ag_run_memory(prepared->program, limit, &context->cpu,
-        &prepared->proof, memory);
-    context->assembly_owner_blocks++;
-    context->assembly_statistics_dirty = 1;
-    context->assembly_owner_steps += result.steps;
-    if (result.status == AVZ_TP_STATUS_REVALIDATE)
-        context->assembly_owner_boundaries++;
-    if (result.status == AVZ_TP_STATUS_MEMORY_FAULT)
-        context->assembly_owner_faults++;
-    return result;
-}
-
-#if AG_SERVICE_CHAIN_ENABLE
-static AGServiceDecision avz_native_service_assembly_chain(
-    void *owner, const AGServiceBoundary *boundary, const AVZNativeCPU *cpu) {
-    AVZNativeMemoryFastPath *memory = owner;
-    /* This also catches up peer TLBI for register-only chains. It can retire
-     * the pinned graph, so the service runtime must revalidate before resuming. */
-    int irq = avz_native_memory_fast_path_advance_time(
-        memory, boundary->retired_delta, cpu->pstate);
-    ag_profile_mark(AG_PROFILE_ADVANCE_TIME);
-    uint64_t allowance = UINT64_MAX;
-    const AVZNativeArchitecturalState *state = &memory->architectural_state;
-    if (!irq && !(cpu->pstate & 0x80u) && !memory->counter_clock.frequency &&
-        state->timer_cycles_per_instruction) {
-        const uint64_t controls[2] = {state->cntp_ctl_el0, state->cntv_ctl_el0};
-        const uint64_t compares[2] = {state->cntp_cval_el0, state->cntv_cval_el0};
-        for (size_t i = 0; i < 2; i++) {
-            if ((controls[i] & 3u) != 1u) continue;
-            if (compares[i] <= state->counter_ticks) {
-                irq = 1;
-                break;
-            }
-            uint64_t distance = compares[i] - state->counter_ticks;
-            uint64_t cycles = state->timer_cycles_per_instruction;
-            /* Ceiling division without overflowing distance + cycles - 1. */
-            uint64_t steps = distance / cycles + (distance % cycles != 0);
-            if (steps < allowance) allowance = steps;
-        }
+AVZNativeACEStatistics avz_native_execution_context_ace_statistics(const AVZNativeExecutionContext *ctx) {
+    AVZNativeACEStatistics stats = ctx ? ctx->ace_stats : (AVZNativeACEStatistics){0};
+    if (ctx && ctx->ace_cache) {
+        stats.cache_lookups = ctx->ace_cache->lookups;
+        stats.cache_hits = ctx->ace_cache->hits;
+        stats.constructions = ctx->ace_cache->constructions;
+        stats.promotions = ctx->ace_cache->promotions;
+        stats.demotions = ctx->ace_cache->demotions;
+        stats.evictions = ctx->ace_cache->evictions;
+        stats.cache_bytes = sizeof(*ctx->ace_cache);
+        stats.cache_admission_skips = ctx->ace_cache->admission_skips;
+        stats.construction_ns = ctx->ace_cache->construction_ns;
+        stats.scalar_samples = ctx->ace_cache->scalar_samples;
+        stats.fused_samples = ctx->ace_cache->fused_samples;
+        stats.scalar_sample_ns = ctx->ace_cache->scalar_ns;
+        stats.fused_sample_ns = ctx->ace_cache->fused_ns;
+        stats.timing_demotions = ctx->ace_cache->timing_demotions;
+        stats.hint_hits = ctx->ace_cache->hint_hits;
+        stats.negative_hint_hits = ctx->ace_cache->negative_hint_hits;
+        stats.lookup_samples = ctx->ace_cache->lookup_samples;
+        stats.lookup_ns = ctx->ace_cache->lookup_ns;
+        stats.miss_samples = ctx->ace_cache->miss_samples;
+        stats.miss_lookup_ns = ctx->ace_cache->miss_lookup_ns;
+        stats.miss_block_samples = ctx->ace_cache->miss_block_samples;
+        stats.miss_block_ns = ctx->ace_cache->miss_block_ns;
     }
-    ag_profile_mark(AG_PROFILE_ALLOWANCE);
-    return (AGServiceDecision){
-        .next_steps = irq ? 0 : allowance,
-        .action = irq ? AG_SERVICE_IRQ : AG_SERVICE_CONTINUE
-    };
+    return stats;
 }
 
-static AGServiceDecision avz_native_service_assembly_bounded(
-    void *owner, const AGServiceBoundary *boundary, const AVZNativeCPU *cpu) {
-    AVZNativeMemoryFastPath *memory = owner;
-    AGServiceDecision decision = avz_native_service_assembly_chain(owner, boundary, cpu);
-    /* Preserve the existing host-clock polling contract even in register-only
-     * loops. advance_time refreshes/reset this count before we compute it. */
-    if (memory->counter_clock.frequency && decision.action == AG_SERVICE_CONTINUE) {
-        uint64_t pending = memory->counter_refresh_instructions;
-        uint64_t remaining = pending < 1024 ? 1024 - pending : 1;
-        if (remaining < decision.next_steps) decision.next_steps = remaining;
+AVZNativeExecutionContext *avz_native_execution_context_create_full_system(void) {
+    AVZNativeExecutionContext *ctx = avz_native_execution_context_create();
+    if (!ctx) return NULL;
+    ctx->hot_pc_profiling_enabled = 1;
+    ctx->ace_cache = ace_plan_cache_create();
+    ctx->ace_profile = calloc(AVZ_ACE_PROFILE_CAPACITY, sizeof(*ctx->ace_profile));
+    return ctx;
+}
+
+int avz_native_execution_context_load_ace_cache(AVZNativeExecutionContext *ctx, const char *path) {
+    return ctx && ctx->ace_cache && path && ace_plan_cache_load(ctx->ace_cache, path);
+}
+
+int avz_native_execution_context_save_ace_cache(AVZNativeExecutionContext *ctx, const char *path) {
+    return ctx && ctx->ace_cache && path && ace_plan_cache_save(ctx->ace_cache, path);
+}
+
+static bool avz_ace_store_profile(int fd, const void *source) {
+    const AVZNativeExecutionContext *ctx = source;
+    uint64_t end = ctx->ace_stats.profiled_blocks;
+    uint64_t start = end > AVZ_ACE_PROFILE_CAPACITY ? end - AVZ_ACE_PROFILE_CAPACITY : 0;
+    for (uint64_t i = start; i < end; ++i) {
+        const AVZACEProfileRow *row = &ctx->ace_profile[i % AVZ_ACE_PROFILE_CAPACITY];
+        char line[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS * 9 + 1];
+        for (unsigned j = 0; j < row->count; ++j)
+            snprintf(line + j * 9, 10, "%08x%c", row->words[j], j + 1 == row->count ? '\n' : ' ');
+        if (!ace_store_write(fd, (const uint8_t *)line, 9 * row->count)) return false;
     }
-    return decision;
+    return true;
 }
-#endif
 
-static void avz_native_publish_assembly_statistics(AVZNativeExecutionContext *context) {
-    /* All valid-slice exits converge here, including zero-progress/fault exits.
-     * As before, individual counters are race-safe, not a transactional snapshot. */
-    if (!context->assembly_statistics_dirty) return;
-    atomic_store_explicit(&context->assembly_blocks, context->assembly_owner_blocks, memory_order_relaxed);
-    atomic_store_explicit(&context->assembly_steps, context->assembly_owner_steps, memory_order_relaxed);
-    atomic_store_explicit(&context->assembly_boundaries, context->assembly_owner_boundaries, memory_order_relaxed);
-    atomic_store_explicit(&context->assembly_faults, context->assembly_owner_faults, memory_order_relaxed);
-    atomic_store_explicit(&context->assembly_chain_runs, context->assembly_owner_chain_runs, memory_order_relaxed);
-    atomic_store_explicit(&context->assembly_chain_visits, context->assembly_owner_chain_visits, memory_order_relaxed);
-    atomic_store_explicit(&context->assembly_chain_steps, context->assembly_owner_chain_steps, memory_order_relaxed);
-    atomic_store_explicit(&context->assembly_bounded_runs, context->assembly_owner_bounded_runs, memory_order_relaxed);
-    atomic_store_explicit(&context->assembly_bounded_visits, context->assembly_owner_bounded_visits, memory_order_relaxed);
-    atomic_store_explicit(&context->assembly_bounded_steps, context->assembly_owner_bounded_steps, memory_order_relaxed);
-    context->assembly_statistics_dirty = 0;
+int avz_native_execution_context_save_ace_profile(const AVZNativeExecutionContext *ctx, const char *path) {
+    return ctx && ctx->ace_profile && ace_store_replace(path, ctx, avz_ace_store_profile);
 }
-#endif
 
-void avz_native_execution_context_set_threaded_prototype(
+void avz_native_execution_context_set_cache_preserving_callbacks(
+    AVZNativeExecutionContext *context, uint8_t enabled
+) {
+    if (context != NULL) context->cpu.cache_preserving_callbacks = enabled != 0;
+}
+
+void avz_native_execution_context_set_native_fp_environment(
     AVZNativeExecutionContext *context, uint8_t enabled
 ) {
     if (context == NULL) return;
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-    atomic_store_explicit(&context->threaded_prototype_enabled,
-        enabled != 0 && avz_tp_available(), memory_order_relaxed);
-#else
-    (void)enabled;
-    atomic_store_explicit(&context->threaded_prototype_enabled, 0, memory_order_relaxed);
-#endif
+    context->cpu.native_fp_environment = enabled != 0;
+    if (enabled) {
+        context->cpu.fpcr &= AVZ_NATIVE_FPCR_ENVIRONMENT_MASK;
+        context->cpu.fpsr &= AVZ_NATIVE_FPSR_ENVIRONMENT_MASK;
+    }
 }
 
-AVZNativeThreadedPrototypeStatistics avz_native_execution_context_threaded_statistics(
-    const AVZNativeExecutionContext *context
-) {
-    if (context == NULL) return (AVZNativeThreadedPrototypeStatistics){0};
-    return (AVZNativeThreadedPrototypeStatistics){
-        .enabled = atomic_load_explicit(&context->threaded_prototype_enabled, memory_order_relaxed),
-        .blocks = atomic_load_explicit(&context->threaded_prototype_blocks, memory_order_relaxed),
-        .steps = atomic_load_explicit(&context->threaded_prototype_steps, memory_order_relaxed),
-        .memory_enabled = atomic_load_explicit(&context->threaded_memory_enabled, memory_order_relaxed),
-        .memory_boundaries = atomic_load_explicit(&context->threaded_memory_boundaries, memory_order_relaxed),
-        .memory_faults = atomic_load_explicit(&context->threaded_memory_faults, memory_order_relaxed)
-    };
-}
-
-void avz_native_execution_context_set_threaded_memory(
+void avz_native_execution_context_set_local_el0_registers(
     AVZNativeExecutionContext *context, uint8_t enabled
 ) {
+    if (context != NULL) context->cpu.local_el0_registers = enabled != 0;
+}
+
+void avz_native_execution_context_set_atomic_callback(
+    AVZNativeExecutionContext *context, AVZNativeAtomicInstructionCallback callback,
+    void *opaque
+) {
     if (context == NULL) return;
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-    atomic_store_explicit(&context->threaded_memory_enabled,
-        enabled != 0 && avz_tp_available(), memory_order_relaxed);
-#else
-    (void)enabled;
-    atomic_store_explicit(&context->threaded_memory_enabled, 0, memory_order_relaxed);
-#endif
+    context->cpu.atomic_instruction = callback;
+    context->cpu.atomic_instruction_context = opaque;
 }
-
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-static const AVZThreadedPrototype *avz_native_prepare_threaded_block(
-    AVZNativeExecutionContext *context, AVZNativeBlockCache *cache,
-    const AVZNativeDecodedBlock *block, int allow_memory
-) {
-    if (!atomic_load_explicit(&context->threaded_prototype_enabled, memory_order_relaxed))
-        return NULL;
-    return avz_native_block_cache_threaded_program_with_memory(cache, block,
-        allow_memory && atomic_load_explicit(&context->threaded_memory_enabled,
-                                            memory_order_relaxed));
-}
-
-static AVZNativeBlockResult avz_native_run_threaded_prototype_block(
-    AVZNativeExecutionContext *context, AVZNativeBlockCache *cache,
-    const AVZNativeDecodedBlock *block, uint64_t requested_steps,
-    AVZNativeMemoryFastPath *memory
-) {
-    /* A host checkpoint may have invalidated the earlier eligibility lookup. */
-    uint64_t code_epoch = avz_native_block_cache_code_mutation_epoch(cache);
-    uint64_t shared_epoch = avz_native_block_cache_shared_code_mutation_epoch(cache);
-    const AVZThreadedPrototype *program =
-        avz_native_prepare_threaded_block(context, cache, block, memory != NULL);
-    if (program == NULL || context->cpu.pc != avz_native_decoded_block_pc(block))
-        return (AVZNativeBlockResult){.status = AVZ_NATIVE_STATUS_OUTSIDE_BLOCK};
-    /* At most one block's worth of instructions, including backward branches.
-     * Re-enter the existing cache validation/timer/checkpoint path afterwards.
-     * Pure arithmetic cannot invoke callbacks or invalidate its own snapshot. */
-    uint64_t limit = avz_native_decoded_block_instruction_count(block);
-    if (limit > requested_steps) limit = requested_steps;
-    AVZNativeBlockResult result = avz_tp_run_guarded(program, limit, &context->cpu,
-        memory, cache, code_epoch, shared_epoch);
-    if (result.status == AVZ_TP_STATUS_REVALIDATE)
-        atomic_fetch_add_explicit(&context->threaded_memory_boundaries, 1, memory_order_relaxed);
-    if (result.status == AVZ_TP_STATUS_MEMORY_FAULT)
-        atomic_fetch_add_explicit(&context->threaded_memory_faults, 1, memory_order_relaxed);
-    result.generic_dispatches = 0;
-    atomic_fetch_add_explicit(&context->threaded_prototype_blocks, 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&context->threaded_prototype_steps, result.steps, memory_order_relaxed);
-    return result;
-}
-#endif
 
 void avz_native_execution_context_destroy(AVZNativeExecutionContext *context) {
     if (context == NULL) {
@@ -13984,6 +12981,9 @@ void avz_native_execution_context_destroy(AVZNativeExecutionContext *context) {
     for (size_t index = 0; index < AVZ_NATIVE_SUPERBLOCK_COUNT; index++) {
         free(context->superblocks[index].instructions);
     }
+    free(context->resident_dispatch);
+    ace_plan_cache_free(context->ace_cache);
+    free(context->ace_profile);
     free(context);
 }
 
@@ -14048,6 +13048,7 @@ void avz_native_execution_context_load_with_exclusive_generation(
     if (context == 0 || x31 == 0) {
         return;
     }
+    context->sparse_ram=NULL;context->guard_window=NULL;context->compact_zero=0;context->compact_discard=0;
     copy_registers_to_cpu(
         &context->cpu,
         x31,
@@ -14066,6 +13067,11 @@ void avz_native_execution_context_load_with_exclusive_generation(
     context->cpu.exclusive_generation = exclusive_valid != 0
         ? exclusive_generation
         : 0;
+    avz_native_execution_context_reset_chain(context);
+}
+
+void avz_native_execution_context_reset_chain(AVZNativeExecutionContext *context) {
+    if (!context) return;
     context->last_block = NULL;
     context->last_block_serial = 0;
 }
@@ -14373,19 +13379,21 @@ static AVZNativeExecutionSpan avz_native_selected_execution_span(
     AVZNativeBlockCache *cache, const AVZNativeDecodedBlock *block,
     const AVZNativeBlockKey *key
 ) {
+    const uint64_t *serial_token = avz_native_decoded_block_serial_token(cache, block);
     return (AVZNativeExecutionSpan) {
         .cache = cache, .block = block, .key = *key,
-        .serial_token = avz_native_decoded_block_serial_token(cache, block),
-        .serial = avz_native_decoded_block_serial(cache, block),
+        .serial_token = serial_token,
+        .serial = serial_token ? *serial_token : 0,
         .reset_epoch = avz_native_block_cache_reset_epoch(cache)
     };
 }
 
-static const AVZNativeSuperblock *avz_native_find_superblock(
+__attribute__((noinline))
+static AVZNativeSuperblock *avz_native_find_superblock_slow(
     AVZNativeExecutionContext *context,
     AVZNativeBlockCache *cache,
     const AVZNativeBlockKey *key,
-    int *front_hit
+    int *front_hit, size_t front_index
 ) {
     if (front_hit != NULL) {
         *front_hit = 0;
@@ -14396,7 +13404,6 @@ static const AVZNativeSuperblock *avz_native_find_superblock(
     uint64_t shared_code_mutation_epoch =
         avz_native_block_cache_shared_code_mutation_epoch(cache);
     uint64_t reset_epoch = avz_native_block_cache_reset_epoch(cache);
-    size_t front_index = avz_native_superblock_front_index(context, key);
     AVZNativeSuperblock *superblock = avz_native_validate_superblock(
         context->superblock_front[front_index],
         cache,
@@ -14451,7 +13458,44 @@ static AVZNativeSuperblock *avz_native_select_superblock_slot(
     return &context->superblocks[base + way];
 }
 
-static const AVZNativeSuperblock *avz_native_compose_superblock(
+/* A reset advances the code epoch, so the original reset epoch suffices
+ * for a front hit with matching live code epochs. Entries whose proof
+ * relies on decoder residency also need the decoder mutation epoch. */
+static inline AVZNativeSuperblock *avz_native_find_superblock(
+    AVZNativeExecutionContext *context, AVZNativeBlockCache *cache,
+    const AVZNativeBlockKey *key, int *front_hit, uint64_t reset_epoch,
+    uint64_t code_epoch, uint64_t shared_epoch
+) {
+    const size_t index = avz_native_superblock_front_index(context, key);
+    AVZNativeSuperblock *front = context->superblock_front[index];
+    if (front && front->valid && !front->requires_cache_residency &&
+        front->cache == cache && front->reset_epoch == reset_epoch &&
+        front->code_mutation_epoch == code_epoch &&
+        front->shared_code_mutation_epoch == shared_epoch &&
+        avz_native_block_keys_match(&front->key, key)) {
+        *front_hit = 1;
+        return front;
+    }
+    return avz_native_find_superblock_slow(context, cache, key, front_hit, index);
+}
+
+/* Each composition receives fresh positions, even if the trace slot or its
+ * backing allocation was reused. The counter belongs to the context and
+ * survives disabling or restoring ACE. Zero disables hints on older traces. */
+static uint32_t avz_ace_reserve_positions(AVZNativeExecutionContext *context, uint32_t count) {
+    if (context->ace_trace_last > UINT32_MAX - count) {
+        for (size_t i = 0; i < AVZ_NATIVE_SUPERBLOCK_COUNT; ++i)
+            context->superblocks[i].ace_trace_first = 0;
+        if (context->ace_cache)
+            memset(context->ace_cache->hints, 0, sizeof(context->ace_cache->hints));
+        context->ace_trace_last = 0;
+    }
+    uint32_t first = context->ace_trace_last + 1;
+    context->ace_trace_last += count;
+    return first;
+}
+
+static AVZNativeSuperblock *avz_native_compose_superblock(
     AVZNativeExecutionContext *context,
     AVZNativeBlockCache *cache,
     const AVZNativeBlockKey *key_template,
@@ -14573,8 +13617,9 @@ static const AVZNativeSuperblock *avz_native_compose_superblock(
     size_t pc_bytes = instruction_count * sizeof(uint64_t);
     size_t hint_bytes = instruction_count * sizeof(uint8_t);
     size_t candidate_bytes = instruction_count * sizeof(uint8_t);
+    size_t compact_bytes=context->sparse_ram?instruction_count*sizeof(AVZNativeCompactOp)+_Alignof(AVZNativeCompactOp)-1:0;
     AVZNativeInstruction *instructions = malloc(
-        instruction_bytes + pc_bytes + hint_bytes + candidate_bytes
+        instruction_bytes + pc_bytes + hint_bytes + candidate_bytes + compact_bytes
     );
     if (instructions == NULL) {
         return NULL;
@@ -14584,6 +13629,9 @@ static const AVZNativeSuperblock *avz_native_compose_superblock(
     );
     uint8_t *semantic_hints = (uint8_t *)(instruction_pcs + instruction_count);
     uint8_t *semantic_candidates = semantic_hints + instruction_count;
+    AVZNativeCompactOp *compact_ops=NULL;
+    if(compact_bytes){uintptr_t start=(uintptr_t)(semantic_candidates+instruction_count);start=(start+_Alignof(AVZNativeCompactOp)-1)&~(uintptr_t)(_Alignof(AVZNativeCompactOp)-1);compact_ops=(AVZNativeCompactOp*)start;}
+
     memset(semantic_hints, 0, hint_bytes);
     memset(semantic_candidates, AVZ_NATIVE_SEMANTIC_NONE, candidate_bytes);
     size_t destination = 0;
@@ -14594,12 +13642,32 @@ static const AVZNativeSuperblock *avz_native_compose_superblock(
             avz_native_decoded_block_trace_semantic_candidates(blocks[slot]);
         size_t count = avz_native_decoded_block_instruction_count(blocks[slot]);
         uint64_t pc = avz_native_decoded_block_pc(blocks[slot]);
+        /* Cached operands are PC-relative and use this context's fixed CPU
+         * layout. Copy exactly the body, excluding its flat-stream sentinel.
+         * A constituent's first-byte semantic marker is recomputed below for
+         * the composed trace's own semantic-candidate policy. */
+        const AVZNativeCompactOp *block_compact = compact_ops && count >= 4
+            ? avz_native_decoded_block_compact_ops(cache, blocks[slot]) : NULL;
+        if (block_compact != NULL) {
+            memcpy(compact_ops + destination, block_compact,
+                   count * sizeof(*compact_ops));
+            compact_ops[destination].opcode &= 127u;
+        } else if (compact_ops != NULL) {
+            for (size_t index = 0; index < count; index++)
+                compact_ops[destination + index] = compact_prepare(&block_instructions[index]);
+        }
         for (size_t index = 0; index < count; index++, destination++) {
             instructions[destination] = block_instructions[index];
             instruction_pcs[destination] = pc + index * 4u;
             semantic_candidates[destination] = block_semantic_candidates == NULL
                 ? AVZ_NATIVE_SEMANTIC_NONE
                 : block_semantic_candidates[index];
+            /* The compact interpreter uses a different stream and its own
+             * eligibility checks. Preserve every existing semantic shortcut. */
+            if (!compact_ops && semantic_candidates[destination] == AVZ_NATIVE_SEMANTIC_NONE &&
+                count - index <= 5)
+                semantic_candidates[destination] = avz_classify_trace_suffix(
+                    block_instructions + index, count - index);
         }
     }
     if (generation != avz_native_block_cache_generation(cache) ||
@@ -14674,6 +13742,9 @@ static const AVZNativeSuperblock *avz_native_compose_superblock(
     composed->instruction_pcs = instruction_pcs;
     composed->semantic_hints = semantic_hints;
     composed->semantic_candidates = semantic_candidates;
+    composed->compact_ops=compact_ops;
+    if(compact_ops){int semantic=0;for(size_t i=0;i<instruction_count;i++)semantic|=semantic_candidates[i]!=0;if(semantic)compact_ops[0].opcode|=128;}
+
     composed->key = *key_template;
     composed->cache = cache;
     composed->reset_epoch = avz_native_block_cache_reset_epoch(cache);
@@ -14685,6 +13756,7 @@ static const AVZNativeSuperblock *avz_native_compose_superblock(
     composed->requires_cache_residency =
         (uint8_t)requires_cache_residency;
     composed->instruction_count = (uint16_t)instruction_count;
+    composed->ace_trace_first = avz_ace_reserve_positions(context, (uint32_t)block_count);
     for (size_t slot = 0; slot < block_count; slot++) {
         composed->blocks[slot] = blocks[slot];
         composed->serial_tokens[slot] =
@@ -14700,6 +13772,7 @@ static const AVZNativeSuperblock *avz_native_compose_superblock(
     for (size_t slot = 0; slot <= block_count; slot++) {
         composed->block_offsets[slot] = block_offsets[slot];
     }
+    composed->miss_count = 0;
     composed->valid = 1;
     context->superblock_front[
         avz_native_superblock_front_index(context, key_template)
@@ -14749,14 +13822,10 @@ AVZNativeChainResult avz_native_execution_context_run_cached_chain(
         return chain;
     }
 
-    /* Cache/token storage and memory binding outlive a slice. Both C and
-     * assembly need pre-selection epochs; avoid accessor calls per block. */
+    /* Cache/token storage and memory binding outlive a slice;
+     * avoid accessor calls per block. */
     const uint64_t *selected_code_token = avz_native_block_cache_code_mutation_epoch_token(cache);
     const uint64_t *selected_shared_token = avz_native_block_cache_shared_code_mutation_epoch_token(cache);
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-    /* Executor switches are changed only while the vCPU is stopped. */
-    int assembly_enabled = atomic_load_explicit(&context->assembly_enabled, memory_order_relaxed) != 0;
-#endif
     while (chain.steps < max_steps && chain.blocks < max_blocks) {
         if (context->cpu.halted) {
             chain.status = AVZ_NATIVE_STATUS_HALTED;
@@ -14782,9 +13851,11 @@ AVZNativeChainResult avz_native_execution_context_run_cached_chain(
             );
         chain.decode_status = decode_status;
         if (block == 0) {
-            chain.status = decode_status == AVZ_NATIVE_BLOCK_DECODE_UNSUPPORTED
-                ? AVZ_NATIVE_STATUS_UNSUPPORTED
-                : AVZ_NATIVE_STATUS_OUTSIDE_BLOCK;
+            chain.status = decode_status == AVZ_NATIVE_BLOCK_DECODE_RESOURCE_FAILURE
+                ? AVZ_NATIVE_STATUS_RESOURCE_FAILURE
+                : decode_status == AVZ_NATIVE_BLOCK_DECODE_UNSUPPORTED
+                    ? AVZ_NATIVE_STATUS_UNSUPPORTED
+                    : AVZ_NATIVE_STATUS_OUTSIDE_BLOCK;
             chain.unsupported_instruction = unsupported;
             break;
         }
@@ -14793,21 +13864,6 @@ AVZNativeChainResult avz_native_execution_context_run_cached_chain(
             avz_native_selected_execution_span(cache, block, &key);
         uint64_t remaining_steps = max_steps - chain.steps;
         AVZNativeBlockResult block_result;
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-        AVZNativePreparedAssembly assembly = {0};
-        if (assembly_enabled)
-            assembly = avz_native_prepare_assembly_block(cache, block, 0,
-                selected_code_token, selected_shared_token, selected_code_epoch, selected_shared_epoch);
-        if (assembly.program) {
-            block_result = avz_native_run_assembly_block(context, &assembly, remaining_steps, NULL);
-        } else
-#endif
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-        if (avz_native_prepare_threaded_block(context, cache, block, 0) != NULL) {
-            block_result = avz_native_run_threaded_prototype_block(
-                context, cache, block, remaining_steps, NULL);
-        } else
-#endif
         {
             block_result = avz_native_run_threaded_decoded_block_cpu_mapped_span(
                 avz_native_decoded_block_instructions(block),
@@ -14828,8 +13884,8 @@ AVZNativeChainResult avz_native_execution_context_run_cached_chain(
                 memory_context,
                 NULL,
                 avz_native_decoded_block_semantic_candidates(block),
-                NULL, NULL, 0, cache, selected_code_epoch, selected_shared_epoch,
-                0, &execution_span
+                NULL, NULL, 0, 0, 0, cache, selected_code_epoch, selected_shared_epoch,
+                0, &execution_span, context->sparse_ram?avz_native_decoded_block_compact_ops(cache,block):NULL, context
             );
         }
         chain.steps += block_result.steps;
@@ -14844,7 +13900,7 @@ AVZNativeChainResult avz_native_execution_context_run_cached_chain(
         chain.fast_path_hits += block_result.fast_path_hits;
         chain.blocks++;
         chain.status = block_result.status;
-        if (chain.status == AVZ_TP_STATUS_REVALIDATE)
+        if (chain.status == AVZ_NATIVE_STATUS_REVALIDATE)
             chain.status = AVZ_NATIVE_STATUS_OUTSIDE_BLOCK;
         if (native_irq_due &&
             chain.status != AVZ_NATIVE_STATUS_HALTED &&
@@ -14855,7 +13911,7 @@ AVZNativeChainResult avz_native_execution_context_run_cached_chain(
         if (chain.status == AVZ_NATIVE_STATUS_HALTED ||
             chain.status == AVZ_NATIVE_STATUS_UNSUPPORTED ||
             chain.status == AVZ_NATIVE_STATUS_YIELDED ||
-            block_result.status == AVZ_TP_STATUS_REVALIDATE ||
+            block_result.status == AVZ_NATIVE_STATUS_REVALIDATE ||
             block_result.status == AVZ_NATIVE_STATUS_MAX_STEPS ||
             block_result.steps == 0 ||
             avz_native_block_is_chain_barrier(block)) {
@@ -14867,10 +13923,42 @@ AVZNativeChainResult avz_native_execution_context_run_cached_chain(
         chain.status == AVZ_NATIVE_STATUS_OUTSIDE_BLOCK) {
         chain.status = AVZ_NATIVE_STATUS_MAX_STEPS;
     }
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-    if (assembly_enabled) avz_native_publish_assembly_statistics(context);
-#endif
     return chain;
+}
+
+
+/* A composed trace predicts the same successor on every visit. Only retire a
+ * prediction after a sustained run of identical, early branch exits. A budget
+ * stop, fault, or partial block gives no evidence of a different successor. */
+static inline int avz_native_retrain_superblock(
+    AVZNativeSuperblock *trace, const AVZNativeBlockResult *result,
+    size_t blocks, size_t limit, uint64_t next_pc
+) {
+    enum { early_blocks = 6, matching_exits = 24 };
+    if (!blocks || blocks > early_blocks || blocks >= limit ||
+        result->status != AVZ_NATIVE_STATUS_OUTSIDE_BLOCK ||
+        result->steps != trace->block_offsets[blocks] ||
+        next_pc == trace->instruction_pcs[trace->block_offsets[blocks]]) {
+        trace->miss_count = 0;
+        return 0;
+    }
+    if (!trace->miss_count || trace->miss_block != blocks ||
+        trace->miss_pc != next_pc) {
+        trace->miss_block = (uint8_t)blocks;
+        trace->miss_pc = next_pc;
+        trace->miss_count = 1;
+        return 0;
+    }
+    if (++trace->miss_count < matching_exits) return 0;
+    trace->miss_count = 0;
+    /* Composition repeats the first edge of a cycle. Changing a later
+     * occurrence of the same source would break its correct prefix. */
+    const size_t source = blocks - 1;
+    for (size_t i = 0; i < source; ++i) {
+        if (trace->blocks[i] == trace->blocks[source]) return 0;
+    }
+    trace->valid = 0;
+    return 1;
 }
 
 static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkpointed_impl(
@@ -14922,40 +14010,22 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
         return chain;
     }
 
+    int retrain_successor = 0;
     uint64_t block_step_limit = initial_block_step_limit;
     uint64_t checkpoint_steps = 0;
     uint64_t checkpoint_blocks = 0;
     const AVZNativeDecodedBlock *previous_block = context->last_block;
     uint64_t previous_serial = context->last_block_serial;
-    const AVZNativeSuperblock *active_superblock = NULL;
+    AVZNativeSuperblock *active_superblock = NULL;
     const uint64_t *selected_code_token = avz_native_block_cache_code_mutation_epoch_token(cache);
     const uint64_t *selected_shared_token = avz_native_block_cache_shared_code_mutation_epoch_token(cache);
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-    int assembly_enabled = atomic_load_explicit(&context->assembly_enabled, memory_order_relaxed) != 0;
-#if AG_SERVICE_CHAIN_ENABLE
-    int assembly_chaining = assembly_enabled && uses_fast_memory_context &&
-        atomic_load_explicit(&context->assembly_chaining_enabled, memory_order_relaxed) != 0;
-    int assembly_bounded = assembly_chaining &&
-        atomic_load_explicit(&context->assembly_bounded_enabled, memory_order_relaxed) != 0;
-    AVZNativeMemoryFastPath *assembly_memory = assembly_chaining ? memory_context : NULL;
-    const _Atomic uint64_t *selected_translation_token =
-        assembly_memory && assembly_memory->guest_memory
-            ? &assembly_memory->guest_memory->translation_epoch : NULL;
-#endif
-#endif
+    const uint64_t reset_epoch = avz_native_block_cache_reset_epoch(cache);
     while (chain.steps < max_steps && chain.blocks < max_blocks) {
         if (context->cpu.halted) {
             chain.status = AVZ_NATIVE_STATUS_HALTED;
             break;
         }
 
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE && AG_SERVICE_CHAIN_ENABLE
-        /* A register-only cached successor can otherwise avoid the fetch/MMU
-         * path that normally catches up peer TLBI. Synchronize before capture,
-         * never update a captured proof to bless previously selected code. */
-        if (assembly_chaining)
-            avz_native_memory_fast_path_synchronize_translations(assembly_memory);
-#endif
         AVZNativeBlockKey key = *key_template;
         key.pc = context->cpu.pc;
         key.current_el = (uint8_t)((context->cpu.pstate >> 2) & 0x3u);
@@ -14963,26 +14033,42 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
         uint64_t selected_code_epoch = *selected_code_token;
         uint64_t selected_shared_epoch = selected_shared_token == NULL ? 0 :
             __atomic_load_n(selected_shared_token, __ATOMIC_ACQUIRE);
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE && AG_SERVICE_CHAIN_ENABLE
-        uint64_t selected_translation_epoch = selected_translation_token
-            ? atomic_load_explicit(selected_translation_token, memory_order_acquire) : 0;
-#endif
         uint32_t decode_status = AVZ_NATIVE_BLOCK_DECODE_FETCH_FAULT;
         uint32_t unsupported = 0;
         const AVZNativeDecodedBlock *block = NULL;
         int superblock_front_hit = 0;
-        active_superblock = avz_native_find_superblock(
-            context,
-            cache,
-            &key,
-            &superblock_front_hit
-        );
+        active_superblock = NULL;
+        const int prepared_chain = avz_use_hot_stream(context) && checkpoint_block_interval == 1 &&
+            !context->hot_pc_profiling_enabled && context->cpu.cache_preserving_callbacks &&
+            context->sparse_ram && context->sparse_ram->enabled && memory_context == context->sparse_ram &&
+            read_memory == avz_native_sparse_ram_read && write_memory == avz_native_sparse_ram_write;
+        AVZNativeResidentDispatch *resident=context->guard_window?context->resident_dispatch:NULL;
+        AVZNativeDirectLink *resident_slot=resident&&resident->cache==cache
+            ?avz_native_resident_slot(resident,key.pc):NULL;
+        if(resident_slot&&avz_native_resident_is_current(resident_slot,key.pc,reset_epoch,
+               selected_code_epoch,selected_shared_epoch)&&avz_native_block_keys_match(&resident_slot->target_key,&key)){
+            resident->entry_hits++;
+            block=resident_slot->target;
+            decode_status=AVZ_NATIVE_BLOCK_DECODE_OK;
+        }else if(!prepared_chain){
+            active_superblock = avz_native_find_superblock(
+                context,cache,&key,&superblock_front_hit,reset_epoch,
+                selected_code_epoch,selected_shared_epoch);
+        }
         if (active_superblock != NULL) {
             decode_status = AVZ_NATIVE_BLOCK_DECODE_OK;
+            /* A trace hit bypasses normal successor learning. Use the same
+             * serial and code validation as an ordinary decoded edge. */
+            if (retrain_successor && previous_block && previous_serial) {
+                avz_native_decoded_block_record_successor(
+                    cache, previous_block, previous_serial,
+                    active_superblock->blocks[0], active_superblock->serials[0]);
+            }
             chain.superblock_hits++;
             chain.superblock_front_hits +=
                 (uint64_t)superblock_front_hit;
         }
+        retrain_successor = 0;
         if (active_superblock == NULL && block == NULL &&
             previous_block != NULL && previous_serial != 0) {
             uint64_t embedded_serial = 0;
@@ -15052,14 +14138,14 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
                         block,
                         target_serial
                     );
-                    avz_native_record_direct_link(
+                    if(!prepared_chain)avz_native_record_direct_link(
                         context,
                         cache,
                         previous_block,
                         block,
                         previous_serial,
                         target_serial,
-                        &key
+                        &key,1
                     );
                 }
             }
@@ -15068,26 +14154,40 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
         if (active_superblock == NULL && block == NULL) {
             previous_block = NULL;
             previous_serial = 0;
-            chain.status = decode_status == AVZ_NATIVE_BLOCK_DECODE_UNSUPPORTED
-                ? AVZ_NATIVE_STATUS_UNSUPPORTED
-                : AVZ_NATIVE_STATUS_OUTSIDE_BLOCK;
+            chain.status = decode_status == AVZ_NATIVE_BLOCK_DECODE_RESOURCE_FAILURE
+                ? AVZ_NATIVE_STATUS_RESOURCE_FAILURE
+                : decode_status == AVZ_NATIVE_BLOCK_DECODE_UNSUPPORTED
+                    ? AVZ_NATIVE_STATUS_UNSUPPORTED
+                    : AVZ_NATIVE_STATUS_OUTSIDE_BLOCK;
             chain.unsupported_instruction = unsupported;
             break;
         }
         AVZNativeExecutionSpan execution_span =
             avz_native_selected_execution_span(cache, block, &key);
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-        int threaded_eligible = active_superblock == NULL &&
-            avz_native_prepare_threaded_block(context, cache, block, uses_fast_memory_context) != NULL;
-#endif
-        if (active_superblock == NULL
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-            && !threaded_eligible
-#endif
-        ) {
+        if(resident_slot){
+            const AVZNativeDecodedBlock *head=active_superblock?active_superblock->blocks[0]:block;
+            if(!resident_slot->prepared_ops||resident_slot->target!=head||
+               !avz_native_resident_is_current(resident_slot,key.pc,reset_epoch,selected_code_epoch,selected_shared_epoch)){
+                const AVZNativeCompactOp *ops=avz_native_decoded_block_compact_ops(cache,head);
+                const uint64_t *serial=avz_native_decoded_block_serial_token(cache,head);
+                if(ops&&(prepared_chain||!(ops[0].opcode&128))&&serial&&*serial){
+                    *resident_slot=(AVZNativeDirectLink){
+                        .target=head,.target_serial_token=serial,.target_serial=*serial,.target_key=key,
+                        .code_mutation_epoch=selected_code_epoch,.shared_code_mutation_epoch=selected_shared_epoch,
+                        .prepared_reset=reset_epoch,.prepared_ops=ops,
+                        .prepared_instructions=avz_native_decoded_block_instructions(head),
+                        .prepared_count=avz_native_decoded_block_instruction_count(head),
+                        .prepared_barrier=avz_native_block_is_chain_barrier(head)|
+                            (avz_native_block_requires_host_checkpoint(head)<<1)
+                    };
+                }
+            }
+        }
+        if (!prepared_chain && active_superblock == NULL && (!resident_slot||
+             !avz_native_resident_is_current(resident_slot,key.pc,reset_epoch,selected_code_epoch,selected_shared_epoch))) {
             uint64_t block_serial =
                 avz_native_decoded_block_serial(cache, block);
-            const AVZNativeSuperblock *composed =
+            AVZNativeSuperblock *composed =
                 avz_native_compose_superblock(
                     context,
                     cache,
@@ -15157,55 +14257,26 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
             : remaining_steps;
         uint64_t executed_blocks = 1;
         uint64_t fused_block_limit = 0;
-        uint64_t timer_accounted_steps = 0;
-        int ran_assembly_chain = 0;
-        int assembly_chain_irq = 0;
+        uint64_t prefix_steps = 0;
+        size_t first_c_block = 0;
+        context->checkpoint_backedges=checkpoint_block_interval==1&&context->sparse_ram&&
+            memory_context==context->sparse_ram&&read_memory==avz_native_sparse_ram_read&&write_memory==avz_native_sparse_ram_write;
         AVZNativeBlockResult block_result;
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-        /* Select only after the last pre-execution checkpoint. Ordinary
-         * assembly preserves C composition; opt-in chaining may replace a
-         * wholly covered, accelerator-free trace. No callback precedes its pin. */
-        AVZNativePreparedAssembly assembly = {0};
-        const AVZNativeDecodedBlock *assembly_block = block;
-#if AG_SERVICE_CHAIN_ENABLE
-        AGServiceChain *assembly_graph = NULL;
-        if (assembly_chaining && active_superblock != NULL)
-            assembly_block = active_superblock->blocks[0];
-#endif
-        if (assembly_enabled && (active_superblock == NULL
-#if AG_SERVICE_CHAIN_ENABLE
-            || assembly_chaining
-#endif
-        ))
-            assembly = avz_native_prepare_assembly_block(cache, assembly_block,
-                uses_fast_memory_context, selected_code_token, selected_shared_token,
-                selected_code_epoch, selected_shared_epoch);
-#if AG_SERVICE_CHAIN_ENABLE
-        if (assembly_chaining && assembly.program && selected_translation_token) {
-            AGGuards proof = assembly.proof;
-            proof.shared[1] = selected_translation_token;
-            proof.expected[2] = selected_translation_epoch;
-            assembly_graph = avz_assembly_cache_service_chain(cache, assembly_block, &key,
-                assembly_memory, &proof);
-            if (assembly_graph && active_superblock != NULL) {
-                /* Retain C semantic accelerators and mixed traces in their
-                 * entirety. A graph admits only ordinary eligible blocks and
-                 * must cover every resident member before replacing a trace. */
-                for (size_t slot = 0; slot < active_superblock->count; slot++) {
-                    if (!avz_assembly_cache_service_chain_contains(cache,
-                            active_superblock->blocks[slot], active_superblock->serials[slot])) {
-                        assembly_graph = NULL;
-                        break;
-                    }
-                }
-                if (assembly_graph) {
-                    active_superblock = NULL;
-                    block = assembly_block;
-                }
-            }
+        AVZCompactContinuation continuation;continuation.used=0;continuation.stopped=0;
+        const AVZNativeDecodedBlock *entry_block=active_superblock?active_superblock->blocks[0]:block;
+        if(checkpoint_block_interval==1&&checkpoint_steps==0&&checkpoint_blocks==0&&
+           requested_steps==remaining_steps&&(prepared_chain||requested_steps>(active_superblock?active_superblock->block_offsets[1]:avz_native_decoded_block_instruction_count(entry_block)))&&context->sparse_ram&&context->sparse_ram->enabled&&
+           context->cpu.cache_preserving_callbacks&&!context->hot_pc_profiling_enabled&&
+           memory_context==context->sparse_ram&&read_memory==avz_native_sparse_ram_read&&write_memory==avz_native_sparse_ram_write){
+            uint64_t serial=avz_native_decoded_block_serial(cache,entry_block);
+            if(previous_block&&previous_serial&&avz_native_serial_token_matches(avz_native_decoded_block_serial_token(cache,previous_block),previous_serial)&&avz_native_decoded_block_code_is_current(cache,previous_block))
+                avz_native_record_direct_link(context,cache,previous_block,entry_block,previous_serial,serial,&key,!prepared_chain);
+            continuation=(AVZCompactContinuation){.cache=cache,.ram=context->sparse_ram,.key_template=key_template,.checkpoint=checkpoint,.checkpoint_context=checkpoint_context,
+                .prior_steps=chain.steps,.prior_blocks=chain.blocks,.max_steps=remaining_steps,.max_blocks=max_blocks-chain.blocks,.reset_epoch=reset_epoch,
+                .code_token=selected_code_token,.shared_token=selected_shared_token,
+                .started_blocks=1,.source=entry_block,.source_serial=serial,.source_barrier=avz_native_block_is_chain_barrier(entry_block)|(avz_native_block_requires_host_checkpoint(entry_block)<<1),.next_limit=block_step_limit};
+            context->continuation=&continuation;
         }
-#endif
-#endif
         if (active_superblock != NULL && active_superblock->count >= 2) {
             fused_block_limit = active_superblock->count;
             uint64_t block_budget = max_blocks - chain.blocks;
@@ -15219,17 +14290,16 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
             if (fused_block_limit > checkpoint_block_budget) {
                 fused_block_limit = checkpoint_block_budget;
             }
-            uint16_t fused_instruction_count =
-                active_superblock->block_offsets[fused_block_limit];
+            size_t c_block_limit = fused_block_limit;
             execution_span.block = NULL;
             execution_span.superblock = active_superblock;
             execution_span.reset_epoch = active_superblock->reset_epoch;
             execution_span.key = active_superblock->key;
             block_result = avz_native_run_threaded_decoded_block_cpu_mapped_span(
                 active_superblock->instructions,
-                fused_instruction_count,
+                active_superblock->block_offsets[c_block_limit],
                 active_superblock->instruction_pcs[0],
-                requested_steps,
+                requested_steps - prefix_steps,
                 &context->cpu,
                 read_memory,
                 write_memory,
@@ -15246,18 +14316,21 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
                 active_superblock->semantic_candidates,
                 active_superblock->instruction_pcs,
                 active_superblock->block_offsets,
-                fused_block_limit,
+                first_c_block,
+                prefix_steps,
+                c_block_limit,
                 cache,
                 active_superblock->code_mutation_epoch,
                 active_superblock->shared_code_mutation_epoch,
-                uses_fast_memory_context, &execution_span
+                uses_fast_memory_context, &execution_span, active_superblock->compact_ops, context
             );
             chain.superblock_dispatches++;
-            executed_blocks = block_result.mapped_blocks;
-            if (executed_blocks > fused_block_limit) {
-                executed_blocks = fused_block_limit;
-            }
-            for (uint64_t slot = 0; slot < executed_blocks; slot++) {
+            block_result.steps += prefix_steps;
+            size_t last_c_block = first_c_block + block_result.mapped_blocks;
+            if (last_c_block > fused_block_limit) last_c_block = fused_block_limit;
+            if (!prefix_steps || last_c_block > executed_blocks) executed_blocks = last_c_block;
+            for (uint64_t slot = first_c_block;
+                 context->hot_pc_profiling_enabled && slot < last_c_block; slot++) {
                 avz_native_sample_hot_pc(
                     context,
                     active_superblock->instruction_pcs[
@@ -15272,77 +14345,11 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
                     )
                 );
             }
-            chain.superblock_blocks += executed_blocks;
+            chain.superblock_blocks += last_c_block - first_c_block;
+            retrain_successor = avz_native_retrain_superblock(
+                active_superblock, &block_result, last_c_block, c_block_limit,
+                context->cpu.pc);
         }
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-        else if (assembly.program) {
-            avz_native_sample_hot_pc(context, avz_native_decoded_block_pc(block),
-                avz_native_decoded_block_instructions(block),
-                avz_native_decoded_block_instruction_count(block));
-#if AG_SERVICE_CHAIN_ENABLE
-            if (assembly_graph) {
-                uint64_t visit_budget = checkpoint_block_interval > checkpoint_blocks
-                    ? checkpoint_block_interval - checkpoint_blocks : 1;
-                AGServiceLimits limits = {
-                    .steps = remaining_steps,
-                    .checkpoint_steps = checkpoint_remaining,
-                    .visits = max_blocks - chain.blocks,
-                    .checkpoint_visits = visit_budget
-                };
-                AGServiceResult result = assembly_bounded
-                    ? avz_assembly_cache_service_chain_run_bounded(cache, assembly_graph, limits,
-                        &context->cpu, avz_native_service_assembly_bounded, assembly_memory)
-                    : avz_assembly_cache_service_chain_run(cache, assembly_graph, limits,
-                        &context->cpu, avz_native_service_assembly_chain, assembly_memory);
-                if (result.stop == AG_SERVICE_STOP_PREPARATION) {
-                    /* No callback or instruction ran. Optional allocation
-                     * failure must not become a zero-progress retry loop. */
-                    block_result = avz_native_run_assembly_block(context, &assembly,
-                        requested_steps, assembly_memory);
-                } else {
-                    ran_assembly_chain = 1;
-                    block_result = result.architectural;
-                    executed_blocks = result.visits;
-                    timer_accounted_steps = result.timer_accounted_steps;
-                    assembly_chain_irq = result.service_action == AG_SERVICE_IRQ;
-                    /* A bounded graph stopping is not a VM yield. Let the existing
-                     * outer checkpoint determine whether the execution slice ends. */
-                    if (result.stop == AG_SERVICE_STOP_STEPS ||
-                        result.stop == AG_SERVICE_STOP_VISITS ||
-                        result.stop == AG_SERVICE_STOP_CHECKPOINT ||
-                        (assembly_bounded && result.stop == AG_SERVICE_STOP_ALLOWANCE &&
-                         result.service_action == AG_SERVICE_CONTINUE))
-                        block_result.status = AVZ_NATIVE_STATUS_MAX_STEPS;
-                    context->assembly_owner_chain_runs++;
-                    context->assembly_owner_chain_visits += result.visits;
-                    context->assembly_owner_chain_steps += block_result.steps;
-                    if (assembly_bounded) {
-                        context->assembly_owner_bounded_runs++;
-                        context->assembly_owner_bounded_visits += result.visits;
-                        context->assembly_owner_bounded_steps += block_result.steps;
-                    }
-                    context->assembly_owner_blocks += result.visits;
-                    context->assembly_owner_steps += block_result.steps;
-                    context->assembly_owner_boundaries += block_result.status == AVZ_TP_STATUS_REVALIDATE;
-                    context->assembly_owner_faults += block_result.status == AVZ_TP_STATUS_MEMORY_FAULT;
-                    context->assembly_statistics_dirty = 1;
-                }
-            } else
-#endif
-            block_result = avz_native_run_assembly_block(context, &assembly, requested_steps,
-                uses_fast_memory_context ? memory_context : NULL);
-        }
-#endif
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-        else if (threaded_eligible) {
-            avz_native_sample_hot_pc(context, avz_native_decoded_block_pc(block),
-                avz_native_decoded_block_instructions(block),
-                avz_native_decoded_block_instruction_count(block));
-            block_result = avz_native_run_threaded_prototype_block(
-                context, cache, block, requested_steps,
-                uses_fast_memory_context ? memory_context : NULL);
-        }
-#endif
         else {
             block_result = avz_native_run_threaded_decoded_block_cpu_mapped_span(
                 avz_native_decoded_block_instructions(block),
@@ -15363,43 +14370,39 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
                 memory_context,
                 NULL,
                 avz_native_decoded_block_semantic_candidates(block),
-                NULL, NULL, 0, cache, selected_code_epoch, selected_shared_epoch,
-                uses_fast_memory_context, &execution_span
+                NULL, NULL, 0, 0, 0, cache, selected_code_epoch, selected_shared_epoch,
+                uses_fast_memory_context, &execution_span, context->sparse_ram?avz_native_decoded_block_compact_ops(cache,block):NULL, context
             );
-            avz_native_sample_hot_pc(
-                context,
-                avz_native_decoded_block_pc(block),
-                avz_native_decoded_block_instructions(block),
-                avz_native_decoded_block_instruction_count(block)
-            );
+            avz_native_sample_block_hot_pc(context, block);
         }
+        context->continuation=NULL;
+        if(continuation.used){executed_blocks=continuation.started_blocks;block_step_limit=continuation.next_limit;chain.direct_link_hits+=continuation.hits;}
+        context->checkpoint_backedges=0;
         chain.steps += block_result.steps;
-        int native_irq_due = assembly_chain_irq;
-        if (uses_fast_memory_context &&
-            (!ran_assembly_chain || timer_accounted_steps < block_result.steps))
-            native_irq_due |= avz_native_memory_fast_path_advance_time(
-                memory_context, block_result.steps - timer_accounted_steps, context->cpu.pstate);
+        int native_irq_due = 0;
+        if (uses_fast_memory_context)
+            native_irq_due = avz_native_memory_fast_path_advance_time(
+                memory_context, block_result.steps, context->cpu.pstate);
         chain.generic_dispatches += block_result.generic_dispatches;
         chain.fast_path_steps += block_result.fast_path_steps;
         chain.fast_path_hits += block_result.fast_path_hits;
         chain.blocks += executed_blocks;
         chain.status = block_result.status;
-        if (chain.status == AVZ_TP_STATUS_REVALIDATE)
+        if (chain.status == AVZ_NATIVE_STATUS_REVALIDATE)
             chain.status = AVZ_NATIVE_STATUS_OUTSIDE_BLOCK;
         if (native_irq_due &&
             chain.status != AVZ_NATIVE_STATUS_HALTED &&
             chain.status != AVZ_NATIVE_STATUS_UNSUPPORTED &&
-            chain.status != AVZ_TP_STATUS_MEMORY_FAULT)
+            chain.status != AVZ_NATIVE_STATUS_MEMORY_FAULT)
             chain.status = AVZ_NATIVE_STATUS_YIELDED;
         chain.unsupported_instruction = block_result.unsupported_instruction;
-        checkpoint_steps += block_result.steps;
-        checkpoint_blocks += executed_blocks;
-        if (ran_assembly_chain) {
-            /* Service/helper callbacks may have recycled the root. Never use
-             * a borrowed decoded pointer after the graph releases its pin. */
-            previous_block = NULL;
-            previous_serial = 0;
-        } else if (fused_block_limit != 0 && executed_blocks != 0) {
+        if(!continuation.used){checkpoint_steps += block_result.steps;checkpoint_blocks += executed_blocks;}
+        if(continuation.used){
+            previous_block=continuation.source;previous_serial=continuation.source_serial;
+            if(continuation.source_barrier||avz_native_block_cache_reset_epoch(cache)!=continuation.reset_epoch||
+               !avz_native_serial_token_matches(avz_native_decoded_block_serial_token(cache,previous_block),previous_serial)) {previous_block=NULL;previous_serial=0;}
+        }
+        else if (fused_block_limit != 0 && executed_blocks != 0) {
             size_t last_slot = (size_t)(executed_blocks - 1);
             const uint64_t *serial_token =
                 active_superblock->serial_tokens[last_slot];
@@ -15418,13 +14421,13 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
             previous_block = NULL;
             previous_serial = 0;
         } else {
-            uint64_t block_serial =
-                avz_native_decoded_block_serial(cache, block);
+            uint64_t block_serial = execution_span.block == block && execution_span.serial_token
+                ? *execution_span.serial_token : avz_native_decoded_block_serial(cache, block);
             previous_block = block_serial != 0 ? block : NULL;
             previous_serial = block_serial;
         }
-        if (chain_barrier || block_result.status == AVZ_TP_STATUS_REVALIDATE ||
-            block_result.status == AVZ_TP_STATUS_MEMORY_FAULT) {
+        if (chain_barrier || block_result.status == AVZ_NATIVE_STATUS_REVALIDATE ||
+            block_result.status == AVZ_NATIVE_STATUS_MEMORY_FAULT) {
             previous_block = NULL;
             previous_serial = 0;
         }
@@ -15434,15 +14437,15 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
         int must_checkpoint =
             checkpoint_steps >= block_step_limit ||
             checkpoint_blocks >= checkpoint_block_interval ||
-            block_result.status == AVZ_TP_STATUS_REVALIDATE ||
-            block_result.status == AVZ_TP_STATUS_MEMORY_FAULT ||
+            block_result.status == AVZ_NATIVE_STATUS_REVALIDATE ||
+            block_result.status == AVZ_NATIVE_STATUS_MEMORY_FAULT ||
             chain.status == AVZ_NATIVE_STATUS_HALTED ||
             chain.status == AVZ_NATIVE_STATUS_UNSUPPORTED ||
             chain.status == AVZ_NATIVE_STATUS_YIELDED ||
             block_result.steps == 0 ||
             chain.steps >= max_steps ||
             host_checkpoint_barrier;
-        if (must_checkpoint) {
+        if (must_checkpoint && !continuation.used) {
             block_step_limit = checkpoint(
                 checkpoint_context,
                 checkpoint_steps,
@@ -15459,8 +14462,9 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
         if (chain.status == AVZ_NATIVE_STATUS_HALTED ||
             chain.status == AVZ_NATIVE_STATUS_UNSUPPORTED ||
             chain.status == AVZ_NATIVE_STATUS_YIELDED ||
-            block_result.status == AVZ_TP_STATUS_MEMORY_FAULT ||
+            block_result.status == AVZ_NATIVE_STATUS_MEMORY_FAULT ||
             block_result.steps == 0 ||
+            continuation.stopped ||
             (must_checkpoint && block_step_limit == 0) ||
             chain.steps >= max_steps ||
             (block_result.status != AVZ_NATIVE_STATUS_MAX_STEPS &&
@@ -15486,9 +14490,6 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
         chain.status == AVZ_NATIVE_STATUS_OUTSIDE_BLOCK) {
         chain.status = AVZ_NATIVE_STATUS_MAX_STEPS;
     }
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-    if (assembly_enabled) avz_native_publish_assembly_statistics(context);
-#endif
     return chain;
 }
 
