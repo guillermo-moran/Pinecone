@@ -1,169 +1,199 @@
-# Pinecone
+# Pinecone on iOS
 
-Pinecone is an internal iOS hardware test harness for arm64viz.
-The app starts Alpine Linux directly. The bundled full-system build loads Phosh
-and presents a full-screen desktop and a PL011 `ttyAMA0` terminal. With staged assets,
-Kernarium hosts Alpine with a native Linux kernel.
+The `MobileOSHost` scheme builds **Pinecone** (`me.gmoran.pinecone`).
+It connects the Alpine desktop to a Metal view, a serial terminal, touch
+and keyboard input. Start with [how Alpine boots](../../../README.md#how-alpine-boots)
+to choose the assets you need.
 
-It does not replace iOS, alter the device boot chain, use private entitlements,
-or escape the application sandbox.
+Use Xcode on an Apple silicon Mac. The app targets iOS 17+. Check the minimum
+OS of every native framework against the destination. Run commands below
+from the **repository root**.
 
-## What It Tests
+## Native kernel assets
 
-- ARM64VizCore running on iPhone hardware.
-- `LinuxDirectBootAdapter` loading an ARM64 Linux `Image`.
-- Generated binary FDT address and size.
-- Minimal initramfs handing off to the persistent Alpine root and its shell.
-- Bundled ext4 `rootfs.ext4` attached through virtio-mmio block for the
-  persistent-root track.
-- Live PL011 output and receive injection from the SwiftUI terminal.
+A native build needs a runtime and its graphics frameworks for the destination,
+an Alpine base filesystem and a separate disposable overlay seed. If you have
+a complete staged set, skip to [embedding](#embed-the-assets).
 
-## Runtime Boundary
+### Prepare Simulator frameworks
 
-Swift is the native iOS container, VM bridge, and host shell surface. The guest
-runtime is the bundled open Linux shell image:
+The Simulator helper takes a dedicated runtime source checkout and an
+extracted Linux 6.18 ARM64 kernel bundle with 4 KiB pages. The bundle must
+contain `kernel-artifact.json` and `kernel/vmlinux` with the matching bridge
+ABI. Supply the matching aarch64 boot archive as well. The full-system
+`Image` and initramfs use a different boot interface.
 
-- `artifacts/linux-shell/out/Image`
-- `artifacts/linux-shell/out/initramfs-minimal-ttyinit.cpio`
-- `artifacts/linux-shell/out/rootfs.ext4`
-
-The app seeds a writable `rootfs.ext4` copy under Application Support and boots
-the persistent-root path:
-
-```text
-console=ttyAMA0 root=/dev/vda rw rootwait rdinit=/init earlycon=pl011,mmio32,0x9000000 loglevel=7 ignore_loglevel print-fatal-signals=1 printk.time=1
-```
-
-The host also passes the current Unix time. Display opens automatically,
-and Phosh launches when the shell is ready. The controls still provide access
-to the boot console.
-
-The terminal view prints guest UART output only. Host status, step count, and
-errors stay outside the console stream.
-
-### Native kernel runtime
-
-Pinecone looks for `NativeKernel/alpine/manifest.json` in Documents and
-the app bundle. When found, Pinecone starts Alpine through Kernarium.
-If validation or loading fails, Pinecone shows a boot error. A build with
-no staged manifest runs the bundled ARM64 machine. Simulator development
-can point `PINECONE_NATIVE_KERNEL_ASSETS` at the staging root.
-
-The native runtime receives a live Metal view attached to Pinecone's window.
-The existing terminal and display controls switch the visible surface. Console
-output, console input, touch cancellation, multitouch and keyboard events use
-the runtime API. The runtime's guest graphics stack owns rendering into its
-Metal view. Pinecone stores the native overlay under
-`Documents/NativeKernelState/alpine`. The native guest formats the overlay at
-boot. The bundled full-system VM keeps its own persistent root disk.
-
-On iPhone Duo, launch Pinecone on either screen. Folding or unfolding
-resizes the running desktop. The host fits the last frame during the
-transition and cancels touches that began in the old coordinate space.
-The closed display uses the whole cover in either orientation. Tap the
-sliders at the top left of the native display to open the controls.
-The expanded menu and terminal stay inside the safe area. With less
-vertical space the actions use two columns. The system keyboard reduces
-the available workspace.
-
-Live guest resizing requires Phoc 0.57.0-r13 and a Virtual-1 profile with
-scale 1 and no pinned mode. Earlier guests may keep their original mode.
-See [native display testing](../../../docs/native-kernel.md#resizing-the-native-display).
-
-An inactive scene cancels guest contacts and holds GPU submissions. Alpine
-keeps running through brief interruptions. Entering the background requests
-resident guest suspension on a serialized task. The GPU stays gated until
-the scene is active again. Only the terminal view observes serial output.
-Stop waits for outstanding lifecycle operations before Alpine can restart.
-The runtime reports suspension and guest storage confirmation separately.
-An unsuccessful suspension appears as a host error. If UIKit expires the background task, an immediate GPU
-hold completes before Pinecone ends that task.
-
-Simulator builds automatically use the staged `NativeKernel/alpine` and
-`frameworks` directories under the repository's `.build/alpine-native/simulator`.
-The simulator assets are never selected automatically for a device build.
-To embed from a different location, set both
-`PINECONE_NATIVE_KERNEL_ASSETS` and `PINECONE_NATIVE_KERNEL_FRAMEWORKS`. The
-framework directory must contain the runtime and its complete set of sliced
-dependencies for the selected Apple platform. The build validates each
-framework's platform before embedding and signing it. Device provisioning must
-support the increased memory limit and extended virtual addressing entitlements
-declared in `Sources/Pinecone.entitlements`.
-
-Embedding preserves sparse guest disk files. A receipt identifies the exact
-guest resources and frameworks owned by the native embedding step. Removing
-both the manual configuration and the staged manifest removes those owned artifacts on the next build,
-so a reused build directory does not retain stale native assets.
-
-Artifact preparation and upstream attribution are described in
-[`docs/native-kernel.md`](../../../docs/native-kernel.md).
-
-## Build
-
-### Current Physical-Device Test Configuration
-
-- The full-system path runs the kernel and applications through Pinecone's C
-  interpreter. The on-screen **C interp** counter counts guest instructions.
-- The full-system VM defaults to two parallel vCPUs and 384 MiB of RAM on
-  physical devices or 1024 MiB in Simulator.
-- The native runtime runs Linux as host code and Alpine userspace through
-  Pinecone's C interpreter. Prepared streams and the fixed-register loop run
-  automatically on eligible blocks.
-- The full-system interpreter uses ACE on eligible translated blocks. Each
-  vCPU saves its own plans at Phosh readiness, on backgrounding and on stop.
-- Detailed diagnostics and interaction tracing run automatically. Full-system
-  metrics and sampled profiles live in Library/Caches. Simulator also stores
-  local UART output and framebuffer snapshots. Account for these writes when
-  comparing performance across builds.
-- New image builds require the patched Alpine packages, including Phoc r13,
-  wlroots r7 and musl r12. Existing images can still boot with their installed
-  packages.
-
-Use the **MobileOSHost** scheme in **Release**, select your development team and
-iPhone, then Run. The app's identifier remains `me.gmoran.pinecone`. No special
-launch environment is required. Both execution routes use interpretation.
-
-Metal prewarming, shared scanout on compatible devices, SHM snapshots,
-direct foreign-buffer fills and small-composite CPU rendering run automatically.
-Rebuild the guest image after changing guest components. The session launcher
-probes the accessibility bus and UPower prerequisites before using them.
-
-An updated bundled rootfs seeds a new writable guest disk on first launch. The
-previous writable disk is retained as `rootfs.previous.ext4`; this is not an
-in-place package upgrade and only one previous disk is retained. Do not uninstall
-the app if you need its existing guest files. Allow storage for the bundled,
-current, and previous images.
-
-For ARM64VizCore boot, the generated image and `rootfs.ext4.sha256` must both be
-included in Resources. The project includes the four full-system guest files when
-present, so building with native runtime assets also works in a checkout without
-the full-system images.
-Changing the checksum causes existing installations to recognize the new image.
-To rebuild the guest from the current source/package overlays:
+Install Git, Python 3, CMake 3.27+, Ninja, Meson, pkg-config, Autoconf,
+Automake, bison, flex and rsync. The dependency builders also use Python's
+Mako, packaging and PyYAML modules. Substitute local paths for the kernel
+bundle and archive before running these commands.
 
 ```sh
-bash scripts/build-pinecone-wlroots.sh
-bash scripts/build-pinecone-phoc.sh
-bash scripts/build-pinecone-musl.sh
-PINECONE_CACHE_LIMA_INSTANCE=pinecone-builder bash scripts/build-arm64-rootfs-image.sh
+src="$PWD/.build/alpine-native/runtime-source"
+kernel=/path/to/extracted-kernel-bundle
+stage="$PWD/.build/alpine-native/simulator"
+export UML_BOOT_BASE_ARCHIVE=/path/to/uml-boot-base-aarch64.cpio.gz
+python3 scripts/native-kernel/artifacts.py source "$src"
 ```
 
-Run these from the repository root after preparing the other [guest dependencies](../../../README.md#building-the-guest).
-
-### Xcode
-
-Regenerate the project after changing `project.yml`:
+For the Pinecone Alpine boot archive (`pinecone-alpine-r1`), apply its
+[boot archive definition](../../../scripts/native-kernel/alpine-boot-base.patch)
+once in the fresh checkout before checking the inputs.
 
 ```sh
-xcodegen generate --spec project.yml
+git -C "$src" apply "$PWD/scripts/native-kernel/alpine-boot-base.patch"
+scripts/native-kernel/build-simulator.sh "$src" "$kernel" --preflight
 ```
 
-Build without signing for source validation:
+Preflight reads the pinned revision, kernel inventory, boot archive digest
+and dependency directories. A fresh checkout can report missing GPU and
+network libraries. The build below prepares those dependencies. Resolve any
+source, archive or kernel mismatches first. To reuse verified dependencies
+from another location, set `UML_APPLE_GPU_DEPENDENCY_PREFIX` and
+`UML_IOS_NETWORK_DEPENDENCY_PREFIX` before preflight and use
+`--skip-dependencies` on the build.
 
 ```sh
-xcodebuild -project MobileOSHost.xcodeproj -scheme MobileOSHost -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO -derivedDataPath .DerivedData build
+scripts/native-kernel/build-simulator.sh "$src" "$kernel" --output "$stage"
 ```
 
-To install on a real iPhone, open `MobileOSHost.xcodeproj` in Xcode, select
-your development team, select a connected device, and run the app with normal
-Apple developer signing.
+This writes the runtime, graphics dependencies and build receipts under
+`$stage`. For a physical iPhone, start with a separate set of **iphoneos**
+frameworks. The Simulator helper produces **iphonesimulator** binaries only.
+
+### Stage the Alpine disks
+
+Use a [prepared Alpine root filesystem](../../../README.md#building-the-guest).
+Set `stage` to the directory containing the destination's `frameworks/` folder.
+This Simulator example makes a blank 1 GiB sparse file as the overlay seed.
+
+```sh
+stage="$PWD/.build/alpine-native/simulator"
+runtime="$stage/frameworks/KRuntime_6_18_4K.framework/KRuntime_6_18_4K"
+(
+  set -eu
+  python3 scripts/native-kernel/artifacts.py verify-runtime "$runtime"
+  seed=$(mktemp -d)
+  trap 'rm -f "$seed/overlay.img" && rmdir "$seed"' EXIT
+  mkfile -n 1g "$seed/overlay.img"
+  python3 scripts/native-kernel/artifacts.py stage --guest alpine \
+    --runtime "$runtime" --rootfs artifacts/linux-shell/out/rootfs.ext4 \
+    --overlay "$seed/overlay.img" --state-identifier alpine618duo \
+    "$stage/NativeKernel/alpine"
+)
+```
+
+The staging tool checks the interpreter build, copies the disks, marks the
+ext4 base read-only and records hashes in `provenance.json`. The destination
+`NativeKernel/alpine` must be new. For an update, stage to a separate location
+and keep the matching frameworks and disks together. The guest reformats
+the overlay on boot. [Storage behavior](../../../README.md#storage-and-updates)
+differs between the two kernels.
+
+### Embed the assets
+
+The [embedding script](scripts/embed-native-kernel.sh) checks
+`.build/alpine-native/simulator/` during Simulator builds. If it finds
+`NativeKernel/alpine/manifest.json` there, it also loads `frameworks/`
+from the same staging root.
+
+For **iPhone**, or for a different staging directory, set both Xcode build
+settings for the chosen SDK. Use absolute paths. The paths below assume
+`STAGE` is a user-defined Xcode build setting pointing to your staging directory.
+
+| Build setting | Value |
+| --- | --- |
+| `PINECONE_NATIVE_KERNEL_ASSETS` | `$(STAGE)/NativeKernel` |
+| `PINECONE_NATIVE_KERNEL_FRAMEWORKS` | `$(STAGE)/frameworks` |
+
+The build checks the platform of each framework, the runtime's interpreter
+marker, the manifest and the disks before copying them into the app. Signing
+uses the app's selected identity. Setting a launch environment variable alone
+does not embed a framework.
+
+## Full-system assets
+
+The checked-in project lists these generated resources from
+`artifacts/linux-shell/out/` in its Copy Bundle Resources phase.
+
+| File | Role |
+| --- | --- |
+| `Image` | ARM64 Linux kernel |
+| `initramfs-minimal-ttyinit.cpio` | Mounts the root disk and starts guest init |
+| `rootfs.ext4` | Seeds the writable Alpine disk |
+| `rootfs.ext4.sha256` | Identifies the bundled disk across app updates |
+
+For this boot path, [build the guest](../../../README.md#building-the-guest)
+and keep all four files together. The app selects full-system boot when
+[manifest discovery](../../../README.md#how-alpine-boots) finds no native manifest.
+
+The [XcodeGen spec](project.yml) makes the full-system resource group optional.
+If you are building only the native app and the checked-in project references
+absent files, regenerate with the full-system output directory absent. Run
+the same command after adding those resources back or changing the spec.
+Regeneration rewrites the project, so save any local signing settings first.
+
+```sh
+(cd Apps/iOS/MobileOSHost && xcodegen generate --spec project.yml)
+```
+
+## Build and launch
+
+Open [MobileOSHost.xcodeproj](MobileOSHost.xcodeproj/), select the
+**MobileOSHost** scheme and choose **Release** for Run. On a physical device,
+select a development team and a provisioning profile supporting the increased
+memory limit and extended virtual addressing
+[entitlements](Sources/Pinecone.entitlements). Connect and unlock the iPhone,
+select it as the run destination and press Run.
+
+For Simulator, boot the desired device in Xcode. Replace `booted` with a
+specific device UUID if more than one Simulator is running.
+
+```sh
+host=Apps/iOS/MobileOSHost
+xcodebuild -project "$host/MobileOSHost.xcodeproj" -scheme MobileOSHost \
+  -configuration Release -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath "$host/.DerivedData" CODE_SIGNING_ALLOWED=NO build
+app="$host/.DerivedData/Build/Products/Release-iphonesimulator/Pinecone.app"
+xcrun simctl install booted "$app"
+xcrun simctl launch booted me.gmoran.pinecone
+```
+
+## Check the desktop
+
+1. Open the host terminal. On the native path, look for `Pinecone Alpine: native kernel`.
+   On the full-system path, look for the mount message for `/dev/vda`.
+   A `Phosh ready after` line signals shell startup.
+2. Switch to the desktop and unlock Phosh. On the native display, tap the
+   sliders in the top-left corner for host controls. The iOS keyboard and
+   the guest's on-screen keyboard are separate.
+3. On iPhone Duo, open Calculator on the closed cover and enter a number.
+   Unfold, rotate and close the device. Confirm that the value survives and
+   the keypad responds at its new coordinates.
+
+The native view fills the cover screen and keeps controls inside the safe
+area. It cancels active contacts during a resize and fits the last frame
+until the guest changes modes. Live resizing requires the patched Phoc
+virtual connector and `scale = 1` under `[output:Virtual-1]` in
+`/etc/phosh/phoc.ini`, with no fixed resolution.
+
+Brief interruptions pause native presentation and cancel touches. Entering
+the background requests guest suspension. Returning to the foreground resumes
+presentation. Suspension does not make the temporary overlay persistent.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Missing resource at build time | Compare Copy Bundle Resources with the four files above. Regenerate the project when the resource set changes. |
+| Wrong boot path | Check the launch environment, Documents and bundle in [discovery order](../../../README.md#how-alpine-boots). The first matching manifest wins. |
+| Native boot fails | Check the first host error, the framework platform and minimum OS, the runtime revision, read-only base and separate writable overlay. |
+| Native boot fails after a forced stop | Fully close and reopen Pinecone before starting a new session. |
+| Shell works but the desktop does not appear | Check the serial output for Phoc or Phosh errors. From an idle guest shell, run `start-pinecone-phosh` if the session has exited. |
+| Simulator input looks delayed | Inspect `Library/Caches/pinecone-uart.log` in the app's data container and compare input with the first frame rendered after it. |
+
+Full-system diagnostics include `pinecone-performance.log` and
+`pinecone-performance.json` in `Library/Caches`. For resource tests,
+`PINECONE_GUEST_MEMORY_MB` accepts 128–1,024 MiB on device or 128–2,048 MiB
+in Simulator. `PINECONE_VCPU_COUNT` accepts 1–8. These settings apply to the
+full-system VM. Compare runs with the same guest, viewport and CPU count.

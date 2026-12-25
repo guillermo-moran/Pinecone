@@ -4,8 +4,8 @@
 memory, interrupts, and virtual devices. Add the Pinecone repository as a Swift
 package, link the `ARM64VizCore` product, and `import ARM64VizCore`. The package
 supports iOS 17+ and macOS 13+ and requires Swift 5.9 or later. Use a Release
-build for performance measurements. See the [embedding quick start](../README.md#embed-the-emulator-in-another-project)
-for the dependency declaration and a runnable UART example.
+build for performance measurements. See the [embedding quick start](../README.md#arm64vizcore)
+for a runnable UART example.
 
 For single-CPU programs with flat memory, use the smaller
 [ARM64Interpreter library](arm64-interpreter.md). Both products use the same
@@ -37,11 +37,11 @@ and register implementations of `MMIODevice` with `MMIOBus.register(_:)` before
 execution. If you generate a Linux device tree, its descriptions must match the
 devices and address ranges you register.
 
-The software backend uses the C interpreter on iOS and macOS. Create a
-separate backend per machine. Native-kernel sessions use the separately
-integrated Kernarium interpreter; their Linux kernel runs as native host code.
-See [native kernel integration](native-kernel.md) for that runtime's assets
-and lifecycle contract.
+The full-system backend uses Pinecone's C interpreter for both the Linux
+kernel and userspace. In a [native kernel session](../README.md#native-kernel),
+Linux runs as host code and Pinecone's C interpreter executes Alpine userspace.
+See the [iOS setup guide](../Apps/iOS/MobileOSHost/README.md#native-kernel-assets)
+for runtime assets and staging.
 
 ## Load a guest
 

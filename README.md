@@ -1,227 +1,109 @@
 # Pinecone
 
-**A real ARM64 Linux desktop inside an iOS app, powered by our own emulator.**
+Pinecone runs an ARM64 Alpine Linux desktop inside an iOS app. **Phosh** provides
+the shell, launcher and lock screen. **Phoc** composites Wayland windows. The
+iOS host presents the desktop with Metal, forwards input and exposes a serial
+console. Alpine runs the applications, including Terminal, Files, Calculator,
+Text Editor, Settings, Firefox and Packages.
 
-Pinecone boots Linux, mounts a persistent Alpine filesystem, and runs Phosh,
-Linux applications, and an interactive Unix shell. The iOS app hosts the VM and
-provides display, input, storage, and networking. It is not a Swift recreation
-of a Linux desktop.
+The underlying Swift package is **arm64viz**. Its C interpreter executes
+AArch64 instructions without a JIT. You can use the CPU on its own, run a
+complete virtual machine, or host Alpine with a native Linux kernel.
 
-The underlying engine is **arm64viz**, implemented in C and Swift. Guest execution requires neither QEMU nor a hypervisor entitlement.
-The former JavaScript MobileOS prototype has been removed.
+| I want to… | Start here | What I need |
+| --- | --- | --- |
+| Try the engine on a Mac | [Quick start](#quick-start) | Swift and the macOS SDK |
+| Run ARM64 code in my app | [ARM64Interpreter](#arm64interpreter) | The Swift package |
+| Model a machine or boot Linux | [ARM64VizCore](#arm64vizcore) | The package and, for Linux, guest images |
+| Run the desktop on iPhone or Simulator | [iOS setup](Apps/iOS/MobileOSHost/README.md) | Xcode and assets for one [boot path](#how-alpine-boots) |
+| Build Alpine from source | [Building the guest](#building-the-guest) | Apple silicon Mac and a dedicated Alpine builder |
 
-> **Research software.** Linux and Phosh are functional, but touch latency,
-> application startup, rendering correctness, and physical-device memory use
-> remain active work. This is not yet a production-ready or near-native desktop.
+> Pinecone is research software. The desktop runs as root inside the guest.
+> Use trusted programs and test data. The native kernel uses a temporary
+> writable layer. [Check storage behavior](#storage-and-updates) before saving work.
 
-## Current Capabilities
+## Quick start
 
-- Direct ARM64 Linux boot with a generated device tree, GIC, timers, and PL011 console.
-- Two vCPUs by default for both native-kernel and full-system Alpine Linux.
-- Persistent ext4 storage through virtio-block.
-- BusyBox/Alpine shell utilities, `apk`, and a graphical **Packages** application.
-- Phosh with a Home grid, favorites dock, Recent Apps, and All Apps.
-- A lightweight guest lock screen with **Tap to unlock**.
-- Firefox, NetSurf, Files, Settings, and additional desktop utilities.
-- Host-backed TCP/UDP networking and DNS.
-- Touch and keyboard forwarding, plus a separate serial terminal.
-- Paravirtual 2D graphics with eligible Pixman operations executed by Metal.
+Run these commands from the repository root on macOS 13 or later with Swift
+5.9 or newer and the Xcode command-line tools. The built-in program needs no
+disk image, Linux kernel or iOS signing setup.
 
-Pinecone boots Alpine Linux directly. The standard build runs the bundled ARM64
-kernel and Alpine userspace through the full-system interpreter. Staging a
-compatible native Linux kernel and Alpine root filesystem enables the
-[Kernarium runtime](docs/native-kernel.md).
-
-## Architecture
-
-The iOS host uses the same console and display controls for both engines.
-With a staged `NativeKernel/alpine/manifest.json`, `PineconeNativeKernel`
-runs a host-compiled Linux kernel and interprets Alpine applications with
-Pinecone's C CPU. A manifest that fails validation produces a boot error.
-Without a manifest, Pinecone boots the bundled Alpine kernel through the
-full-system interpreter. Each path has separate writable storage.
-
-The diagram below describes the existing full-system execution path.
-
-```mermaid
-flowchart TB
-    subgraph App["Pinecone · iOS host"]
-        Controls["SwiftUI lifecycle and controls"]
-        Terminal["ttyAMA0 terminal"]
-        Input["Touch and keyboard"]
-        Display["Metal display presentation"]
-        Network["Network.framework bridge"]
-        Disk["Writable rootfs.ext4"]
-    end
-
-    subgraph Core["ARM64VizCore · Swift platform model"]
-        Boot["Linux loader and generated FDT"]
-        Runtime["VM lifecycle and parallel vCPU scheduling"]
-        Devices["MMIO · GIC · timers · PL011 · virtio"]
-        Graphics["Resource validation, fences and damage"]
-    end
-
-    subgraph Interpreter["ARM64Interpreter · CPU and memory"]
-        Execute["Shared execution engine"]
-        Native["ARM64VizNative · C interpreter"]
-        Cache["Decoder and block caches"]
-        Memory["Guest RAM and MMU/TLB fast paths"]
-    end
-
-    subgraph HostDevices["ARM64VizDevices"]
-        Raster["Host C raster backend"]
-    end
-
-    subgraph Guest["ARM64 Linux guest"]
-        Kernel["Linux kernel"]
-        Root["Alpine ext4 root · BusyBox · apk"]
-        Desktop["Phosh / Phoc / wlroots · Linux applications"]
-        Bridge["Patched Pixman / Cairo · shared DRM surfaces"]
-    end
-
-    Controls --> Boot
-    Boot --> Runtime
-    Runtime --> Execute
-    Execute --> Native
-    Native <--> Cache
-    Native <--> Memory
-    Native <--> Devices
-    Devices <--> Kernel
-    Boot --> Kernel
-    Kernel --> Root
-    Root --> Desktop
-    Desktop --> Bridge
-    Bridge --> Graphics
-    Graphics --> Display
-    Graphics --> Raster
-    Raster --> Display
-    Input --> Devices
-    Devices --> Terminal
-    Devices <--> Network
-    Devices <--> Disk
+```sh
+swift build -c release
+swift run -c release arm64viz run-toy
+swift test -c release
 ```
 
-### Execution
+The program prints `arm64viz toy guest` through the emulated UART, then
+reports `stop=halted steps=41`. This checks instruction execution, device I/O
+and the halt condition. Use `swift run -c release arm64viz --help` for the
+[CLI](Sources/arm64viz/ARM64VizCommand.swift).
 
-Pinecone emulates the CPU even when the host is ARM64. Matching instruction
-sets do not let a sandboxed iOS app directly execute an entire guest kernel.
+## Embed the emulator in another project
 
-The native layer decodes and caches instructions, maintains validated execution
-paths, and accelerates memory access where translation and permissions allow it.
-Swift owns the surrounding VM, devices, boot, and diagnostic machinery.
+In Xcode, add the directory containing [Package.swift](Package.swift) as a
+local package and select the product your target needs. Swift Package Manager
+compiles the C and Swift sources for the selected destination. The libraries
+support macOS 13+ and iOS 17+. An embedded native kernel framework can require
+a newer OS.
 
-Full-system Alpine uses parallel workers whenever the guest has multiple
-vCPUs. Each vCPU automatically collects bounded hot-PC samples, plans eligible
-blocks with [ACE](docs/pinecone-ace.md), persists validated plans, and retrains
-superblocks. Application launches suppress pacing across all CPUs until a
-matching frame arrives or the lifecycle deadline expires. The shorter
-high-throughput scheduling boost has its own deadline.
+### ARM64Interpreter
 
-The [native kernel](docs/native-kernel.md) runs as host code in the signed
-runtime. The C interpreter executes Alpine applications with prepared streams
-and the fixed-register loop wherever its guards permit.
-
-Guest RAM is only part of host memory use: graphics resources, caches, and app
-overhead also count toward the iOS process limit.
-
-### Graphics
-
-Patched Pixman, Cairo, and wlroots use registered DRM surfaces and a versioned
-Pinecone 2D protocol over virtio-gpu. The host validates resources, tracks fences,
-executes eligible batches with Metal, and presents damaged regions.
-
-The standard Alpine image uses 2D paravirtual acceleration. Unsupported guest
-operations execute in Pixman. The host can rasterize submitted operations in C
-when Metal cannot service them. The [VirGL bridge](docs/virgl-metal-bridge.md)
-discovers staged Metal frameworks and checks guest feature negotiation.
-
-Eligible physical-device buffers share backing with Metal. Simulator,
-caller-owned, and unsupported buffer paths can still require uploads or copies;
-the pipeline is not universally zero-copy.
-
-Normal Phosh startup enables damage-aware private SHM texture snapshots. The
-bridge also defaults to direct CPU fills for ordinary guest buffers and CPU
-Pixman for eligible tiny solid composites, avoiding disproportionate device
-submission costs. These do not require Simulator or Xcode launch overrides.
-The snapshot budget and original rendering path remain in place for unsupported
-surfaces or allocation failures.
-
-See [the graphics protocol and ownership model](docs/PINECONE_GRAPHICS.md).
-
-### Virtual Hardware
-
-RAM begins at `0x40000000`. The current guest display is **480 x 1024**, scaled
-into the available iOS display area.
-
-| Device | MMIO base | Role |
-| --- | --- | --- |
-| GICv2 | `0x08000000` | Interrupt distribution and CPU interfaces |
-| PL011 | `0x09000000` | Boot output and serial shell |
-| virtio-block | `0x0a000000` | Root disk, exposed as `/dev/vda` |
-| virtio-net | `0x0a001000` | Host-backed networking |
-| virtio-input | `0x0a002000` | Touchscreen |
-| virtio-gpu | `0x0a003000` | DRM scanout and Pinecone 2D commands |
-| virtio-input | `0x0a004000` | Keyboard |
-
-The Linux adapter stages `Image`, initramfs, and FDT in RAM, passes the FDT
-address in `x0`, and enters EL1h. Secondary CPU startup uses PSCI over HVC.
-
-## Embed the Emulator in Another Project
-
-The package offers two levels of ARM64 emulation for macOS 13+ and iOS 17+.
-
-### Run instructions with ARM64Interpreter
-
-Link the `ARM64Interpreter` product to run a single CPU with private RAM.
-This target depends only on the C interpreter. It shares its register types,
-decoded block cache implementation, and execution engine with the full VM.
+Use `ARM64Interpreter` for one CPU with private, zero-initialized RAM. It depends
+only on the `ARM64VizNative` C target. This program puts 41 in register X0,
+adds one and halts.
 
 ```swift
 import ARM64Interpreter
 
 let cpu = try Interpreter(memorySize: 4096)
-try cpu.load([0xd280_0520, 0x9100_0400, 0xd440_0000])
+try cpu.load([
+    0xd280_0520, // mov x0, #41
+    0x9100_0400, // add x0, x0, #1
+    0xd440_0000  // hlt #0
+])
 let result = try cpu.run(maxInstructions: 100)
-print(result.reason, cpu.state[register: 0]) // halted 42
+print(result.steps, result.reason, cpu.state[register: 0]) // 3 halted 42
 ```
 
-Use this repository directly as a Swift package or export the interpreter,
-its tests, and its [API guide](docs/arm64-interpreter.md) to a new directory.
+Use `step()` for one instruction or `run(maxInstructions:)` for a bounded
+slice. Inspect the stop reason before resuming. The caller handles traps,
+memory faults and unsupported instructions. This API accepts raw instructions
+and leaves executable loading, system calls and devices to the host.
+
+Memory size and base address must be multiples of 4 KiB. Serialize access
+to each instance. Independent instances can run concurrently. See the
+[interpreter API](docs/arm64-interpreter.md) for register access, memory
+operations and the program counter at each stop.
+
+To distribute a self-contained source package, choose a new output directory.
+The [export script](scripts/export-arm64-interpreter.sh) copies both targets,
+their package manifest, the API guide and interpreter tests.
 
 ```sh
 scripts/export-arm64-interpreter.sh ../ARM64Interpreter
 swift test --package-path ../ARM64Interpreter -c release
 ```
 
-The [benchmark client](examples/InterpreterBenchmark) imports the public Swift
-product from a separate package. Run it from this repository on a Mac to
-measure the median time per instruction over seven warm samples.
-
-```sh
-swift run --package-path examples/InterpreterBenchmark -c release
-```
-
-### Run a virtual machine with ARM64VizCore
-
-`ARM64VizCore` provides a complete machine model.
-It includes the C interpreter, the VM, virtual devices,
-and boot adapters. Pinecone's UI, the CLI, and guest images stay outside the
-library. The host app supplies its own guest images and display/input UI.
-
-In Xcode, add the Pinecone repository as a local package and link the
-`ARM64VizCore` product to your app target. For a Git dependency, use
-`https://github.com/guillermo-moran/Pinecone.git` and pin a revision or release
-that includes the reusable package manifest. For a local SwiftPM consumer:
+A sibling Swift package can use that export with these entries in its manifest.
 
 ```swift
-// In Package.swift's dependencies:
-.package(name: "Pinecone", path: "../Pinecone")
+// In Package.dependencies
+.package(path: "../ARM64Interpreter")
 
-// In your target's dependencies:
-.product(name: "ARM64VizCore", package: "Pinecone")
+// In your target's dependencies
+.product(name: "ARM64Interpreter", package: "ARM64Interpreter")
 ```
 
-The following example runs the built-in UART demo without guest image files:
+The export is a snapshot. Link the repository directly for live source changes.
+The [benchmark client](examples/InterpreterBenchmark/Package.swift) shows that
+arrangement in a separate package.
+
+### ARM64VizCore
+
+Use `ARM64VizCore` when the program needs a machine with interrupts, timers,
+guest memory and devices. Link this product from the repository package.
+The standalone CPU export contains only the interpreter.
 
 ```swift
 import ARM64VizCore
@@ -235,242 +117,94 @@ print(String(decoding: serial, as: UTF8.self), terminator: "")
 print(result.stopReason)
 ```
 
-For a Linux guest, use `LinuxDirectBootAdapter` with your kernel, optional
-initramfs, and disk. Use a Release build when measuring emulator performance.
-See the [ARM64VizCore API guide](docs/arm64vizcore-api.md) for boot adapters, VM
-lifecycle, device I/O, and threading requirements.
+For Linux, attach a disk and use `LinuxDirectBootAdapter`. Your app owns the
+execution loop and connects the virtual devices to its UI and storage. The
+[VM API guide](docs/arm64vizcore-api.md) covers boot addresses, scheduling,
+thread ownership and device I/O.
 
-## Quick Start: Core And CLI
+## How Alpine boots
 
-Use macOS with Xcode command-line tools and Swift 5.9 or newer. Guest images are
-not needed for the core tests or toy UART smoke test.
+At launch Pinecone looks for `alpine/manifest.json` in the configured asset
+directory, then in `Documents/NativeKernel`, then in the app bundle's
+`NativeKernel` directory. The first manifest selects the native kernel. A
+validation or loading error stops startup and appears in the host. When no
+manifest exists, Pinecone loads the bundled full-system images.
 
-All commands below run from the repository root unless stated otherwise.
+| iOS host defaults | Native kernel | Full-system interpreter |
+| --- | --- | --- |
+| Swift product | `PineconeNativeKernel` | `ARM64VizCore` |
+| Linux kernel | Host-compiled User-mode Linux (UML) | Interpreted ARM64 `Image` |
+| Alpine programs | Pinecone C interpreter | Pinecone C interpreter |
+| Guest resources | 2 vCPUs, 2,048 MiB | 2 vCPUs, 384 MiB on device or 1,024 MiB in Simulator |
+| Serial console | `ttyS0` | PL011 on `ttyAMA0` |
+| Desktop startup | Guest init launches Phosh | Host starts Phosh at the Alpine shell prompt |
+| Writable storage | Temporary overlay | Persistent ext4 disk |
 
-```sh
-swift build -c release
-swift test -c release
-swift run -c release arm64viz run-toy
-```
+### Native kernel
 
-The toy guest exercises the emulator and UART; it is not the Alpine desktop.
+Linux runs as compiled code inside the signed app process. It handles guest
+scheduling, system calls and memory management. Pinecone interprets the ARM64
+userspace instructions that run Phoc, Phosh and applications. The bridge
+disables JIT execution.
 
-```sh
-swift run -c release arm64viz --help
-swift run -c release arm64viz adapters
-```
+1. `NativeKernelArtifacts` checks the manifest schema, pinned revision and disk paths.
+2. `NativeKernelSession` passes the display dimensions, CPU count, memory and
+   disk configuration through the C bridge.
+3. The host attaches a live `MTKView` on the main run loop and runs Linux on a
+   worker. Guest init starts the desktop and leaves the console available.
+4. The host forwards touch, keyboard, resize and lifecycle events. A stopped
+   session must be recreated before the next boot.
 
-To verify the bundled Alpine shell, run this smoke test on a disposable
-copy of the disk. Run it after [building the guest](#building-the-guest).
+The [iOS build guide](Apps/iOS/MobileOSHost/README.md#native-kernel-assets)
+covers the kernel bundle, framework build, disk staging and signing. Adding
+the Swift product alone supplies the session API. The runtime and guest disks
+are separate build inputs.
 
-```sh
-(
-  set -eu
-  assets=artifacts/linux-shell/out
-  run_dir=$(mktemp -d)
-  trap 'rm -f "$run_dir/rootfs.ext4" && rmdir "$run_dir"' EXIT
-  cp "$assets/rootfs.ext4" "$run_dir/rootfs.ext4"
-  .build/release/arm64viz run-linux-trace "$assets/Image" \
-    --initrd "$assets/initramfs-minimal-ttyinit.cpio" --disk "$run_dir/rootfs.ext4" \
-    --bootargs 'console=ttyAMA0 root=/dev/vda rw rootwait rdinit=/init loglevel=4 printk.time=1' \
-    --memory-mib 1024 --vcpus 2 --max-steps 3000000000 \
-    --total-wall-clock-budget-ms 30000 --wall-clock-budget-ms 20 \
-    --exception-storm-threshold 0 --stop-on-uart-output 'arm64viz-root:~#'
-)
-```
+### Full-system interpreter
 
-The CLI also supports Linux handoff preparation, bounded execution traces,
-instruction auditing, differential execution, FDT inspection, policy validation,
-and diagnostic snapshots. Snapshots are not a complete resumable Phosh boot feature.
+The boot adapter places the kernel, initramfs and device tree in RAM and
+passes the device tree address in X0. Linux starts at EL1 and brings up the
+secondary CPU through PSCI. The virtual machine models the interrupt
+controller, timers, serial port and virtio devices for block storage, Ethernet,
+touch, display and keyboard. See the [machine layout](Sources/ARM64VizCore/MachineFactory.swift)
+for addresses and device registration.
 
-## Build And Run The iOS App
+The C engine caches decoded blocks. On eligible blocks, adaptive compressed
+execution (ACE) groups common instruction sequences into a single dispatch.
+The iOS host runs multiple vCPUs on parallel workers. A standalone machine
+created with `makeResearchMachine()` defaults to one CPU.
 
-### Guest Assets
+## Building the guest
 
-The checked-in Xcode project expects these generated files:
+Skip this section if you already have a matching image set. A source checkout
+does not include a bootable desktop. Run the host commands from the repository
+root on an Apple silicon Mac.
 
-```text
-artifacts/linux-shell/out/Image
-artifacts/linux-shell/out/initramfs-minimal-ttyinit.cpio
-artifacts/linux-shell/out/rootfs.ext4
-artifacts/linux-shell/out/rootfs.ext4.sha256
-```
+### 1. Prepare the toolchain and kernel
 
-Use a matching kernel, initramfs, rootfs, and checksum from the same prepared
-build. A source checkout alone does not include a ready-to-run desktop.
-See [Building The Guest](#building-the-guest) to generate the assets.
-
-### Simulator
-
-```sh
-xcodebuild \
-  -project Apps/iOS/MobileOSHost/MobileOSHost.xcodeproj \
-  -scheme MobileOSHost \
-  -configuration Release \
-  -destination 'generic/platform=iOS Simulator' \
-  -derivedDataPath Apps/iOS/MobileOSHost/.DerivedData \
-  CODE_SIGNING_ALLOWED=NO build
-```
-
-With the desired Simulator booted:
-
-```sh
-xcrun simctl install booted \
-  Apps/iOS/MobileOSHost/.DerivedData/Build/Products/Release-iphonesimulator/Pinecone.app
-xcrun simctl launch booted me.gmoran.pinecone
-```
-
-If multiple Simulators are booted, replace `booted` with the device UUID.
-
-### Physical iPhone
-
-Open `Apps/iOS/MobileOSHost/MobileOSHost.xcodeproj` in Xcode. Select your
-development team, the **MobileOSHost** scheme, a connected iPhone, and the
-**Release** build configuration, then Run.
-
-The app requires iOS 17 or newer and normal Apple developer signing. Its bundle
-identifier is `me.gmoran.pinecone`. No prototype launch flags are required.
-`MobileOSHost` is the internal project/scheme name, not the removed JavaScript OS.
-
-XcodeGen is needed only when regenerating the project:
-
-```sh
-(cd Apps/iOS/MobileOSHost && xcodegen generate --spec project.yml)
-```
-
-Recheck signing settings after regeneration.
-
-## Using Pinecone
-
-On the full-system path, Alpine mounts its persistent root and reaches the shell. Pinecone then
-automatically runs `start-pinecone-phosh` and switches to Display on the Phosh
-readiness marker. The default lock screen offers **Tap to unlock**; existing
-guest authentication policy still applies.
-
-The right-side slide-out menu contains terminal/display selection, keyboard,
-restart, power, and stop controls. The terminal supports scrollback and paste.
-Its iOS keyboard is separate from the guest's Wayland on-screen keyboard.
-
-Home, the dock, Recent Apps, All Apps, and the bottom navigation strip are part
-of patched Phosh inside Linux, not host overlays. Home icon preloading is
-best-effort, not a guarantee of immediate application startup.
-
-To start a graphical session manually from the guest shell:
-
-```sh
-start-pinecone-phosh
-```
-
-### Networking And Browsers
-
-| Endpoint | Address |
-| --- | --- |
-| Guest | `10.0.2.15` |
-| Gateway | `10.0.2.2` |
-| DNS | `10.0.2.3` |
-
-The bridge uses Apple networking for outbound TCP/UDP and DNS. On an iPhone it
-follows the host's available Wi-Fi or cellular connection. Guest NetworkManager
-exposes virtual Ethernet; it does not control the phone's radios.
-
-`pinecone-network status` reports guest configuration. A successful local ping
-does not prove Internet access, and ICMP behavior is not equivalent to a mature
-slirp stack. Package downloads and general network performance remain work areas.
-
-Firefox is bundled, with NetSurf as a smaller alternative. Inside the graphical
-session:
-
-```sh
-pinecone-launch-firefox https://example.com/
-pinecone-launch-browser https://example.com/
-```
-
-Firefox uses native Wayland and software WebRender, not hardware 3D. It requires
-the project's kernel namespace/seccomp support; its integration does not disable
-browser sandboxing or site isolation. NetSurf has limited modern-web
-compatibility and no renderer sandbox. TLS validation remains enabled.
-
-**The current desktop is a root demo session.** Use trusted test content and
-avoid sensitive credentials; this is not a hardened browsing environment.
-
-### Packages
-
-The **Packages** app provides Home, Sources, Updates, Installed, Search,
-transaction previews, and activity output backed by real APK metadata.
-The command line remains available:
-
-```sh
-apk update
-apk add tree
-apk del tree
-```
-
-The `.pinecone-platform` metapackage pins bundled runtime dependencies so package
-operations do not silently replace patched libraries. Additional packages can
-be managed when their dependencies are compatible. Unrestricted `apk upgrade`
-is not the supported way to update the base image.
-
-APK signature checks remain enabled. Platform pins are compatibility constraints,
-not a security boundary against guest root. See [Packages](docs/package-manager.md)
-and [Firefox integration](docs/firefox-browser-2026-10-28.md).
-
-## Persistence And Updates
-
-The bundled rootfs is copied into Application Support and attached as writable,
-file-backed virtio storage. Files and installed packages survive normal VM
-restarts. Use the app's stop/reboot controls; force-killing the host is not a
-guarantee that all writes have reached durable storage.
-
-**A changed bundled rootfs checksum reseeds the writable disk.** The previous
-disk is retained as `rootfs.previous.ext4`, but files and packages are not
-automatically migrated. Only one previous disk is kept. Back up important data
-before another image update, and do not uninstall the app to preserve its data.
-
-Allow space for the bundled, writable, and previous images. Always bundle the
-checksum matching the actual rootfs bytes.
-
-## Building The Guest
-
-Guest builds target Apple Silicon macOS. Beyond Xcode, the scripts use:
-
-- LLVM/Clang, LLD, GNU Make, and libelf.
-- Python 3, Meson, Ninja, pkg-config, curl, patch, and archive tools.
-- e2fsprogs: `mke2fs`, `e2fsck`, and `dumpe2fs`.
-- GLib and shared-mime-info utilities for schema and MIME caches.
-- Lima with an Alpine/aarch64 builder and APK build tooling.
-- Compatible Cairo/GTK development dependencies inside that builder.
-
-Homebrew tool defaults commonly use `/opt/homebrew`; script headers expose
-overrides. Builders modify their dedicated VM's package configuration, so do not
-point them at a general-purpose Linux environment.
-
-This is a staged developer build, not a hermetic one-command bootstrap.
-Retain selected-package manifests, signed APKs, and public build keys. Rolling
-Alpine repositories may no longer serve an older selected version.
-
-### Kernel And Initramfs
+The build uses Xcode, LLVM/Clang, LLD, GNU Make, libelf, Python 3, Meson,
+Ninja, pkg-config, curl, patch, bsdtar, e2fsprogs, GLib utilities and
+shared-mime-info. Check the script headers if your tools live outside
+`/opt/homebrew`.
 
 ```sh
 bash scripts/fetch-alpine-aarch64.sh
 bash scripts/build-arm64-shell-kernel.sh
 ```
 
-The second script builds the project kernel and initramfs variants, including
-the minimal initramfs bundled by Pinecone.
+This produces the full-system kernel and initramfs files under
+`artifacts/linux-shell/out/`. The root filesystem builder also uses
+`initramfs-virt-ttyinit.cpio` from this step. The native kernel needs its
+own compiled runtime even when it uses the same Alpine filesystem.
 
-### Patched Packages
+### 2. Build the patched Alpine packages
 
-The graphical image requires locally built wlroots, Phoc, Phosh, Settings,
-GLib, and musl packages. Use the same dedicated builder:
+Use a dedicated aarch64 Alpine VM in Lima. The scripts change its APK
+repositories and build environment. The wlroots builder can create
+`pinecone-builder` with the repository mounted. The other builders use that VM.
 
 ```sh
 export PINECONE_WLROOTS_LIMA_INSTANCE=pinecone-builder
-export PINECONE_GLIB_LIMA_INSTANCE=pinecone-builder
-export PINECONE_MUSL_LIMA_INSTANCE=pinecone-builder
-export PINECONE_SETTINGS_LIMA_INSTANCE=pinecone-builder
-export PINECONE_CACHE_LIMA_INSTANCE=pinecone-builder
-export PINECONE_CAIRO_LIMA_INSTANCE=pinecone-builder
-
 bash scripts/build-pinecone-wlroots.sh
 bash scripts/build-pinecone-phoc.sh
 bash scripts/build-pinecone-phosh.sh
@@ -479,131 +213,147 @@ bash scripts/build-pinecone-glib.sh
 bash scripts/build-pinecone-musl.sh
 ```
 
-The wlroots builder can create the named Lima VM with the repository mounted;
-the others expect it to exist. The image builder requires musl `1.2.6-r12`.
-Required runtime revisions and dependency validation are defined in
-`scripts/stage-alpine-graphical-rootfs.sh`.
-
-### Root Filesystem
-
-With overlays and build dependencies prepared:
+The desktop also requires the patched **GNOME Text Editor** APK. In the
+aarch64 builder, configure `abuild` signing and install the build and test
+dependencies in its [APKBUILD](scripts/alpine/gnome-text-editor/APKBUILD).
+Use the source archive specified there and a new output directory.
 
 ```sh
-PINECONE_CACHE_LIMA_INSTANCE=pinecone-builder \
-  PINECONE_CAIRO_LIMA_INSTANCE=pinecone-builder \
-  bash scripts/build-arm64-rootfs-image.sh
+bash scripts/build-pinecone-text-editor.sh /path/to/gnome-text-editor-50.1.tar.gz /tmp/editor-build
 ```
 
-This stages Phosh, builds the Pixman bridge and patched Pixman/Cairo, builds
-Packages, generates guest caches, registers packages with APK, validates ext4,
-and emits the root image and checksum.
+Copy the signed APK from the output's `apks/` directory into
+`artifacts/alpine-packages/pinecone-gnome-text-editor/aarch64/` on the Mac.
+Keep the corresponding `.rsa.pub` signing key under `artifacts/alpine-packages/`
+and the private key in the builder. Use the [ABI test](scripts/test-text-editor-guest-abi.sh)
+in the builder to check the executable against the assembled guest image.
 
-Not every helper installs prerequisites automatically. Pixman needs cached ARM64
-`musl` and `musl-dev` APKs under `artifacts/alpine-packages/edge-aarch64`.
-Cairo needs a compatible development sysroot or builder libraries. Packages
-needs `gtk+3.0-dev`, `json-glib-dev`, pkg-config, and a C compiler in the builder.
-Resolve missing dependencies rather than disabling verification.
+The [package staging script](scripts/stage-alpine-graphical-rootfs.sh) lists
+the exact required versions, including Phoc's display library. Preserve the
+selected package list, signed APKs and public keys together. Alpine's rolling
+repositories can change between builds.
 
-For incremental builds with existing verified library artifacts, add
-`PINECONE_REUSE_PIXMAN_LIBRARY=1 PINECONE_REUSE_CAIRO_LIBRARY=1`. Do not reuse
-them after changing their source or patches.
+### 3. Assemble the desktop image
 
-For a shell-only image:
+Check that the builder has GTK 3 and JSON-GLib development files, a C compiler
+and compatible Cairo dependencies. The Pixman cross-build needs aarch64
+`musl` and `musl-dev` APKs under `artifacts/alpine-packages/edge-aarch64/`.
 
 ```sh
-ARM64VIZ_GRAPHICAL_ROOTFS=0 bash scripts/build-arm64-rootfs-image.sh
+bash scripts/build-arm64-rootfs-image.sh
 ```
 
-This omits Phosh, so normal graphical autostart cannot succeed. Simulator tests
-can override the startup command as described below.
+The builder registers packages, installs the session launcher, Packages,
+patched Pixman and Cairo, generates desktop caches and checks the ext4 image.
+It writes `rootfs.ext4` and `rootfs.ext4.sha256` beside the kernel. Stage a
+new native base or bundle the full-system resources using the
+[iOS build guide](Apps/iOS/MobileOSHost/README.md).
 
-Do not commit `artifacts/` wholesale. It contains downloads, source trees,
-packages, build products, and large disk images. Share final assets with their
-checksums and build provenance instead.
+### 4. Check full-system boot on macOS
 
-## Diagnostics And Performance
+To check the serial shell independently of the iOS app, run this after the
+Release build. Use a temporary disk so Linux can write without changing the
+image you ship. The command prints a JSON trace. A successful boot reports
+`uartOutputContains(arm64viz-root:~#)` as the stop reason.
 
-Capture an unsupported instruction with its opcode, PC, triggering command,
-and guest/build configuration. Enabling an unrelated fallback is not a
-correctness fix.
+```sh
+(
+  set -eu
+  assets=artifacts/linux-shell/out
+  work=$(mktemp -d)
+  trap 'rm -f "$work/rootfs.ext4" && rmdir "$work"' EXIT
+  cp "$assets/rootfs.ext4" "$work/rootfs.ext4"
+  .build/release/arm64viz run-linux-trace "$assets/Image" \
+    --initrd "$assets/initramfs-minimal-ttyinit.cpio" --disk "$work/rootfs.ext4" \
+    --bootargs 'console=ttyAMA0 root=/dev/vda rw rootwait rdinit=/init' \
+    --memory-mib 1024 --vcpus 2 --max-steps 3000000000 \
+    --wall-clock-budget-ms 20 --total-wall-clock-budget-ms 60000 \
+    --exception-storm-threshold 0 --stop-on-uart-output 'arm64viz-root:~#'
+)
+```
 
-The host always collects execution timings, memory counters, sampled hot PCs,
-and input and frame records. The full-system iOS host writes the latest
-`pinecone-performance.log` and `pinecone-performance.json` in Library/Caches.
-Simulator also keeps a bounded UART log and replaces its latest framebuffer
-snapshots locally. Diagnostics can affect timings and contain guest output.
+Use `prepare-linux` to inspect the handoff without running the kernel.
+`dump-dts` prints the device layout and `audit-instructions` checks decoder
+coverage in ARM64 ELF files or Alpine packages.
 
-The remaining launch inputs describe resources and test workloads.
+## Using the desktop
 
-| Input | Purpose |
+Unlock Phosh and open an app from Home. The host controls switch between
+the graphical display and serial terminal, show the iOS keyboard, wake the
+guest, reboot Linux or stop the VM. The Terminal app inside Phosh runs in a
+Wayland window and is independent of the host's serial terminal.
+
+**Networking.** Alpine uses virtual Ethernet. Run `pinecone-network status`
+in the guest to inspect its configuration. The static setup uses
+`10.0.2.15` for the guest, `10.0.2.2` for the gateway and `10.0.2.3` for DNS.
+The iOS host supplies upstream connectivity.
+
+**Packages.** Use [Packages](docs/package-manager.md) to search repositories
+and preview changes, or run `apk update` and `apk add tree` in the guest.
+The `.pinecone-platform` package pins the patched desktop dependencies.
+Rebuild the image to update that base. A blanket `apk upgrade` can conflict
+with those pins.
+
+## Storage and updates
+
+**Native kernel.** The host seeds `rootfs.cow` in
+`Documents/NativeKernelState/alpine/`, with a subdirectory when the manifest
+sets `stateIdentifier`. The guest formats this writable layer at boot. Copy
+anything you need out of the guest before restarting.
+
+**Full system.** Pinecone seeds `Application Support/Pinecone/rootfs.ext4`
+and attaches it as `/dev/vda`. Files and installed packages survive ordinary
+reboots. A changed bundle fingerprint starts a new disk and retains one
+`rootfs.previous.ext4`. Back up important files before updating or uninstalling.
+Pinecone does not merge changes between disk images or boot paths.
+
+## Graphics and performance
+
+Phoc composites Wayland surfaces. On the native path, patched Pixman sends
+eligible fills, blends and axis-aligned nearest-neighbor or bilinear scaling
+to the host CPU. The host checks guest memory permissions before writing a
+tile. Unsupported transforms stay in Pixman. Metal presents the guest output.
+
+The full-system path uses [virtio-gpu 2D commands](docs/PINECONE_GRAPHICS.md).
+The host checks resources, tracks completion fences and presents damaged
+regions. Eligible work runs on Metal, with a C raster backend for software
+execution.
+
+Measure CPU throughput and desktop responsiveness separately in Release builds.
+
+```sh
+swift run --package-path examples/InterpreterBenchmark -c release InterpreterBenchmark
+python3 scripts/native-kernel/test-alpine-artifacts.py
+sh scripts/native-kernel/test-raster.sh
+python3 experiments/graphics-responsiveness/2026-12-25-repaint/measure.py
+```
+
+The benchmark checks registers and instruction counts across seven timed
+samples per workload. The artifact tests check staging and embedding. The
+raster tests compare pixels with a system Pixman installation and require
+pkg-config, Pixman headers and a C++20 compiler.
+
+The [closed Duo Simulator measurements](experiments/graphics-responsiveness/2026-12-25-repaint/repaint.md)
+averaged **31.14 guest FPS** across two runs of the native desktop after
+the apps had been opened once. **740 of 944**
+frame intervals met the 33.3 ms budget for 30 FPS. The last command replays
+the analysis of saved Phoc timestamps. These callbacks measure guest frame
+delivery. Physical display timing, touch latency and cold launches require
+separate measurements.
+
+## Where to work
+
+| Area | Source |
 | --- | --- |
-| `PINECONE_GUEST_MEMORY_MB` | Full-system RAM in MiB, 128–1024 on device or 128–2048 in Simulator |
-| `PINECONE_VCPU_COUNT` | Full-system vCPUs, 1–8 with a default of 2 |
-| `PINECONE_NATIVE_KERNEL_ASSETS` | Additional directory containing the staged Alpine manifest |
-| `PINECONE_SIMULATOR_POST_READY_COMMAND` | Scripted application command after Phosh is ready and the test swipe completes |
-| `PINECONE_SIMULATOR_POST_READY_DELAY_MS` | Delay before the scripted command, normally 2000 ms |
+| Swift CPU API and C execution engine | [ARM64Interpreter](Sources/ARM64Interpreter/) · [ARM64VizNative](Sources/ARM64VizNative/) |
+| Machine, boot adapters and devices | [ARM64VizCore](Sources/ARM64VizCore/) · [ARM64VizDevices](Sources/ARM64VizDevices/) |
+| Native session and C bridge | [PineconeNativeKernel](Sources/PineconeNativeKernel/) · [PineconeUMLBridge](Sources/PineconeUMLBridge/) |
+| iOS UI, input and presentation | [MobileOSHost](Apps/iOS/MobileOSHost/Sources/) |
+| Desktop, packages and graphics | [Guest files](scripts/rootfs/) · [APK builds](scripts/alpine/) · [Patches](scripts/patches/) |
+| Regression tests | [Swift tests](Tests/) · [Native kernel tests and tooling](scripts/native-kernel/) |
 
-Performance work follows [roadmap.md](roadmap.md): measure unlock, input-to-frame,
-and cold/warm application launch separately; preserve baseline configuration;
-verify pixels, input, and persistence before promoting changes. Instruction
-counts and synthetic throughput alone do not establish UI responsiveness.
-
-## Known Limitations
-
-- The bundled Alpine stack has no hardware virtualization or Vulkan acceleration.
-- ARM64 instruction coverage is substantial but not architecturally complete.
-- Phosh still has delayed input, choppy transitions, and slow application launches.
-- Settings can intermittently render without its title bar.
-- Firefox is demanding under interpretation and software rendering.
-- Physical-device memory pressure can terminate the host; more guest RAM is not
-  automatically an improvement.
-- Networking is less complete than mature VM networking implementations.
-- No guest audio, camera, telephony, or sensor platform.
-- No claim of a hardened multi-user desktop or production mobile OS.
-
-See [device-test notes](docs/device-test-promotion.md)
-and [graphics profiling findings](docs/phosh-graphics-priority-profile.md).
-
-## Repository Map
-
-```text
-Apps/iOS/MobileOSHost/   Pinecone iOS app and Xcode project
-Sources/ARM64Interpreter/ Swift CPU API, register state and execution engine
-Sources/ARM64VizNative/  C interpretation, caches and guest memory
-Sources/ARM64VizDevices/ Host block I/O, framebuffer and VirGL
-Sources/ARM64VizCore/    VM platform, devices, Linux boot and diagnostics
-Sources/arm64viz/        macOS CLI
-Tests/ARM64InterpreterTests/ Standalone CPU API tests
-Tests/ARM64VizCoreTests/ Core and regression tests
-scripts/                Kernel, guest package, rootfs and validation tooling
-scripts/patches/        Linux and userspace integration patches
-scripts/rootfs/         Guest services, launchers and Packages source
-artifacts/              Generated/downloaded build inputs and outputs
-experiments/            Benchmark captures and experimental evidence
-ui/                     Browser boot-planning tool, not a guest OS
-docs/                   Architecture, protocols and investigation reports
-roadmap.md              Active priorities and historical performance phases
-```
-
-## Scope And Guardrails
-
-Pinecone focuses on Alpine Linux. It runs inside the iOS application sandbox.
-Lima runs separately to build the guest.
-
-The proprietary-guest adapter validates metadata only. It does not ingest,
-extract, decrypt, or boot IPSWs or other proprietary OS packages. The project
-does not supply proprietary firmware, boot ROMs, device keys, activation
-materials, attestation bypasses, or service impersonation.
-
-`arm64viz.preferences.json` may add restrictions; it cannot remove built-in
-guardrails. See [guest boundaries](docs/proprietary-guest-boundaries.md).
-
-## Further Reading
-
-- [Active performance roadmap](roadmap.md)
-- [iOS host and installation notes](Apps/iOS/MobileOSHost/README.md)
-- [VM architecture](docs/architecture.md)
-- [Paravirtual graphics](docs/PINECONE_GRAPHICS.md)
-- [Guest package manager](docs/package-manager.md)
-- [Firefox integration](docs/firefox-browser-2026-10-28.md)
-- [Lightweight lock screen](docs/lightweight-lockscreen-2026-10-28.md)
+When reporting an execution failure, include the boot path, image identifiers,
+host and guest versions, reproduction steps, and the guest PC and opcode if
+available. For a display issue, include the viewport, device or Simulator,
+and the interval from input to the first relevant frame. Remove private guest
+output from logs before sharing them.
