@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds only graphics libraries. No emulator runtime or Android ROM is built.
+# Build the optional graphics libraries independently of the emulator.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 platform=${1:-iphonesimulator}

@@ -15,15 +15,7 @@ spec = importlib.util.spec_from_file_location("browser_fixtures", HERE / "test-b
 fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 
-OVERLAYS = {
-    "WLROOTS": ("wlroots0.20", "0.20.2-r6", "pinecone-wlroots"),
-    "PHOC": ("phoc", "0.57.0-r8", "pinecone-phoc"),
-    "PHOSH": ("phosh", "0.57.0-r9", "pinecone-phosh"),
-    "SETTINGS": ("gnome-control-center", "50.4-r2", "pinecone-gnome-control-center"),
-    "TEXT_EDITOR": ("gnome-text-editor", "50.1-r1", "pinecone-gnome-text-editor"),
-    "GLIB": ("glib", "2.88.3-r1", "pinecone-glib"),
-    "MUSL": ("musl", "1.2.6-r10", "pinecone-musl"),
-}
+OVERLAYS = fixtures.OVERLAYS
 
 
 def apk(directory, name, version, dependencies=(), provides=(), files=None):
@@ -48,13 +40,9 @@ class OverlayTests(unittest.TestCase):
         self.cache = self.fixture.cache
         self.dest = self.fixture.dest
         self.selection = self.fixture.selection
-        self.repo = self.fixture.work / "repo"
-        (self.repo / "scripts").mkdir(parents=True)
-        self.stage = self.repo / "scripts" / fixtures.STAGE.name
-        shutil.copyfile(fixtures.STAGE, self.stage)
-        (self.repo / "scripts/rootfs").symlink_to(fixtures.ASSETS, target_is_directory=True)
+        self.repo = self.fixture.repo
+        self.stage = self.fixture.stage
         self.env = dict(self.fixture.env)
-        self.env["PINECONE_USE_PATCHED_TEXT_EDITOR"] = "0"
         # The older browser fixtures exercise metadata only. Give their pinned
         # library a real file for the new post-extraction SONAME guard.
         base = self.cache / "base+libs-1-r0.apk"
@@ -69,7 +57,6 @@ class OverlayTests(unittest.TestCase):
 
     def overlay(self, kind, dependencies=(), provides=()):
         name, version, directory = OVERLAYS[kind]
-        self.env[f"PINECONE_USE_PATCHED_{kind}"] = "1"
         apk(self.repo / "artifacts/alpine-packages" / directory / "aarch64",
             name, version, dependencies, provides, {f"overlay/{name}": version})
 
@@ -96,24 +83,31 @@ class OverlayTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.overlay(kind, ("so:libgnome-desktop-3.so.21",))
                 self.assert_rejected("so:libgnome-desktop-3.so.21")
-                self.env[f"PINECONE_USE_PATCHED_{kind}"] = "0"
+                self.overlay(kind)
 
-    def test_previous_musl_can_be_selected_explicitly(self):
-        self.env["PINECONE_USE_PATCHED_MUSL"] = "1"
-        self.env["PINECONE_MUSL_PACKAGE_VERSION"] = "1.2.6-r8"
-        apk(self.repo / "artifacts/alpine-packages/pinecone-musl/aarch64",
-            "musl", "1.2.6-r8", files={"overlay/musl": "1.2.6-r8"})
+    def test_split_display_info_abis(self):
+        self.overlay("WLROOTS", ("so:libdisplay-info.so.3",))
+        self.overlay("PHOC", ("so:libdisplay-info.so.4",))
+        self.overlay("DISPLAY_INFO4", provides=("so:libdisplay-info.so.4=0.4.0",))
+        self.index("P:libdisplay-info\nV:0.3.0-r1\np:so:libdisplay-info.so.3=0.3.0\n\n")
+        apk(self.cache, "libdisplay-info", "0.3.0-r1", provides=("so:libdisplay-info.so.3=0.3.0",))
         result = self.run_stage()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.dest / "overlay/musl").read_text(), "1.2.6-r8")
+        for version in (3, 4):
+            self.assertTrue((self.dest / f"usr/lib/libdisplay-info.so.{version}").is_file())
 
-    def test_text_editor_default_and_opt_out_preserve_stock_pin(self):
+    def test_required_overlays_are_installed(self):
+        result = self.run_stage()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name, version, _ in OVERLAYS.values():
+            self.assertEqual((self.dest / "overlay" / name).read_text(), version)
+
+    def test_text_editor_overlay_preserves_stock_pin(self):
         self.selection.write_text(self.selection.read_text() +
                                   "community|gnome-text-editor|50.1-r0\n")
         apk(self.cache, "gnome-text-editor", "50.1-r0",
             files={"overlay/stock-editor": "50.1-r0"})
         self.overlay("TEXT_EDITOR", ("so:libexisting.so.1",))
-        self.env.pop("PINECONE_USE_PATCHED_TEXT_EDITOR")
         result = self.run_stage()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.dest / "overlay/gnome-text-editor").read_text(), "50.1-r1")
@@ -121,21 +115,19 @@ class OverlayTests(unittest.TestCase):
         before = self.selection.read_bytes()
         shutil.rmtree(self.dest)
         self.dest.mkdir()
-        self.env["PINECONE_USE_PATCHED_TEXT_EDITOR"] = "0"
         result = self.run_stage()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((self.dest / "overlay/gnome-text-editor").exists())
-        self.assertEqual((self.dest / "overlay/stock-editor").read_text(), "50.1-r0")
+        self.assertEqual((self.dest / "overlay/gnome-text-editor").read_text(), "50.1-r1")
         self.assertEqual(self.selection.read_bytes(), before)
 
-    def test_default_text_editor_requires_built_overlay(self):
-        self.env.pop("PINECONE_USE_PATCHED_TEXT_EDITOR")
-        self.assert_rejected("Missing Pinecone overlay:")
-
-    def test_unknown_musl_version_rejected_before_extraction(self):
-        self.env["PINECONE_USE_PATCHED_MUSL"] = "1"
-        self.env["PINECONE_MUSL_PACKAGE_VERSION"] = "unexpected"
-        self.assert_rejected("Unsupported Pinecone musl package version")
+    def test_missing_required_overlay_rejected_before_extraction(self):
+        for name, version, directory in OVERLAYS.values():
+            with self.subTest(name=name):
+                package = self.repo / "artifacts/alpine-packages" / directory / "aarch64" / f"{name}-{version}.apk"
+                saved = package.read_bytes()
+                package.unlink()
+                self.assert_rejected("Missing Pinecone overlay:")
+                package.write_bytes(saved)
 
     def test_expands_transitive_actual_apk_metadata_preserving_pins(self):
         self.overlay("PHOC", ("so:liboverlay.so.1",))
@@ -149,7 +141,7 @@ class OverlayTests(unittest.TestCase):
         self.assertTrue(selected.startswith(self.fixture.pin))
         self.assertIn("community|overlay-lib|1-r0\n", selected)
         self.assertIn("community|transitive-lib|1-r0\n", selected)
-        self.assertEqual((self.dest / "overlay/phoc").read_text(), "0.57.0-r8")
+        self.assertEqual((self.dest / "overlay/phoc").read_text(), "0.57.0-r13")
         self.assertEqual(self.run_stage().returncode, 0)
         self.assertEqual(self.selection.read_text(), selected)
 

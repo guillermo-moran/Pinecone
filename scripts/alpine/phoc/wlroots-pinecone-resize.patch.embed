@@ -1,0 +1,55 @@
+--- a/backend/drm/drm.c
++++ b/backend/drm/drm.c
+@@ -1772,6 +1772,42 @@
+ 
+ static void disconnect_drm_connector(struct wlr_drm_connector *conn);
+ 
++// A virtio scanout stays connected across host window changes. Resizing
++// the existing output keeps clients, seats and layer surfaces attached.
++static void request_virtual_resize(struct wlr_output *output,
++		const drmModeConnector *connector) {
++	if (connector->connector_type != DRM_MODE_CONNECTOR_VIRTUAL || !output->enabled) {
++		return;
++	}
++
++	for (int i = 0; i < connector->count_modes; ++i) {
++		const drmModeModeInfo *mode = &connector->modes[i];
++		if (!(mode->type & DRM_MODE_TYPE_PREFERRED) ||
++				(mode->flags & DRM_MODE_FLAG_INTERLACE) ||
++				mode->hdisplay == 0 || mode->vdisplay == 0) {
++			continue;
++		}
++		if (output->width == mode->hdisplay && output->height == mode->vdisplay) {
++			return;
++		}
++
++		// Reuse the initial fixed mode on a round trip. A custom mode for
++		// any other geometry keeps the mode list bounded across resizes.
++		struct wlr_output_state state;
++		wlr_output_state_init(&state);
++		struct wlr_output_mode *fixed = wlr_output_preferred_mode(output);
++		if (fixed && fixed->width == mode->hdisplay && fixed->height == mode->vdisplay) {
++			wlr_output_state_set_mode(&state, fixed);
++		} else {
++			wlr_output_state_set_custom_mode(&state, mode->hdisplay, mode->vdisplay,
++				calculate_refresh_rate(mode));
++		}
++		wlr_output_send_request_state(output, &state);
++		wlr_output_state_finish(&state);
++		return;
++	}
++}
++
+ void scan_drm_connectors(struct wlr_drm_backend *drm,
+ 		struct wlr_device_hotplug_event *event) {
+ 	if (event != NULL && event->connector_id != 0) {
+@@ -1864,6 +1900,9 @@
+ 				continue;
+ 			}
+ 			new_outputs[new_outputs_len++] = wlr_conn;
++		} else if (wlr_conn->status == DRM_MODE_CONNECTED &&
++				drm_conn->connection == DRM_MODE_CONNECTED) {
++			request_virtual_resize(&wlr_conn->output, drm_conn);
+ 		} else if (wlr_conn->status == DRM_MODE_CONNECTED &&
+ 				drm_conn->connection != DRM_MODE_CONNECTED) {
+ 			wlr_log(WLR_INFO, "'%s' disconnected", wlr_conn->name);

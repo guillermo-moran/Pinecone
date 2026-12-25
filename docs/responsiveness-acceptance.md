@@ -204,9 +204,9 @@ Missing an observation is `not_observed`, never inferred success. A functional
 
 ### Profiler compatibility
 
-`scripts/profile-pinecone-phosh.sh` forwards
-`SIMCTL_CHILD_PINECONE_INTERACTION_TRACE` to the host as well as setting the guest
-autorun trace environment. `PINECONE_PROFILE_MIN_INTERACTIONS` must be zero;
+The host and current guest packages collect interaction traces automatically.
+The host supplies compatibility settings for earlier Alpine disks.
+`PINECONE_PROFILE_MIN_INTERACTIONS` must be zero;
 positive values fail immediately with exit 2, before any `xcrun` command, because
 host-to-Phoc causal interaction identity is unavailable. No success is inferred
 from a nonempty attribution ring or any input disposition.

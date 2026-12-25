@@ -1,5 +1,7 @@
 # Phase 1: Clean Timing Cohort
 
+> Historical performance evidence. The former experiment runner has been removed; recorded commands below are provenance, not current execution instructions.
+
 Measured October 29, 2026. Parent-owned serial run; production code, guest image
 and executor defaults unchanged. The full cohort completed. Independent review
 of the resulting interpretation is recorded in `experiments/phase1/review.md`.

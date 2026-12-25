@@ -1,5 +1,7 @@
 # Four-Agent Native Integration
 
+> Historical performance evidence. Backend names, flags, and source paths in this report describe a removed experimental implementation. Current execution uses the full-system C interpreter or the native-kernel Kernarium interpreter.
+
 ## Scope And Status
 
 Integration of the four workstreams captured in

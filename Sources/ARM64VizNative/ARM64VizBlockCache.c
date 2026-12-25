@@ -1,56 +1,13 @@
+#include "ARM64VizCompactInternal.h"
+#include "ARM64VizBlockStorage.h"
 #include "ARM64VizNative.h"
-#include "ARM64VizCacheDiagnostics.h"
-#include "ARM64VizAssemblyChain.h"
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE && defined(AG_SERVICE_CHAIN_ENABLE) && AG_SERVICE_CHAIN_ENABLE
+#include "ARM64VizPrepared.h"
 #include "ARM64VizGuestMemoryInternal.h"
-#define AVZ_CACHE_SERVICE_CHAIN 1
-#else
-#define AVZ_CACHE_SERVICE_CHAIN 0
-#endif
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-#include "Assembly/gadget.h"
-#endif
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-#include "ARM64VizThreadedPrototype.h"
-#endif
 
 #include <limits.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
-
-/* Payload budget per owner/vCPU, excluding fixed decoded-entry metadata and
- * retired active pins. Overrides are for isolated attribution/testing builds. */
-#ifndef AVZ_ASSEMBLY_CACHE_BYTE_BUDGET
-#define AVZ_ASSEMBLY_CACHE_BYTE_BUDGET (4u * 1024u * 1024u)
-#endif
-#define AVZ_ASSEMBLY_CACHE_PROTECTED_BUDGET (AVZ_ASSEMBLY_CACHE_BYTE_BUDGET * 3u / 4u)
-#define AVZ_ASSEMBLY_CACHE_MAX_RETIREMENTS 64u
-
-#ifndef AVZ_ASSEMBLY_CACHE_DIAGNOSTICS
-#define AVZ_ASSEMBLY_CACHE_DIAGNOSTICS 0
-#endif
-#if AVZ_ASSEMBLY_CACHE_DIAGNOSTICS && AVZ_ASSEMBLY_EXECUTOR_ENABLE
-#include <time.h>
-#define AVZ_AC_DIAGNOSTICS 1
-#define AVZ_AC_COUNT(cache, field) do { \
-    if ((cache) && (cache)->assembly_diagnostics.enabled) \
-        (cache)->assembly_diagnostics.field++; \
-} while (0)
-#else
-#define AVZ_AC_DIAGNOSTICS 0
-#define AVZ_AC_COUNT(cache, field) ((void)0)
-#endif
-
-/* Compile-time opt-in: no counters or counter branches in ordinary builds. */
-#ifndef AVZ_THREADED_CACHE_DIAGNOSTICS
-#define AVZ_THREADED_CACHE_DIAGNOSTICS 0
-#endif
-#if AVZ_THREADED_CACHE_DIAGNOSTICS && AVZ_THREADED_PROTOTYPE_ENABLE
-#define AVZ_TC_COUNT(cache, field) ((cache)->threaded_statistics.field++)
-#else
-#define AVZ_TC_COUNT(cache, field) ((void)0)
-#endif
 
 enum {
     AVZ_BLOCK_CACHE_SET_COUNT = 8192,
@@ -78,12 +35,20 @@ typedef struct {
     uint64_t last_used;
 } AVZBlockSuccessor;
 
+typedef struct AVZDecodeScratch AVZDecodeScratch;
+_Static_assert(sizeof(AVZNativeInstruction)%_Alignof(uint64_t)==0,
+               "exact payload physical addresses require natural alignment");
+
 struct AVZNativeDecodedBlock {
     AVZNativeBlockKey key;
-    AVZNativeInstruction instructions[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
-    uint64_t physical_addresses[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
-    uint8_t semantic_candidates[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
-    uint8_t trace_semantic_candidates[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
+    /* Exact-length payload; block-slot and serial-token addresses stay stable. */
+    AVZNativeInstruction *instructions;
+    AVZNativeCompactOp *compact_ops;
+    void *owned_stream;
+    void (*destroy_owned_stream)(void *);
+    uint64_t *physical_addresses;
+    uint8_t *semantic_candidates;
+    uint8_t *trace_semantic_candidates;
     uint8_t instruction_count;
     uint8_t uses_vector_state;
     uint8_t chain_barrier;
@@ -177,20 +142,6 @@ static void avz_classify_block_semantics(AVZNativeDecodedBlock *block) {
     }
 }
 
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-typedef struct {
-    AGProgram *program;
-    size_t bytes;
-    uint16_t previous, next; /* One-based decoded-entry indices; zero is null. */
-    uint8_t queue; /* 0 absent, 1 probation, 2 protected. */
-    uint8_t reuse; /* Two cached hits promote; a paired initial lookup does not. */
-#if AVZ_AC_DIAGNOSTICS
-    uint64_t hits;
-#endif
-} AVZAssemblyRetention;
-_Static_assert(AVZ_BLOCK_CACHE_ENTRY_COUNT <= UINT16_MAX, "assembly queue index width");
-_Static_assert(AVZ_ASSEMBLY_CACHE_BYTE_BUDGET > 0, "assembly byte budget must be positive");
-#endif
 
 typedef struct {
     AVZNativeDecodedBlock block;
@@ -201,45 +152,8 @@ typedef struct {
     uint64_t last_used;
     uint8_t valid;
     uint8_t prefetched;
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-    uint8_t assembly_capability; /* 0 unknown, 1 registers, 2 memory, 3 rejected/OOM */
-    AVZAssemblyRetention assembly;
-#if AVZ_AC_DIAGNOSTICS
-    uint8_t assembly_rejection; /* 1 semantic, 2 unsupported, 3 NULL preparation */
-    uint8_t assembly_was_admitted;
-#endif
-#endif
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-    /* Decoded-entry lifetime, not auxiliary-slot lifetime. Fits tail padding. */
-    uint8_t threaded_eligibility; /* 0 unknown, 1 registers, 2 unsupported, 3 OOM, 4 memory */
-    uint16_t threaded_slot; /* One-based; zero means no owned program. */
-#endif
 } AVZBlockCacheEntry;
 
-#if AVZ_CACHE_SERVICE_CHAIN
-typedef struct {
-    const AVZBlockCacheEntry *entry;
-    uint64_t serial, base, physical_page;
-    size_t count;
-    const uint64_t *local_generation;
-    const _Atomic uint64_t *shared_generation;
-    uint64_t expected_local_generation, expected_shared_generation;
-} AVZAssemblyChainMember;
-
-typedef struct {
-    AGServiceChain *chain;
-    AVZNativeMemoryFastPath *memory;
-    AVZGuestMemory *guest_memory;
-    uint8_t *ram;
-    uint64_t ram_base, ram_size, reset_epoch, translation_epoch;
-    uint64_t memory_translation_generation, memory_tlbi_epoch;
-    AVZNativeBlockKey key, memory_key;
-    AGGuards proof;
-    size_t count, instructions, bytes;
-    unsigned active, native_translation_enabled;
-    AVZAssemblyChainMember members[AG_SERVICE_MAX_MEMBERS];
-} AVZAssemblyChainOwner;
-#endif
 
 typedef struct {
     uint64_t hash;
@@ -248,35 +162,12 @@ typedef struct {
 } AVZBlockFrontCacheEntry;
 
 struct AVZNativeBlockCache {
-#if AVZ_CACHE_SERVICE_CHAIN
-    AVZAssemblyChainOwner service_chain;
-    AVZAssemblyChainDiagnostics service_chain_diagnostics;
-#endif
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-    /* Byte-weighted segmented LRU, directly attached to decoded lifetimes.
-     * Probation absorbs scans; protected entries have demonstrated reuse. */
-    uint16_t assembly_heads[2], assembly_tails[2];
-    size_t assembly_bytes[2];
-    uint32_t assembly_count;
-#if AVZ_AC_DIAGNOSTICS
-    AVZAssemblyCacheDiagnostics assembly_diagnostics;
-#endif
-#endif
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-    /* Intrusive global FIFO; hits do not reorder the 256-program pool. */
-    struct {
-        AVZBlockCacheEntry *owner;
-        AVZThreadedPrototype *program;
-        uint16_t previous, next;
-    } threaded_programs[256];
-    uint16_t threaded_lru;
-#if AVZ_THREADED_CACHE_DIAGNOSTICS
-    struct {
-        uint64_t hits, negative_hits, collisions, creations, destructions;
-        uint64_t eligibility_scans, allocation_failures;
-    } threaded_statistics;
-#endif
-#endif
+    size_t compact_stream_count;
+    size_t decoded_payload_count;
+    AVZDecodeScratch *default_payloads;
+    uint8_t exact_payloads_enabled;
+    uint8_t storage_failure;
+    uint8_t prepared_handlers_enabled;
     AVZBlockCacheEntry *entries;
     AVZBlockPageLink *page_links;
     int32_t *page_bucket_heads;
@@ -311,218 +202,65 @@ struct AVZNativeBlockCache {
     void *mapping_context;
     AVZGuestMemory *guest_memory;
     AVZNativeBlockCacheStatistics statistics;
+    /* Slot lifetimes, including already invalidated slots, touched since the
+     * most recent clear. Allocated only for the userspace opt-in. */
+    uint8_t *sparse_touched_bits;
+    uint16_t *sparse_touched_indices;
+    size_t sparse_touched_count;
 };
-
-#if AVZ_CACHE_SERVICE_CHAIN
-void avz_assembly_cache_service_chain_retire(AVZNativeBlockCache *cache) {
-    if (!cache || !cache->service_chain.chain) return;
-    AGServiceChain *chain = cache->service_chain.chain;
-    /* Lazy preparation may have grown a pinned graph during this invocation. */
-    cache->service_chain.bytes = sizeof(cache->service_chain) + ag_service_chain_bytes(chain);
-    if (cache->service_chain.bytes > cache->service_chain_diagnostics.peak_bytes)
-        cache->service_chain_diagnostics.peak_bytes = cache->service_chain.bytes;
-    cache->service_chain.chain = NULL;
-    cache->service_chain_diagnostics.retirements++;
-    ag_service_chain_destroy(chain);
-    /* An active invocation retains this validation context until run returns. */
-    if (!cache->service_chain.active)
-        memset(&cache->service_chain, 0, sizeof(cache->service_chain));
+static void avz_release_block_storage(
+    AVZNativeBlockCache *cache,
+    AVZNativeDecodedBlock *block
+) {
+    /* Native exact-payload execution invalidates only outside active borrowed
+     * execution. Drop ownership before invoking the non-reentrant destructor. */
+    if (block->owned_stream) {
+        void *payload = block->owned_stream;
+        void (*destroy)(void *) = block->destroy_owned_stream;
+        block->owned_stream = NULL;
+        block->destroy_owned_stream = NULL;
+        destroy(payload);
+    }
+    if (block->compact_ops) {
+        free(block->compact_ops);
+        block->compact_ops = NULL;
+        if (cache->compact_stream_count) cache->compact_stream_count--;
+    }
+    if (block->instructions) {
+        if (cache->exact_payloads_enabled) free(block->instructions);
+        block->instructions = NULL;
+        block->physical_addresses = NULL;
+        block->semantic_candidates = NULL;
+        block->trace_semantic_candidates = NULL;
+        if (cache->decoded_payload_count) cache->decoded_payload_count--;
+    }
 }
 
-static void avz_assembly_chain_forget_entry(AVZNativeBlockCache *cache,
-    const AVZBlockCacheEntry *entry) {
-    if (!cache->service_chain.chain) return;
-    for (size_t i = 0; i < cache->service_chain.count; i++) {
-        if (cache->service_chain.members[i].entry == entry) {
-            avz_assembly_cache_service_chain_retire(cache);
-            return;
+static void avz_release_all_block_storage(AVZNativeBlockCache *cache) {
+    if (!cache->compact_stream_count && !cache->decoded_payload_count) return;
+    if (cache->sparse_touched_bits) {
+        for (size_t i = 0; i < cache->sparse_touched_count; i++) {
+            avz_release_block_storage(cache,
+                &cache->entries[cache->sparse_touched_indices[i]].block);
         }
-    }
-}
-#define avz_assembly_chain_retire(cache) avz_assembly_cache_service_chain_retire(cache)
-#else
-#define avz_assembly_chain_forget_entry(cache, entry) ((void)0)
-#define avz_assembly_chain_retire(cache) ((void)0)
-#endif
-
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-static void avz_threaded_initialize_lru(AVZNativeBlockCache *cache) {
-    for (size_t i = 0; i < 256; i++) {
-        cache->threaded_programs[i].previous = (uint16_t)((i + 255u) & 255u);
-        cache->threaded_programs[i].next = (uint16_t)((i + 1u) & 255u);
-    }
-    cache->threaded_lru = 0;
-}
-
-static void avz_threaded_touch_slot(AVZNativeBlockCache *cache, size_t slot) {
-    uint16_t head = cache->threaded_lru;
-    if (cache->threaded_programs[slot].next == head) return; /* Already at tail. */
-    if (slot == head) {
-        cache->threaded_lru = cache->threaded_programs[slot].next;
-        return;
-    }
-    uint16_t previous = cache->threaded_programs[slot].previous;
-    uint16_t next = cache->threaded_programs[slot].next;
-    cache->threaded_programs[previous].next = next;
-    cache->threaded_programs[next].previous = previous;
-    uint16_t tail = cache->threaded_programs[head].previous;
-    cache->threaded_programs[tail].next = (uint16_t)slot;
-    cache->threaded_programs[slot].previous = tail;
-    cache->threaded_programs[slot].next = head;
-    cache->threaded_programs[head].previous = (uint16_t)slot;
-}
-
-static void avz_threaded_release_slot(AVZNativeBlockCache *cache, size_t slot) {
-    if (cache->threaded_programs[slot].owner != NULL) {
-        cache->threaded_programs[slot].owner->threaded_slot = 0;
-    }
-    if (cache->threaded_programs[slot].program != NULL) {
-        AVZ_TC_COUNT(cache, destructions);
-        /* Drop cache ownership now. A reentrant invalidation during execution
-         * retires the snapshot; the run's pin delays reclamation until return. */
-        avz_tp_destroy(cache->threaded_programs[slot].program);
-    }
-    cache->threaded_programs[slot].owner = NULL;
-    cache->threaded_programs[slot].program = NULL;
-    /* Empty slots precede live slots, so misses consume free space first. */
-    avz_threaded_touch_slot(cache, slot);
-    cache->threaded_lru = (uint16_t)slot;
-}
-
-static void avz_threaded_forget_entry(AVZNativeBlockCache *cache,
-                                      AVZBlockCacheEntry *entry) {
-    if (entry->threaded_slot != 0) {
-        avz_threaded_release_slot(cache, entry->threaded_slot - 1u);
-    }
-    entry->threaded_eligibility = 0;
-}
-
-#else
-#define avz_threaded_forget_entry(cache, entry) ((void)0)
-#endif
-
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-static void avz_assembly_unlink(AVZNativeBlockCache *cache, AVZBlockCacheEntry *entry) {
-    AVZAssemblyRetention *r = &entry->assembly;
-    unsigned queue = r->queue - 1u;
-    if (r->previous) cache->entries[r->previous - 1u].assembly.next = r->next;
-    else cache->assembly_heads[queue] = r->next;
-    if (r->next) cache->entries[r->next - 1u].assembly.previous = r->previous;
-    else cache->assembly_tails[queue] = r->previous;
-    cache->assembly_bytes[queue] -= r->bytes;
-    r->queue = 0;
-    r->previous = r->next = 0;
-}
-
-static void avz_assembly_append(AVZNativeBlockCache *cache,
-    AVZBlockCacheEntry *entry, unsigned queue) {
-    AVZAssemblyRetention *r = &entry->assembly;
-    uint16_t index = (uint16_t)(entry - cache->entries + 1u);
-    uint16_t tail = cache->assembly_tails[queue];
-    r->previous = tail;
-    r->next = 0;
-    r->queue = (uint8_t)(queue + 1u);
-    if (tail) cache->entries[tail - 1u].assembly.next = index;
-    else cache->assembly_heads[queue] = index;
-    cache->assembly_tails[queue] = index;
-    cache->assembly_bytes[queue] += r->bytes;
-}
-
-static void avz_assembly_release(AVZNativeBlockCache *cache, AVZBlockCacheEntry *entry) {
-    AVZAssemblyRetention *r = &entry->assembly;
-    if (!r->program) return;
-#if AVZ_AC_DIAGNOSTICS
-    if (cache->assembly_diagnostics.enabled) {
-        cache->assembly_diagnostics.cache_owned_programs--;
-        cache->assembly_diagnostics.cache_owned_program_bytes -= r->bytes;
-    }
-#endif
-    avz_assembly_unlink(cache, entry);
-    cache->assembly_count--;
-    /* Cache ownership ends now; active execution still pins the snapshot. */
-    ag_destroy(r->program);
-    memset(r, 0, sizeof(*r));
-}
-static void avz_assembly_forget_entry(AVZNativeBlockCache *cache,
-    AVZBlockCacheEntry *entry) {
-    if (entry->assembly.program) {
-        AVZ_AC_COUNT(cache, entry_releases);
-        avz_assembly_release(cache, entry);
-    }
-    entry->assembly_capability = 0;
-#if AVZ_AC_DIAGNOSTICS
-    entry->assembly_rejection = 0;
-    entry->assembly_was_admitted = 0;
-#endif
-}
-static void avz_assembly_clear(AVZNativeBlockCache *cache) {
-    for (unsigned queue = 0; queue < 2; queue++) {
-        while (cache->assembly_heads[queue]) {
-            AVZ_AC_COUNT(cache, clear_releases);
-            avz_assembly_release(cache, &cache->entries[cache->assembly_heads[queue] - 1u]);
+    } else {
+        for (size_t i = 0; i < AVZ_BLOCK_CACHE_ENTRY_COUNT; i++) {
+            avz_release_block_storage(cache, &cache->entries[i].block);
         }
     }
 }
 
-static void avz_assembly_record_reuse(AVZNativeBlockCache *cache, AVZBlockCacheEntry *entry) {
-    AVZAssemblyRetention *r = &entry->assembly;
-    if (r->queue == 2) {
-        if (!r->next) return; /* Consecutive selection/execution pair: no writes. */
-        avz_assembly_unlink(cache, entry);
-        avz_assembly_append(cache, entry, 1);
-        return;
-    }
-    if (r->reuse < 2) r->reuse++;
-    if (r->reuse < 2 || r->bytes > AVZ_ASSEMBLY_CACHE_PROTECTED_BUDGET) return;
-    /* Demote at most one entry on a lookup. Large promotions that need more
-     * room remain in probation and retry on reuse; lookup work stays O(1). */
-    if (cache->assembly_bytes[1] > AVZ_ASSEMBLY_CACHE_PROTECTED_BUDGET - r->bytes) {
-        AVZBlockCacheEntry *old = &cache->entries[cache->assembly_heads[1] - 1u];
-        avz_assembly_unlink(cache, old);
-        old->assembly.reuse = 0;
-        avz_assembly_append(cache, old, 0);
-        AVZ_AC_COUNT(cache, protected_demotions);
-    }
-    if (cache->assembly_bytes[1] > AVZ_ASSEMBLY_CACHE_PROTECTED_BUDGET - r->bytes) return;
-    avz_assembly_unlink(cache, entry);
-    avz_assembly_append(cache, entry, 1);
-    AVZ_AC_COUNT(cache, promotions);
+static void avz_note_sparse_touched_entry(AVZNativeBlockCache *cache, size_t index) {
+    if (!cache->sparse_touched_bits) return;
+    uint8_t mask = (uint8_t)(1u << (index & 7u));
+    uint8_t *bits = &cache->sparse_touched_bits[index >> 3];
+    if (*bits & mask) return;
+    *bits |= mask;
+    cache->sparse_touched_indices[cache->sparse_touched_count++] = (uint16_t)index;
 }
 
-static int avz_assembly_make_room(AVZNativeBlockCache *cache, size_t bytes) {
-    if (bytes > AVZ_ASSEMBLY_CACHE_BYTE_BUDGET) return 0;
-    unsigned retired = 0;
-    while (cache->assembly_bytes[0] + cache->assembly_bytes[1] >
-           AVZ_ASSEMBLY_CACHE_BYTE_BUDGET - bytes &&
-           retired < AVZ_ASSEMBLY_CACHE_MAX_RETIREMENTS) {
-        /* Prefer probation; a program larger than the unprotected reserve may
-         * also require the oldest protected entry. Never scan decoded entries. */
-        uint16_t victim = cache->assembly_heads[0] ?
-            cache->assembly_heads[0] : cache->assembly_heads[1];
-        AVZBlockCacheEntry *entry = &cache->entries[victim - 1u];
-        AVZ_AC_COUNT(cache, positive_evictions);
-        AVZ_AC_COUNT(cache, budget_evictions);
-#if AVZ_AC_DIAGNOSTICS
-        if (cache->assembly_diagnostics.enabled) {
-            if (entry->assembly.hits) cache->assembly_diagnostics.reused_positive_evictions++;
-            cache->assembly_diagnostics.evicted_program_hits += entry->assembly.hits;
-        }
-#endif
-        avz_assembly_release(cache, entry);
-        retired++;
-    }
-#if AVZ_AC_DIAGNOSTICS
-    if (cache->assembly_diagnostics.enabled &&
-        retired > cache->assembly_diagnostics.peak_admission_retirements)
-        cache->assembly_diagnostics.peak_admission_retirements = retired;
-#endif
-    return cache->assembly_bytes[0] + cache->assembly_bytes[1] <=
-        AVZ_ASSEMBLY_CACHE_BYTE_BUDGET - bytes;
-}
-#else
-#define avz_assembly_forget_entry(cache, entry) ((void)0)
-#define avz_assembly_clear(cache) ((void)0)
-#endif
+
+
 
 static void avz_advance_nonzero_counter(uint64_t *counter) {
     (*counter)++;
@@ -770,8 +508,7 @@ static int avz_entry_code_is_current(
     AVZNativeBlockCache *cache,
     AVZBlockCacheEntry *entry
 ) {
-    uint64_t shared_epoch =
-        avz_native_block_cache_shared_code_mutation_epoch(cache);
+    uint64_t shared_epoch = avz_guest_memory_load_code_epoch(cache->guest_memory);
     if (entry->validated_shared_code_mutation_epoch != shared_epoch) {
         if (!avz_block_shared_code_pages_are_current(cache, &entry->block)) {
             return 0;
@@ -784,14 +521,18 @@ static int avz_entry_code_is_current(
     if (entry->validated_translation_epoch != cache->translation_epoch) {
         if (cache->validate_mapping == NULL) return 0;
         uint64_t epoch = cache->translation_epoch;
-        uint64_t previous_page = UINT64_MAX;
-        for (size_t index = 0; index < entry->block.instruction_count; index++) {
-            uint64_t va = entry->block.key.pc + index * sizeof(uint32_t);
-            if ((va >> 12) == previous_page) continue;
-            if (!cache->validate_mapping(cache->mapping_context, va,
-                    entry->block.physical_addresses[index])) return 0;
-            previous_page = va >> 12;
-        }
+        const uint64_t pc = entry->block.key.pc;
+        _Static_assert(AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS * sizeof(uint32_t) <=
+            AVZ_FAST_PAGE_SIZE, "decoded blocks can cross at most one page boundary");
+        if (entry->block.instruction_count != 0 &&
+            !cache->validate_mapping(cache->mapping_context, pc,
+                entry->block.physical_addresses[0])) return 0;
+        const size_t first_page_bytes = AVZ_FAST_PAGE_SIZE - (pc & (AVZ_FAST_PAGE_SIZE - 1u));
+        const size_t first_page_words = (first_page_bytes + sizeof(uint32_t) - 1) / sizeof(uint32_t);
+        if (first_page_words < entry->block.instruction_count &&
+            !cache->validate_mapping(cache->mapping_context,
+                pc + first_page_words * sizeof(uint32_t),
+                entry->block.physical_addresses[first_page_words])) return 0;
         /* A callback may observe another shared TLBI. Do not acknowledge that
          * newer epoch using a mapping checked before its publication. */
         if (epoch != cache->translation_epoch) return 0;
@@ -935,11 +676,6 @@ static int avz_native_kind_has_linear_fallthrough(uint16_t kind) {
         kind == AVZ_NATIVE_OP_BCOND;
 }
 
-static int avz_instruction_requires_vm_exit(uint32_t instruction, uint16_t kind) {
-    return (instruction & UINT32_C(0xfffff0ff)) == UINT32_C(0xd503305f) ||
-        kind == AVZ_NATIVE_OP_HALT;
-}
-
 static void avz_unlink_page_link(AVZNativeBlockCache *cache, int32_t link_index) {
     AVZBlockPageLink *link = &cache->page_links[link_index];
     if (!link->linked) {
@@ -961,7 +697,7 @@ static void avz_unlink_page_link(AVZNativeBlockCache *cache, int32_t link_index)
 
 static void avz_unindex_entry(AVZNativeBlockCache *cache, size_t entry_index) {
     /* Retire private copies BEFORE dropping enrollment or recycling serials. */
-    avz_assembly_chain_forget_entry(cache, &cache->entries[entry_index]);
+
     size_t first_link = entry_index * AVZ_NATIVE_BLOCK_MAX_CODE_PAGES;
     for (size_t slot = 0; slot < AVZ_NATIVE_BLOCK_MAX_CODE_PAGES; slot++) {
         avz_unlink_page_link(cache, (int32_t)(first_link + slot));
@@ -1114,8 +850,9 @@ static void avz_discard_stale_entry(
     }
     avz_retire_unused_prefetch(cache, entry);
     avz_unindex_entry(cache, entry_index);
-    avz_threaded_forget_entry(cache, entry);
-    avz_assembly_forget_entry(cache, entry);
+
+
+    avz_release_block_storage(cache,&entry->block);
     entry->valid = 0;
     entry->serial = 0;
     entry->validated_code_mutation_epoch = 0;
@@ -1131,8 +868,9 @@ static void avz_invalidate_entry(AVZNativeBlockCache *cache, size_t entry_index)
     }
     avz_retire_unused_prefetch(cache, entry);
     avz_unindex_entry(cache, entry_index);
-    avz_threaded_forget_entry(cache, entry);
-    avz_assembly_forget_entry(cache, entry);
+
+
+    avz_release_block_storage(cache,&entry->block);
     entry->valid = 0;
     entry->serial = 0;
     avz_advance_nonzero_counter(&cache->generation);
@@ -1145,15 +883,13 @@ AVZNativeBlockCache *avz_native_block_cache_create(void) {
     if (cache == NULL) {
         return NULL;
     }
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-    avz_threaded_initialize_lru(cache);
-#endif
     cache->generation = 1;
     cache->mutation_epoch = 1;
     cache->code_mutation_epoch = 1;
     cache->reset_epoch = 1;
     cache->batch_prefetch_limit = 3;
     cache->statistics.batch_prefetch_limit = 3;
+    cache->prepared_handlers_enabled = 0;
     cache->entries = calloc(AVZ_BLOCK_CACHE_ENTRY_COUNT, sizeof(*cache->entries));
     cache->page_links = calloc(
         AVZ_BLOCK_CACHE_ENTRY_COUNT * AVZ_NATIVE_BLOCK_MAX_CODE_PAGES,
@@ -1184,13 +920,13 @@ void avz_native_block_cache_destroy(AVZNativeBlockCache *cache) {
     if (cache == NULL) {
         return;
     }
-    avz_assembly_chain_retire(cache);
-    avz_assembly_clear(cache);
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-    for (size_t i = 0; i < 256; i++) {
-        avz_threaded_release_slot(cache, i);
-    }
-#endif
+
+    avz_release_all_block_storage(cache);
+
+
+    free(cache->sparse_touched_bits);
+    free(cache->sparse_touched_indices);
+    free(cache->default_payloads);
     free(cache->entries);
     free(cache->page_links);
     free(cache->page_bucket_heads);
@@ -1204,19 +940,28 @@ void avz_native_block_cache_clear(AVZNativeBlockCache *cache) {
     if (cache == NULL) {
         return;
     }
-    avz_assembly_chain_retire(cache);
-    avz_assembly_clear(cache);
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-    for (size_t i = 0; i < 256; i++) {
-        avz_threaded_release_slot(cache, i);
-    }
-    avz_threaded_initialize_lru(cache);
-#endif
+
+    avz_release_all_block_storage(cache);
+
+
     avz_advance_nonzero_counter(&cache->generation);
     avz_advance_nonzero_counter(&cache->mutation_epoch);
     avz_advance_nonzero_counter(&cache->code_mutation_epoch);
     avz_advance_nonzero_counter(&cache->reset_epoch);
-    memset(cache->entries, 0, AVZ_BLOCK_CACHE_ENTRY_COUNT * sizeof(*cache->entries));
+    if (cache->sparse_touched_bits) {
+        /* Unlink before zeroing so shared page buckets and reference counts
+         * remain exact. Invalidated slots stay in this list, which also clears
+         * their serials, partial retention metadata and successor pointers. */
+        for (size_t index = 0; index < cache->sparse_touched_count; ++index) {
+            size_t slot = cache->sparse_touched_indices[index];
+            avz_unindex_entry(cache, slot);
+            memset(&cache->entries[slot], 0, sizeof(cache->entries[slot]));
+            cache->sparse_touched_bits[slot >> 3] &= (uint8_t)~(1u << (slot & 7u));
+        }
+        cache->sparse_touched_count = 0;
+    } else {
+        memset(cache->entries, 0, AVZ_BLOCK_CACHE_ENTRY_COUNT * sizeof(*cache->entries));
+    }
     cache->access_clock = 0;
     memset(cache->front_entries, 0, sizeof(cache->front_entries));
     cache->last_context_valid = 0;
@@ -1236,14 +981,46 @@ void avz_native_block_cache_clear(AVZNativeBlockCache *cache) {
             avz_trace_code_page_byte_count(cache->tracked_page_count)
         );
     }
-    for (size_t index = 0; index < AVZ_BLOCK_PAGE_BUCKET_COUNT; index++) {
-        cache->page_bucket_heads[index] = -1;
+    if (!cache->sparse_touched_bits) {
+        for (size_t index = 0; index < AVZ_BLOCK_PAGE_BUCKET_COUNT; index++) {
+            cache->page_bucket_heads[index] = -1;
+        }
+        for (size_t index = 0;
+             index < AVZ_BLOCK_CACHE_ENTRY_COUNT * AVZ_NATIVE_BLOCK_MAX_CODE_PAGES;
+             index++) {
+            cache->page_links[index] = (AVZBlockPageLink){.next = -1, .previous = -1};
+        }
     }
-    for (size_t index = 0;
-         index < AVZ_BLOCK_CACHE_ENTRY_COUNT * AVZ_NATIVE_BLOCK_MAX_CODE_PAGES;
-         index++) {
-        cache->page_links[index] = (AVZBlockPageLink){.next = -1, .previous = -1};
+}
+
+int avz_native_block_cache_set_sparse_clear(AVZNativeBlockCache *cache, int enabled) {
+    if (!cache) return 0;
+    if ((cache->sparse_touched_bits != NULL) == (enabled != 0)) return 1;
+    if (!enabled) {
+        avz_native_block_cache_clear(cache);
+        free(cache->sparse_touched_bits);
+        free(cache->sparse_touched_indices);
+        cache->sparse_touched_bits = NULL;
+        cache->sparse_touched_indices = NULL;
+        return 1;
     }
+    uint8_t *bits = calloc((AVZ_BLOCK_CACHE_ENTRY_COUNT + 7u) / 8u, 1);
+    uint16_t *indices = malloc(AVZ_BLOCK_CACHE_ENTRY_COUNT * sizeof(*indices));
+    if (!bits || !indices) { free(bits); free(indices); return 0; }
+    /* Establish that every unlisted slot is pristine, even when a caller opts
+     * in after using the cache. Keep pins and epoch publication authoritative. */
+    /* Serial zero proves no decoded entry has ever been published: calloc
+     * already made every slot pristine. Avoid faulting all slot pages in for
+     * each fresh native-kernel thread merely to clear them a second time. */
+    const int pristine_entries = cache->next_serial == 0;
+    if (!pristine_entries)
+        avz_native_block_cache_clear(cache);
+    cache->sparse_touched_bits = bits;
+    cache->sparse_touched_indices = indices;
+    cache->sparse_touched_count = 0;
+    if (pristine_entries)
+        avz_native_block_cache_clear(cache);
+    return 1;
 }
 
 int avz_native_block_cache_configure_physical_range(
@@ -1363,7 +1140,7 @@ void avz_native_block_cache_invalidate_decode_window(
 
 void avz_native_block_cache_invalidate_translation_mappings(AVZNativeBlockCache *cache) {
     if (cache == NULL) return;
-    avz_assembly_chain_retire(cache);
+
     cache->decode_window_valid = 0;
     avz_advance_nonzero_counter(&cache->translation_epoch);
     /* Existing chain/link guards already observe this token. Physical code
@@ -1383,15 +1160,28 @@ void avz_native_block_cache_set_mapping_validator(
     avz_native_block_cache_invalidate_translation_mappings(cache);
 }
 
+struct AVZDecodeScratch {
+    AVZNativeInstruction instructions[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
+    uint64_t physical_addresses[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
+    uint8_t semantic_candidates[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
+    uint8_t trace_semantic_candidates[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
+};
+
+/* Decode remains allocation-free until an entire valid prefix is known. */
 static int avz_decode_block(
     AVZNativeBlockCache *cache,
     AVZNativeDecodedBlock *block,
+    AVZDecodeScratch *scratch,
     const AVZNativeBlockKey *key,
     AVZNativeInstructionFetchCallback fetch_instruction,
     void *fetch_context,
     uint32_t *unsupported_instruction
 ) {
     memset(block, 0, sizeof(*block));
+    block->instructions = scratch->instructions;
+    block->physical_addresses = scratch->physical_addresses;
+    block->semantic_candidates = scratch->semantic_candidates;
+    block->trace_semantic_candidates = scratch->trace_semantic_candidates;
     block->key = *key;
 
     uint64_t pc = key->pc;
@@ -1399,7 +1189,9 @@ static int avz_decode_block(
     uint64_t direct_physical_address = 0;
     int direct_fetch_valid = 0;
     uint64_t key_virtual_page = pc >> 12;
-    if (cache->decode_window_valid &&
+    /* A cached physical page must not bypass the fetch callback's PC
+     * alignment check, including after an indirect branch within this page. */
+    if ((pc & 3u) == 0 && cache->decode_window_valid &&
         cache->decode_window_virtual_page == key_virtual_page &&
         avz_block_contexts_equal(&cache->decode_window_key, key)) {
         uint64_t page_offset = pc & UINT64_C(0xfff);
@@ -1471,7 +1263,7 @@ static int avz_decode_block(
 
         AVZNativeInstruction decoded;
         if (!avz_native_decode_instruction(raw, &decoded) ||
-            avz_instruction_requires_vm_exit(raw, decoded.kind)) {
+            decoded.kind == AVZ_NATIVE_OP_HALT) {
             if (block->instruction_count == 0) {
                 if (unsupported_instruction != NULL) {
                     *unsupported_instruction = raw;
@@ -1482,6 +1274,8 @@ static int avz_decode_block(
         }
 
         block->instructions[index] = decoded;
+        if (cache->prepared_handlers_enabled)
+            avz_native_prepare_instruction(&block->instructions[index]);
         block->physical_addresses[index] = physical_address;
         block->instruction_count++;
         block->uses_vector_state |= (uint8_t)avz_native_kind_uses_vector_state(decoded.kind);
@@ -1567,9 +1361,11 @@ const AVZNativeDecodedBlock *avz_native_block_cache_get_or_decode(
 
     cache->statistics.misses++;
     AVZNativeDecodedBlock decoded;
+    AVZDecodeScratch scratch = {0};
     int status = avz_decode_block(
         cache,
         &decoded,
+        &scratch,
         key,
         fetch_instruction,
         fetch_context,
@@ -1580,6 +1376,30 @@ const AVZNativeDecodedBlock *avz_native_block_cache_get_or_decode(
     }
     if (status != AVZ_NATIVE_BLOCK_DECODE_OK || decoded.instruction_count == 0) {
         return NULL;
+    }
+
+    /* Native immutable callbacks opt into exact owned payloads. Generic C
+     * callbacks retain stable per-slot storage until cache destruction, just
+     * as the original inline arrays did when callbacks clear/recycle a slot. */
+    const size_t count=decoded.instruction_count;
+    const size_t instruction_bytes=count*sizeof(*decoded.instructions);
+    const size_t physical_bytes=count*sizeof(*decoded.physical_addresses);
+    uint8_t *payload=NULL;
+    if(cache->exact_payloads_enabled) {
+        payload=malloc(instruction_bytes+physical_bytes+2*count);
+        if(!payload) {
+            if(!cache->batch_prefetch_active)cache->storage_failure=1;
+            if(decode_status)*decode_status=AVZ_NATIVE_BLOCK_DECODE_RESOURCE_FAILURE;
+            return NULL;
+        }
+    } else if(!cache->default_payloads) {
+        cache->default_payloads=calloc(AVZ_BLOCK_CACHE_ENTRY_COUNT,
+                                      sizeof(*cache->default_payloads));
+        if(!cache->default_payloads) {
+            if(!cache->batch_prefetch_active)cache->storage_failure=1;
+            if(decode_status)*decode_status=AVZ_NATIVE_BLOCK_DECODE_RESOURCE_FAILURE;
+            return NULL;
+        }
     }
 
     size_t entry_index = first_invalid;
@@ -1597,14 +1417,36 @@ const AVZNativeDecodedBlock *avz_native_block_cache_get_or_decode(
         }
         avz_retire_unused_prefetch(cache, &cache->entries[entry_index]);
         avz_unindex_entry(cache, entry_index);
-        avz_threaded_forget_entry(cache, &cache->entries[entry_index]);
-        avz_assembly_forget_entry(cache, &cache->entries[entry_index]);
+
+
         cache->entries[entry_index].serial = 0;
         avz_advance_nonzero_counter(&cache->mutation_epoch);
         cache->statistics.evictions++;
     }
 
+    /* The sole installation point covers ordinary misses, prefetches and all
+     * later mutations of this slot. Eviction/invalidation never removes its
+     * occupancy record before reset. */
+    avz_note_sparse_touched_entry(cache, entry_index);
+    avz_release_block_storage(cache,&cache->entries[entry_index].block);
+    if(cache->exact_payloads_enabled) {
+        decoded.instructions=(AVZNativeInstruction*)payload;
+        decoded.physical_addresses=(uint64_t*)(payload+instruction_bytes);
+        decoded.semantic_candidates=payload+instruction_bytes+physical_bytes;
+        decoded.trace_semantic_candidates=decoded.semantic_candidates+count;
+    } else {
+        AVZDecodeScratch *slot=&cache->default_payloads[entry_index];
+        decoded.instructions=slot->instructions;
+        decoded.physical_addresses=slot->physical_addresses;
+        decoded.semantic_candidates=slot->semantic_candidates;
+        decoded.trace_semantic_candidates=slot->trace_semantic_candidates;
+    }
+    memcpy(decoded.instructions,scratch.instructions,instruction_bytes);
+    memcpy(decoded.physical_addresses,scratch.physical_addresses,physical_bytes);
+    memcpy(decoded.semantic_candidates,scratch.semantic_candidates,count);
+    memcpy(decoded.trace_semantic_candidates,scratch.trace_semantic_candidates,count);
     cache->entries[entry_index].block = decoded;
+    cache->decoded_payload_count++;
     cache->entries[entry_index].serial = avz_allocate_block_serial(cache);
     cache->entries[entry_index].validated_code_mutation_epoch =
         cache->code_mutation_epoch;
@@ -1691,7 +1533,6 @@ void avz_native_block_cache_invalidate_physical_range(
         return;
     }
 
-    avz_assembly_chain_retire(cache);
 
     uint64_t tracked_last_page = cache->tracked_page_count == 0
         ? 0
@@ -1726,6 +1567,8 @@ void avz_native_block_cache_invalidate_physical_range(
     }
 
     for (uint64_t page = first_page;; page += UINT64_C(0x1000)) {
+        const int whole_page = physical_address <= page &&
+            last_address >= (page | UINT64_C(0xfff));
         size_t bucket = avz_page_bucket(page);
         int32_t link_index = cache->page_bucket_heads[bucket];
         while (link_index >= 0) {
@@ -1735,8 +1578,9 @@ void avz_native_block_cache_invalidate_physical_range(
                 size_t entry_index =
                     (size_t)link_index / AVZ_NATIVE_BLOCK_MAX_CODE_PAGES;
                 AVZBlockCacheEntry *entry = &cache->entries[entry_index];
-                int overlaps = 0;
-                for (size_t index = 0; index < entry->block.instruction_count; index++) {
+                /* A link in this bucket already proves page membership. */
+                int overlaps = whole_page;
+                for (size_t index = 0; !overlaps && index < entry->block.instruction_count; index++) {
                     uint64_t instruction_address = entry->block.physical_addresses[index];
                     uint64_t instruction_last = instruction_address > UINT64_MAX - 3
                         ? UINT64_MAX
@@ -1745,6 +1589,13 @@ void avz_native_block_cache_invalidate_physical_range(
                         instruction_last >= physical_address;
                 }
                 if (overlaps) {
+                    /* Unindexing removes every link owned by this entry.
+                     * Skip saved-next siblings before their next fields are
+                     * cleared, while preserving unrelated bucket nodes. */
+                    while (next >= 0 && (size_t)next /
+                            AVZ_NATIVE_BLOCK_MAX_CODE_PAGES == entry_index) {
+                        next = cache->page_links[next].next;
+                    }
                     avz_invalidate_entry(cache, entry_index);
                 }
             }
@@ -1767,272 +1618,6 @@ const AVZNativeInstruction *avz_native_decoded_block_instructions(
 ) {
     return block == NULL ? NULL : block->instructions;
 }
-
-AVZAssemblyCacheDiagnostics avz_native_block_cache_diagnostics_snapshot(
-    const AVZNativeBlockCache *cache
-) {
-    AVZAssemblyCacheDiagnostics result = {0};
-#if AVZ_AC_DIAGNOSTICS
-    if (cache) result = cache->assembly_diagnostics;
-    result.compiled = 1;
-#endif
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-    result.program_capacity = AVZ_BLOCK_CACHE_ENTRY_COUNT;
-    result.program_byte_budget = AVZ_ASSEMBLY_CACHE_BYTE_BUDGET;
-    result.protected_byte_budget = AVZ_ASSEMBLY_CACHE_PROTECTED_BUDGET;
-    result.max_retirements_per_admission = AVZ_ASSEMBLY_CACHE_MAX_RETIREMENTS;
-    result.assembly_slot_storage_bytes = AVZ_BLOCK_CACHE_ENTRY_COUNT *
-        sizeof(AVZAssemblyRetention) + sizeof(cache->assembly_heads) +
-        sizeof(cache->assembly_tails) + sizeof(cache->assembly_bytes) +
-        sizeof(cache->assembly_count);
-#endif
-    if (!cache) return result;
-    result.cache_storage_bytes = sizeof(*cache);
-    if (cache->entries) result.cache_storage_bytes +=
-        AVZ_BLOCK_CACHE_ENTRY_COUNT * sizeof(*cache->entries);
-    if (cache->page_links) result.cache_storage_bytes +=
-        AVZ_BLOCK_CACHE_ENTRY_COUNT * AVZ_NATIVE_BLOCK_MAX_CODE_PAGES *
-        sizeof(*cache->page_links);
-    if (cache->page_bucket_heads) result.cache_storage_bytes +=
-        AVZ_BLOCK_PAGE_BUCKET_COUNT * sizeof(*cache->page_bucket_heads);
-    if (cache->code_page_refcounts) result.cache_storage_bytes +=
-        cache->tracked_page_count * sizeof(*cache->code_page_refcounts);
-    if (cache->code_page_generations) result.cache_storage_bytes +=
-        cache->tracked_page_count * sizeof(*cache->code_page_generations);
-    if (cache->trace_code_page_bits) result.cache_storage_bytes +=
-        avz_trace_code_page_byte_count(cache->tracked_page_count);
-    result.cache_owned_programs = 0;
-    result.cache_owned_program_bytes = 0;
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-    result.cache_owned_programs = cache->assembly_count;
-    result.cache_owned_program_bytes = cache->assembly_bytes[0] + cache->assembly_bytes[1];
-    result.protected_program_bytes = cache->assembly_bytes[1];
-#endif
-    return result;
-}
-
-int avz_native_block_cache_diagnostics_begin(AVZNativeBlockCache *cache,
-    uint32_t flags
-) {
-#if AVZ_AC_DIAGNOSTICS
-    if (!cache || (flags & ~(AVZ_CACHE_DIAGNOSTICS_COUNTS |
-                            AVZ_CACHE_DIAGNOSTICS_PREPARATION_TIME))) return 0;
-    memset(&cache->assembly_diagnostics, 0, sizeof(cache->assembly_diagnostics));
-    for (size_t i = 0; i < AVZ_BLOCK_CACHE_ENTRY_COUNT; i++)
-        cache->entries[i].assembly.hits = 0;
-    cache->assembly_diagnostics = avz_native_block_cache_diagnostics_snapshot(cache);
-    AVZAssemblyCacheDiagnostics *d = &cache->assembly_diagnostics;
-    d->enabled = flags != 0;
-    d->timing_enabled = (flags & AVZ_CACHE_DIAGNOSTICS_PREPARATION_TIME) != 0;
-    d->peak_cache_owned_programs = d->cache_owned_programs;
-    d->peak_cache_owned_program_bytes = d->cache_owned_program_bytes;
-    d->peak_preparation_live_bytes = d->cache_owned_program_bytes;
-    return 1;
-#else
-    (void)cache;
-    (void)flags;
-    return 0;
-#endif
-}
-
-#if AVZ_AC_DIAGNOSTICS
-static int avz_assembly_diagnostic_clock(uint64_t *ns) {
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
-    *ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
-    return 1;
-}
-#endif
-
-#if AVZ_ASSEMBLY_EXECUTOR_ENABLE
-const AGProgram *avz_assembly_cache_program(AVZNativeBlockCache *cache,
-    const AVZNativeDecodedBlock *block, int allow_memory) {
-    AVZBlockCacheEntry *entry = (AVZBlockCacheEntry *)avz_entry_for_block(cache, block);
-    AVZ_AC_COUNT(cache, requests);
-    if (!entry || !entry->valid || !entry->serial || !block->instruction_count) {
-        AVZ_AC_COUNT(cache, invalid_requests);
-        return NULL;
-    }
-    if (!avz_entry_code_is_current(cache, entry)) {
-        AVZ_AC_COUNT(cache, stale_requests);
-        avz_assembly_forget_entry(cache, entry);
-        return NULL;
-    }
-    if (entry->assembly_capability == 3 ||
-        (entry->assembly_capability == 2 && !allow_memory)) {
-        AVZ_AC_COUNT(cache, negative_hits);
-#if AVZ_AC_DIAGNOSTICS
-        if (entry->assembly_capability == 2) AVZ_AC_COUNT(cache, negative_memory_hits);
-        else if (entry->assembly_rejection == 1) AVZ_AC_COUNT(cache, negative_semantic_hits);
-        else if (entry->assembly_rejection == 2) AVZ_AC_COUNT(cache, negative_unsupported_hits);
-        else if (entry->assembly_rejection == 3) AVZ_AC_COUNT(cache, negative_null_hits);
-#endif
-        return NULL;
-    }
-    if (!entry->assembly_capability) {
-        AVZ_AC_COUNT(cache, eligibility_scans);
-        /* Preserve existing bulk/string/PLT accelerators and opportunities to
-         * compose their mapped traces. Subset coverage is not a speed proof. */
-        for (size_t i = 0; i < block->instruction_count; i++) {
-            if (block->semantic_candidates[i] || block->trace_semantic_candidates[i]) {
-                entry->assembly_capability = 3;
-                AVZ_AC_COUNT(cache, semantic_rejections);
-#if AVZ_AC_DIAGNOSTICS
-                entry->assembly_rejection = 1;
-#endif
-                return NULL;
-            }
-        }
-    }
-    if (entry->assembly.program) {
-        AVZ_AC_COUNT(cache, program_hits);
-#if AVZ_AC_DIAGNOSTICS
-        if (cache->assembly_diagnostics.enabled)
-            entry->assembly.hits++;
-#endif
-        avz_assembly_record_reuse(cache, entry);
-        return entry->assembly.program;
-    }
-    AVZ_AC_COUNT(cache, program_misses);
-#if AVZ_AC_DIAGNOSTICS
-    if (entry->assembly_was_admitted) AVZ_AC_COUNT(cache, positive_repreparations);
-#endif
-    uint32_t words[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
-    for (size_t i = 0; i < block->instruction_count; i++) words[i] = block->instructions[i].raw;
-    AVZ_AC_COUNT(cache, preparation_attempts);
-#if AVZ_AC_DIAGNOSTICS
-    AVZAssemblyCacheDiagnostics *d = &cache->assembly_diagnostics;
-    uint64_t started = 0, finished = 0;
-    int timed = d->timing_enabled;
-    int clock_started = timed && avz_assembly_diagnostic_clock(&started);
-#endif
-    AGProgram *program = ag_create(words, block->instruction_count, block->key.pc);
-    unsigned capability = ag_program_capabilities(program);
-#if AVZ_AC_DIAGNOSTICS
-    if (timed) {
-        int clock_finished = avz_assembly_diagnostic_clock(&finished);
-        if (clock_started && clock_finished && finished >= started) {
-            uint64_t elapsed = finished - started;
-            d->preparation_timed_samples++;
-            d->preparation_ns += elapsed;
-            if (elapsed > d->preparation_max_ns) d->preparation_max_ns = elapsed;
-        } else d->preparation_clock_failures++;
-    }
-    if (d->enabled) {
-        if (program) {
-            d->program_allocations++;
-            uint64_t bytes = ag_program_bytes(program);
-            d->allocated_program_bytes += bytes;
-            if (d->cache_owned_program_bytes + bytes > d->peak_preparation_live_bytes)
-                d->peak_preparation_live_bytes = d->cache_owned_program_bytes + bytes;
-        } else d->preparation_null_results++;
-    }
-    if (!capability) entry->assembly_rejection = program ? 2 : 3;
-#endif
-    entry->assembly_capability = capability ? capability : 3;
-    if (!capability || (capability == 2 && !allow_memory)) {
-        if (program && !capability) AVZ_AC_COUNT(cache, unsupported_preparations);
-        if (capability == 2) AVZ_AC_COUNT(cache, memory_denied_preparations);
-        if (program) AVZ_AC_COUNT(cache, transient_releases);
-        ag_destroy(program);
-        return NULL;
-    }
-    size_t bytes = ag_program_bytes(program);
-    if (!avz_assembly_make_room(cache, bytes)) {
-        AVZ_AC_COUNT(cache, budget_rejections);
-        AVZ_AC_COUNT(cache, transient_releases);
-        ag_destroy(program);
-        return NULL;
-    }
-    entry->assembly.program = program;
-    entry->assembly.bytes = bytes;
-    avz_assembly_append(cache, entry, 0);
-    cache->assembly_count++;
-    AVZ_AC_COUNT(cache, admissions);
-#if AVZ_AC_DIAGNOSTICS
-    entry->assembly_was_admitted = 1;
-    if (d->enabled) {
-        d->cache_owned_programs++;
-        d->cache_owned_program_bytes += ag_program_bytes(program);
-        if (d->cache_owned_programs > d->peak_cache_owned_programs)
-            d->peak_cache_owned_programs = d->cache_owned_programs;
-        if (d->cache_owned_program_bytes > d->peak_cache_owned_program_bytes)
-            d->peak_cache_owned_program_bytes = d->cache_owned_program_bytes;
-    }
-#endif
-    return program;
-}
-#endif
-
-#if AVZ_THREADED_PROTOTYPE_ENABLE
-const AVZThreadedPrototype *avz_native_block_cache_threaded_program(
-    AVZNativeBlockCache *cache, const AVZNativeDecodedBlock *block
-) {
-    return avz_native_block_cache_threaded_program_with_memory(cache, block, 0);
-}
-
-const AVZThreadedPrototype *avz_native_block_cache_threaded_program_with_memory(
-    AVZNativeBlockCache *cache, const AVZNativeDecodedBlock *block, uint8_t allow_memory
-) {
-    AVZBlockCacheEntry *entry = (AVZBlockCacheEntry *)avz_entry_for_block(cache, block);
-    if (entry == NULL || !entry->valid || entry->serial == 0 ||
-        block->instruction_count < 2) {
-        return NULL;
-    }
-    if (!avz_entry_code_is_current(cache, entry)) {
-        avz_threaded_forget_entry(cache, entry);
-        return NULL;
-    }
-    if (entry->threaded_eligibility == 2 || entry->threaded_eligibility == 3 ||
-        (entry->threaded_eligibility == 4 && !allow_memory)) {
-        AVZ_TC_COUNT(cache, negative_hits);
-        return NULL;
-    }
-    if (entry->threaded_slot != 0) {
-        size_t slot = entry->threaded_slot - 1u;
-        AVZ_TC_COUNT(cache, hits);
-        return cache->threaded_programs[slot].program;
-    }
-    if (entry->threaded_eligibility == 0) {
-        AVZ_TC_COUNT(cache, eligibility_scans);
-        int needs_memory = 0;
-        for (size_t i = 0; i < block->instruction_count; i++) {
-            if (!avz_tp_supports_instruction(&block->instructions[i])) {
-                if (!avz_tp_supports_instruction_with_memory(&block->instructions[i])) {
-                    entry->threaded_eligibility = 2;
-                    return NULL;
-                }
-                needs_memory = 1;
-            }
-        }
-        entry->threaded_eligibility = needs_memory ? 4 : 1;
-        if (needs_memory && !allow_memory) return NULL;
-    }
-    size_t slot = cache->threaded_lru;
-    if (cache->threaded_programs[slot].program != NULL) {
-        AVZ_TC_COUNT(cache, collisions);
-        avz_threaded_release_slot(cache, slot);
-    }
-    uint32_t words[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS];
-    for (size_t i = 0; i < block->instruction_count; i++) {
-        words[i] = block->instructions[i].raw;
-    }
-    /* At most 256 cache-owned programs. Retired running snapshots live only
-     * until their active calls return and cannot be selected again. */
-    cache->threaded_programs[slot].program = avz_tp_create(
-        words, block->instruction_count, block->key.pc);
-    if (cache->threaded_programs[slot].program == NULL) {
-        entry->threaded_eligibility = 3;
-        AVZ_TC_COUNT(cache, allocation_failures);
-        return NULL;
-    }
-    AVZ_TC_COUNT(cache, creations);
-    cache->threaded_programs[slot].owner = entry;
-    avz_threaded_touch_slot(cache, slot);
-    entry->threaded_slot = (uint16_t)(slot + 1u);
-    return cache->threaded_programs[slot].program;
-}
-#endif
 
 const uint8_t *avz_native_decoded_block_semantic_candidates(
     const AVZNativeDecodedBlock *block
@@ -2184,13 +1769,14 @@ static const AVZNativeDecodedBlock *avz_find_successor(
     AVZBlockSuccessor *best = NULL;
     for (size_t index = 0; index < 2; index++) {
         AVZBlockSuccessor *candidate = &mutable_source->successors[index];
-        if (!avz_successor_is_current(cache, candidate)) {
+        if (candidate->target == NULL) {
             continue;
         }
         int matches = match_pc
             ? avz_block_keys_equal(&candidate->target->key, target_key)
             : avz_block_contexts_equal(&candidate->target->key, target_key);
-        if (matches && (best == NULL || candidate->last_used > best->last_used)) {
+        if (matches && (best == NULL || candidate->last_used > best->last_used) &&
+            avz_successor_is_current(cache, candidate)) {
             best = candidate;
         }
     }
@@ -2334,7 +1920,7 @@ uint64_t avz_native_block_cache_shared_code_mutation_epoch(
 ) {
     return cache == NULL
         ? 0
-        : avz_guest_memory_code_mutation_epoch(cache->guest_memory);
+        : avz_guest_memory_load_code_epoch(cache->guest_memory);
 }
 
 const uint64_t *avz_native_block_cache_shared_code_mutation_epoch_token(
@@ -2357,361 +1943,76 @@ uint64_t avz_native_block_cache_reset_epoch(
     return cache == NULL ? 0 : cache->reset_epoch;
 }
 
-#if AVZ_CACHE_SERVICE_CHAIN
-static AVZNativeBlockKey avz_assembly_chain_memory_key(
-    const AVZNativeMemoryFastPath *memory, uint64_t pc) {
-    const AVZNativeStage1TranslationState *s = &memory->translation_state;
-    return (AVZNativeBlockKey){.pc = pc, .sctlr_el1 = s->sctlr_el1,
-        .tcr_el1 = s->tcr_el1, .ttbr0_el1 = s->ttbr0_el1,
-        .ttbr1_el1 = s->ttbr1_el1, .current_el = s->current_el};
+void avz_native_block_cache_set_prepared_handlers(AVZNativeBlockCache *cache, int enabled) {
+    if (cache != NULL && cache->prepared_handlers_enabled != (enabled != 0)) {
+        avz_native_block_cache_clear(cache);
+        cache->prepared_handlers_enabled = enabled != 0;
+    }
 }
 
-static int avz_assembly_chain_proof_current(const AGGuards *p) {
-    if (!p->local || *p->local != p->expected[0]) return 0;
-    for (size_t i = 0; i < 3; i++)
-        if (p->shared[i] && atomic_load_explicit(p->shared[i],
-                memory_order_acquire) != p->expected[i + 1]) return 0;
+int avz_native_block_cache_prepared_handlers_enabled(const AVZNativeBlockCache *cache) {
+    return cache != NULL && cache->prepared_handlers_enabled;
+}
+
+const AVZNativeCompactOp *avz_native_decoded_block_compact_ops(
+    AVZNativeBlockCache *cache,const AVZNativeDecodedBlock *source
+) {
+    if(!cache||!source||!source->instruction_count)return NULL;
+    AVZNativeDecodedBlock *block=(AVZNativeDecodedBlock*)source;
+    if(block->compact_ops)return block->compact_ops;
+    AVZNativeCompactOp *ops=malloc((block->instruction_count+1)*sizeof(*ops));
+    if(!ops)return NULL;
+    int semantic=0;
+    for(size_t i=0;i<block->instruction_count;i++){
+        ops[i]=compact_prepare(&block->instructions[i]);
+        semantic|=block->semantic_candidates[i]||block->trace_semantic_candidates[i];
+    }
+    ops[block->instruction_count]=(AVZNativeCompactOp){.opcode=C_END};
+    if(semantic)ops[0].opcode|=128;
+    block->compact_ops=ops;cache->compact_stream_count++;
+    return ops;
+}
+
+int avz_native_block_cache_enable_exact_payloads(AVZNativeBlockCache *cache) {
+    if (!cache || cache->next_serial != 0 || cache->decoded_payload_count != 0)
+        return 0;
+    cache->exact_payloads_enabled = 1;
     return 1;
 }
 
-static int avz_assembly_chain_binding_matches(const AVZNativeBlockCache *cache) {
-    const AVZAssemblyChainOwner *o = &cache->service_chain;
-    const AVZNativeMemoryFastPath *m = o->memory;
-    if (!m || cache->reset_epoch != o->reset_epoch ||
-        cache->translation_epoch != o->translation_epoch ||
-        cache->guest_memory != o->guest_memory || cache->ram != o->ram ||
-        cache->ram_base != o->ram_base || cache->ram_size != o->ram_size ||
-        m->block_cache != cache || m->guest_memory != o->guest_memory ||
-        m->ram != o->ram || m->ram_base != o->ram_base || m->ram_size != o->ram_size ||
-        m->native_translation_enabled != o->native_translation_enabled ||
-        m->translation_generation != o->memory_translation_generation ||
-        m->tlbi_epoch != o->memory_tlbi_epoch ||
-        m->observed_shared_translation_epoch != o->proof.expected[2]) return 0;
-    AVZNativeBlockKey current = avz_assembly_chain_memory_key(m, o->key.pc);
-    return avz_block_keys_equal(&current, &o->memory_key);
+int avz_native_block_cache_take_storage_failure(AVZNativeBlockCache *cache) {
+    if (!cache) return 0;
+    int failed = cache->storage_failure;
+    cache->storage_failure = 0;
+    return failed;
 }
 
-static int avz_assembly_chain_binding_current(const AVZNativeBlockCache *cache) {
-    return avz_assembly_chain_binding_matches(cache) &&
-        avz_assembly_chain_proof_current(&cache->service_chain.proof);
+size_t avz_native_block_cache_compact_stream_count(const AVZNativeBlockCache *cache) {
+    return cache ? cache->compact_stream_count : 0;
 }
 
-/* Deliberately does not call avz_entry_code_is_current: mapping validation can
- * call into the owner, and active validation must neither mutate nor retire. */
-static int avz_assembly_chain_entry_eligible(const AVZNativeBlockCache *cache,
-    const AVZBlockCacheEntry *e, const AVZNativeBlockKey *context) {
-    if (!e || !e->valid || !e->serial) return 0;
-    const AVZNativeDecodedBlock *b = &e->block;
-    if (!b->instruction_count || b->instruction_count > 16 || b->code_page_count != 1 ||
-        b->chain_barrier || b->requires_host_checkpoint || (b->key.pc & 3) ||
-        b->instruction_count > (UINT64_MAX - b->key.pc) / 4 ||
-        (b->key.pc >> 12) != ((b->key.pc + (b->instruction_count - 1u) * 4) >> 12) ||
-        e->validated_translation_epoch != cache->translation_epoch) return 0;
-    AVZNativeBlockKey canonical = *context;
-    canonical.pc = b->key.pc;
-    canonical = avz_canonical_block_key(&canonical);
-    if (!avz_block_keys_equal(&b->key, &canonical)) return 0;
-    uint64_t page = b->physical_code_pages[0];
-    if (page < cache->tracked_first_page || !cache->code_page_refcounts ||
-        !cache->code_page_generations || !cache->guest_memory) return 0;
-    uint64_t index = (page - cache->tracked_first_page) >> 12;
-    if (index >= cache->tracked_page_count || !cache->code_page_refcounts[index] ||
-        b->code_page_generation_tokens[0] != &cache->code_page_generations[index] ||
-        !avz_block_code_pages_are_current(b) ||
-        !avz_block_shared_code_pages_are_current(cache, b)) return 0;
-    size_t entry_index = (size_t)(e - cache->entries);
-    const AVZBlockPageLink *link = &cache->page_links[
-        entry_index * AVZ_NATIVE_BLOCK_MAX_CODE_PAGES];
-    const uint64_t *shared = avz_guest_memory_page_write_generation_token(
-        cache->guest_memory, page, cache->ram_base);
-    const uint8_t *host = avz_direct_physical_pointer(cache, page, 4096);
-    if (!link->linked || link->page != page || !shared || !host ||
-        b->shared_code_page_generation_tokens[0] != shared ||
-        b->host_code_pages[0] != host) return 0;
-    for (size_t i = 0; i < b->instruction_count; i++) {
-        if (b->semantic_candidates[i] || b->trace_semantic_candidates[i] ||
-            (b->physical_addresses[i] & ~UINT64_C(0xfff)) != page) return 0;
-        switch (b->instructions[i].kind) {
-        case AVZ_NATIVE_OP_SYSTEM_REGISTER_READ:
-        case AVZ_NATIVE_OP_SYSTEM_REGISTER_WRITE:
-        case AVZ_NATIVE_OP_SYSTEM_INSTRUCTION:
-        case AVZ_NATIVE_OP_EXCEPTION_RETURN:
-        case AVZ_NATIVE_OP_SYNCHRONOUS_EXCEPTION:
-        case AVZ_NATIVE_OP_PSTATE_IMMEDIATE:
-        case AVZ_NATIVE_OP_WAIT:
-        case AVZ_NATIVE_OP_HALT:
-        case AVZ_NATIVE_OP_BARRIER:
-            return 0;
-        default: break;
-        }
-    }
+/* Source-slot owned private storage. The caller must validate the stable slot
+ * serial/reset BEFORE dereferencing an old returned pointer. Ownership never
+ * attaches to temporary decoded blocks or the default callback-mutable cache. */
+void *avz_native_decoded_block_owned_stream(
+    const AVZNativeBlockCache *cache, const AVZNativeDecodedBlock *block
+) {
+    if (!cache || !cache->exact_payloads_enabled) return NULL;
+    const AVZBlockCacheEntry *entry = avz_entry_for_block(cache, block);
+    return entry && entry->valid ? entry->block.owned_stream : NULL;
+}
+
+int avz_native_decoded_block_install_owned_stream(
+    AVZNativeBlockCache *cache, const AVZNativeDecodedBlock *block,
+    void *payload, void (*destroy)(void *)
+) {
+    if (!cache || !cache->exact_payloads_enabled || !payload || !destroy) return 0;
+    AVZBlockCacheEntry *entry = (AVZBlockCacheEntry *)avz_entry_for_block(cache, block);
+    if (!entry || !entry->valid || !entry->serial || entry->block.owned_stream)
+        return 0;
+    entry->block.owned_stream = payload;
+    entry->block.destroy_owned_stream = destroy;
     return 1;
 }
 
-static int avz_assembly_chain_member_current(const AVZNativeBlockCache *cache,
-    const AVZAssemblyChainMember *m, int check_generations) {
-    const AVZAssemblyChainOwner *o = &cache->service_chain;
-    const AVZNativeDecodedBlock *b = &m->entry->block;
-    size_t index = (size_t)(m->entry - cache->entries);
-    const AVZBlockPageLink *link = &cache->page_links[index * AVZ_NATIVE_BLOCK_MAX_CODE_PAGES];
-    /* Opcodes, semantic arrays and physical mappings are immutable for this
-     * resident serial. Hooks retire before any entry/enrollment recycling;
-     * only live identity, enrollment and captured proofs need per-visit work. */
-    return m->entry->valid && m->entry->serial == m->serial && b->key.pc == m->base &&
-        m->entry->validated_translation_epoch == o->translation_epoch &&
-        link->linked && link->page == m->physical_page && b->code_page_count == 1 &&
-        b->instruction_count == m->count && b->physical_code_pages[0] == m->physical_page &&
-        b->code_page_generation_tokens[0] == m->local_generation &&
-        b->code_page_generations[0] == m->expected_local_generation &&
-        (const void *)b->shared_code_page_generation_tokens[0] == m->shared_generation &&
-        b->shared_code_page_generations[0] == m->expected_shared_generation &&
-        (!check_generations || (*m->local_generation == m->expected_local_generation &&
-        atomic_load_explicit(m->shared_generation, memory_order_acquire) ==
-            m->expected_shared_generation));
-}
-
-static int avz_assembly_chain_all_current(const AVZNativeBlockCache *cache, int admission) {
-    const AVZAssemblyChainOwner *o = &cache->service_chain;
-    if (!avz_assembly_chain_binding_current(cache)) return 0;
-    for (size_t i = 0; i < o->count; i++) {
-        const AVZAssemblyChainMember *m = &o->members[i];
-        if (!avz_assembly_chain_member_current(cache, m, 1))
-            return 0;
-        if (admission && !avz_assembly_chain_entry_eligible(cache, m->entry, &o->key)) return 0;
-    }
-    return avz_assembly_chain_proof_current(&o->proof);
-}
-
-static int avz_assembly_chain_validate_graph(void *owner) {
-    const AVZNativeBlockCache *cache = owner;
-    const AVZAssemblyChainOwner *o = &cache->service_chain;
-    /* The service runtime checks every captured serial/page generation and
-     * global guard before AND after this callback. Avoid a third value load,
-     * but keep all binding, identity and enrollment metadata checks live. */
-    if (!avz_assembly_chain_binding_matches(cache)) return 0;
-    for (size_t i = 0; i < o->count; i++)
-        if (!avz_assembly_chain_member_current(cache, &o->members[i], 0)) return 0;
-    return 1;
-}
-
-AGServiceChain *avz_assembly_cache_service_chain(AVZNativeBlockCache *cache,
-    const AVZNativeDecodedBlock *root, const AVZNativeBlockKey *key,
-    AVZNativeMemoryFastPath *memory, const AGGuards *proof) {
-    if (!cache || !root || !key || !memory || !proof ||
-        cache->service_chain.active) return NULL;
-    if (!cache->guest_memory || !cache->ram || memory->block_cache != cache ||
-        memory->guest_memory != cache->guest_memory || memory->ram != cache->ram ||
-        memory->ram_base != cache->ram_base || memory->ram_size != cache->ram_size ||
-        proof->local != &cache->code_mutation_epoch ||
-        proof->shared[0] != &cache->guest_memory->code_mutation_epoch ||
-        proof->shared[1] != &cache->guest_memory->translation_epoch ||
-        memory->observed_shared_translation_epoch != proof->expected[2] ||
-        !avz_assembly_chain_proof_current(proof)) {
-        avz_assembly_chain_retire(cache);
-        return NULL;
-    }
-    AVZNativeBlockKey canonical = avz_canonical_block_key(key);
-    AVZNativeBlockKey memory_key = avz_assembly_chain_memory_key(memory, key->pc);
-    AVZNativeBlockKey canonical_memory = avz_canonical_block_key(&memory_key);
-    if (memory->native_translation_enabled &&
-        !avz_block_contexts_equal(&canonical, &canonical_memory)) return NULL;
-    const AVZBlockCacheEntry *first = avz_entry_for_block(cache, root);
-    if (!avz_assembly_chain_entry_eligible(cache, first, &canonical) ||
-        key->pc < root->key.pc || (key->pc & 3) ||
-        key->pc - root->key.pc >= root->instruction_count * 4u) return NULL;
-
-    AVZAssemblyChainOwner *o = &cache->service_chain;
-    if (o->chain) {
-        int same = o->memory == memory && avz_block_contexts_equal(&o->key, &canonical) &&
-            o->proof.local == proof->local && o->proof.expected[0] == proof->expected[0];
-        for (size_t i = 0; i < 3; i++)
-            same &= o->proof.shared[i] == proof->shared[i] &&
-                o->proof.expected[i + 1] == proof->expected[i + 1];
-        if (avz_assembly_chain_all_current(cache, 1)) {
-            if (same) {
-                for (size_t i = 0; i < o->count; i++) {
-                    if (o->members[i].entry == first && o->members[i].serial == first->serial) {
-                        cache->service_chain_diagnostics.reuses++;
-                        return o->chain;
-                    }
-                }
-            }
-            cache->service_chain_diagnostics.retained_graph_misses++;
-            return NULL;
-        }
-        avz_assembly_chain_retire(cache);
-    }
-    /* Only assembly-selected roots with retained positive programs earn a graph.
-     * Successor metadata demonstrates actual prior execution, not prediction. */
-    if (!first->assembly.program || !first->assembly_capability ||
-        first->assembly_capability == 3) return NULL;
-    const AVZBlockCacheEntry *entries[AG_SERVICE_MAX_MEMBERS] = {first};
-    size_t count = 1;
-    int self_edge = 0;
-    for (size_t i = 0; i < count && count < AG_SERVICE_MAX_MEMBERS; i++) {
-        for (size_t j = 0; j < 2 && count < AG_SERVICE_MAX_MEMBERS; j++) {
-            const AVZBlockSuccessor *s = &entries[i]->block.successors[j];
-            const AVZBlockCacheEntry *e = avz_entry_for_block(cache, s->target);
-            if (!e || !s->target_serial || s->target_serial_token != &e->serial ||
-                s->target_serial != e->serial ||
-                !e->assembly.program || !e->assembly_capability || e->assembly_capability == 3 ||
-                !avz_assembly_chain_entry_eligible(cache, e, &canonical)) continue;
-            if (e == first && entries[i] == first) self_edge = 1;
-            uint64_t start = e->block.key.pc;
-            uint64_t end = start + e->block.instruction_count * 4u;
-            int overlaps = 0;
-            for (size_t k = 0; k < count; k++) {
-                const AVZNativeDecodedBlock *b = &entries[k]->block;
-                overlaps |= start < b->key.pc + b->instruction_count * 4u && b->key.pc < end;
-            }
-            if (!overlaps) entries[count++] = e;
-        }
-    }
-    if (count < 2 && !self_edge) return NULL;
-    for (size_t i = 1; i < count; i++) {
-        const AVZBlockCacheEntry *e = entries[i];
-        size_t j = i;
-        while (j && entries[j - 1]->block.key.pc > e->block.key.pc) {
-            entries[j] = entries[j - 1]; j--;
-        }
-        entries[j] = e;
-    }
-    *o = (AVZAssemblyChainOwner){.memory = memory, .guest_memory = cache->guest_memory,
-        .ram = cache->ram, .ram_base = cache->ram_base, .ram_size = cache->ram_size,
-        .reset_epoch = cache->reset_epoch, .translation_epoch = cache->translation_epoch,
-        .memory_translation_generation = memory->translation_generation,
-        .memory_tlbi_epoch = memory->tlbi_epoch, .key = canonical, .memory_key = memory_key,
-        .proof = *proof, .count = count,
-        .native_translation_enabled = memory->native_translation_enabled};
-    uint32_t words[AG_SERVICE_MAX_MEMBERS][16];
-    AGServiceBlock blocks[AG_SERVICE_MAX_MEMBERS];
-    for (size_t i = 0; i < count; i++) {
-        const AVZBlockCacheEntry *e = entries[i];
-        const AVZNativeDecodedBlock *b = &e->block;
-        /* Shared tokens originate in atomic guest-memory storage; local tokens
-         * remain ordinary uint64_t and are never cast to atomic storage. */
-        const _Atomic uint64_t *shared = (const _Atomic uint64_t *)
-            b->shared_code_page_generation_tokens[0];
-        o->members[i] = (AVZAssemblyChainMember){.entry = e, .serial = e->serial,
-            .base = b->key.pc, .count = b->instruction_count,
-            .physical_page = b->physical_code_pages[0],
-            .local_generation = b->code_page_generation_tokens[0],
-            .shared_generation = shared,
-            .expected_local_generation = b->code_page_generations[0],
-            .expected_shared_generation = b->shared_code_page_generations[0]};
-        for (size_t j = 0; j < b->instruction_count; j++) words[i][j] = b->instructions[j].raw;
-        blocks[i] = (AGServiceBlock){.words = words[i], .count = b->instruction_count,
-            .base = b->key.pc, .serial = &e->serial, .expected_serial = e->serial,
-            .local_generation = b->code_page_generation_tokens[0],
-            .expected_local_generation = b->code_page_generations[0],
-            .shared_generation = shared,
-            .expected_shared_generation = b->shared_code_page_generations[0]};
-        o->instructions += b->instruction_count;
-    }
-    o->chain = ag_service_chain_create_graph(blocks, count, proof, memory,
-        avz_assembly_chain_validate_graph, cache);
-    if (!o->chain) {
-        cache->service_chain_diagnostics.failed_builds++;
-        memset(o, 0, sizeof(*o)); return NULL;
-    }
-    o->bytes = sizeof(*o) + ag_service_chain_bytes(o->chain);
-    if (o->instructions > 128 || o->bytes > 32768 || !avz_assembly_chain_all_current(cache, 1)) {
-        cache->service_chain_diagnostics.failed_builds++;
-        avz_assembly_chain_retire(cache);
-        return NULL;
-    }
-    cache->service_chain_diagnostics.builds++;
-    if (o->bytes > cache->service_chain_diagnostics.peak_bytes)
-        cache->service_chain_diagnostics.peak_bytes = o->bytes;
-    return o->chain;
-}
-
-static AGServiceResult avz_assembly_cache_service_chain_run_impl(AVZNativeBlockCache *cache,
-    AGServiceChain *chain, AGServiceLimits limits, AVZNativeCPU *cpu,
-    AGServiceCallback service, void *owner, int bounded) {
-    if (!cache || !chain || cache->service_chain.chain != chain || cache->service_chain.active)
-        return (AGServiceResult){.architectural.status = AVZ_TP_STATUS_INVALID_ARGUMENT,
-            .stop = AG_SERVICE_STOP_INVALID};
-    cache->service_chain.active = 1;
-    AGServiceResult result = bounded
-        ? ag_service_chain_run_bounded(chain, limits, cpu, service, owner)
-        : ag_service_chain_run(chain, limits, cpu, service, owner);
-    cache->service_chain.active = 0;
-    if (!cache->service_chain.chain) memset(&cache->service_chain, 0, sizeof(cache->service_chain));
-    else if (!avz_assembly_chain_all_current(cache, 0)) avz_assembly_chain_retire(cache);
-    else {
-        cache->service_chain.bytes = sizeof(cache->service_chain) +
-            ag_service_chain_bytes(cache->service_chain.chain);
-        if (cache->service_chain.bytes > cache->service_chain_diagnostics.peak_bytes)
-            cache->service_chain_diagnostics.peak_bytes = cache->service_chain.bytes;
-    }
-    return result;
-}
-
-AGServiceResult avz_assembly_cache_service_chain_run(AVZNativeBlockCache *cache,
-    AGServiceChain *chain, AGServiceLimits limits, AVZNativeCPU *cpu,
-    AGServiceCallback service, void *owner) {
-    return avz_assembly_cache_service_chain_run_impl(cache, chain, limits, cpu, service, owner, 0);
-}
-AGServiceResult avz_assembly_cache_service_chain_run_bounded(AVZNativeBlockCache *cache,
-    AGServiceChain *chain, AGServiceLimits limits, AVZNativeCPU *cpu,
-    AGServiceCallback service, void *owner) {
-    return avz_assembly_cache_service_chain_run_impl(cache, chain, limits, cpu, service, owner, 1);
-}
-
-int avz_assembly_cache_service_chain_contains(const AVZNativeBlockCache *cache,
-    const AVZNativeDecodedBlock *block, uint64_t serial) {
-    if (!cache || !cache->service_chain.chain || !serial ||
-        !avz_assembly_chain_all_current(cache, 0)) return 0;
-    for (size_t i = 0; i < cache->service_chain.count; i++) {
-        const AVZAssemblyChainMember *m = &cache->service_chain.members[i];
-        if (&m->entry->block == block && m->serial == serial) return 1;
-    }
-    return 0;
-}
-
-AVZAssemblyChainInfo avz_assembly_cache_service_chain_info(const AVZNativeBlockCache *cache) {
-    if (!cache || (!cache->service_chain.chain && !cache->service_chain.active))
-        return (AVZAssemblyChainInfo){0};
-    const AVZAssemblyChainOwner *o = &cache->service_chain;
-    return (AVZAssemblyChainInfo){o->count, o->instructions, o->bytes, o->active};
-}
-AVZAssemblyChainDiagnostics avz_assembly_cache_service_chain_diagnostics(
-    const AVZNativeBlockCache *cache) {
-    if (!cache) return (AVZAssemblyChainDiagnostics){0};
-    AVZAssemblyChainDiagnostics result = cache->service_chain_diagnostics;
-    result.bytes = avz_assembly_cache_service_chain_info(cache).bytes;
-    return result;
-}
-#else
-int avz_assembly_cache_service_chain_contains(const AVZNativeBlockCache *cache,
-    const AVZNativeDecodedBlock *block, uint64_t serial) {
-    (void)cache; (void)block; (void)serial; return 0;
-}
-AGServiceChain *avz_assembly_cache_service_chain(AVZNativeBlockCache *cache,
-    const AVZNativeDecodedBlock *root, const AVZNativeBlockKey *key,
-    AVZNativeMemoryFastPath *memory, const AGGuards *proof) {
-    (void)cache; (void)root; (void)key; (void)memory; (void)proof;
-    return NULL;
-}
-AGServiceResult avz_assembly_cache_service_chain_run(AVZNativeBlockCache *cache,
-    AGServiceChain *chain, AGServiceLimits limits, AVZNativeCPU *cpu,
-    AGServiceCallback service, void *owner) {
-    (void)cache; (void)chain; (void)limits; (void)cpu; (void)service; (void)owner;
-    return (AGServiceResult){.architectural.status = AVZ_TP_STATUS_DISABLED,
-        .stop = AG_SERVICE_STOP_DISABLED};
-}
-void avz_assembly_cache_service_chain_retire(AVZNativeBlockCache *cache) { (void)cache; }
-AGServiceResult avz_assembly_cache_service_chain_run_bounded(AVZNativeBlockCache *cache,
-    AGServiceChain *chain, AGServiceLimits limits, AVZNativeCPU *cpu,
-    AGServiceCallback service, void *owner) {
-    return avz_assembly_cache_service_chain_run(cache, chain, limits, cpu, service, owner);
-}
-AVZAssemblyChainInfo avz_assembly_cache_service_chain_info(const AVZNativeBlockCache *cache) {
-    (void)cache; return (AVZAssemblyChainInfo){0};
-}
-AVZAssemblyChainDiagnostics avz_assembly_cache_service_chain_diagnostics(
-    const AVZNativeBlockCache *cache) {
-    (void)cache; return (AVZAssemblyChainDiagnostics){0};
-}
-#endif
+const uint64_t *avz_native_block_cache_reset_epoch_token(const AVZNativeBlockCache *cache){return cache?&cache->reset_epoch:NULL;}

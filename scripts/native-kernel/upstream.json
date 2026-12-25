@@ -1,0 +1,19 @@
+{
+  "repository": "https://github.com/imxieyi/Kernarium.git",
+  "revision": "93b26e2c51e10bbdc3281841cf634c44306688dd",
+  "runtimeAPIVersion": 43,
+  "runtimeAPIGetter": "kernarium_runtime_get_api_v28",
+  "releaseTag": "1.0b15-release",
+  "kernelBridgeABIVersion": 26,
+  "kernelBridgeABIFingerprint": "0x1d7ce579d497fc37",
+  "linuxBootBase": {
+    "path": ".build/rootfs/starter-20260928-boot-base-r1/uml-boot-base-aarch64.cpio.gz",
+    "size": 1398138,
+    "sha256": "5ee756a9a42f8ad6765d5950234357e9e10089be81205160cd41f3f44da7cf01"
+  },
+  "alpineBootBase": {
+    "path": ".build/rootfs/pinecone-alpine-r1/uml-boot-base-aarch64.cpio.gz",
+    "size": 1706553,
+    "sha256": "d8ca230359e54e6d807fe82d2d3fb1d84ab98460dbf618d27abb4f6e5e39f062"
+  }
+}

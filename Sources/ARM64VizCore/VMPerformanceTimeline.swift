@@ -128,7 +128,6 @@ public final class VMPerformanceTimeline: @unchecked Sendable {
     private var interactions: [VMInteractionSample] = []
     private var guestGraphics: [GuestGraphicsTraceEvent] = []
     private var pendingInteractions: [UInt64: (queued: UInt64, delivered: UInt64)] = [:]
-    private let attributionEnabled: Bool
     private var inputEpoch: UInt64 = 1
     private var inputSequence: UInt64 = 0
     private var inputAttribution: [VMInputAttributionSample] = []
@@ -136,8 +135,7 @@ public final class VMPerformanceTimeline: @unchecked Sendable {
     // Independent of scheduling boost deadlines. Expiry is not success/failure.
     private static let attributionLifetimeNanoseconds: UInt64 = 10_000_000_000
 
-    public func beginInputTrace(_ event: TimestampedTouchEvent, queuedAt: UInt64) -> TouchTraceIdentity? {
-        guard attributionEnabled else { return nil }
+    public func beginInputTrace(_ event: TimestampedTouchEvent, queuedAt: UInt64) -> TouchTraceIdentity {
         lock.lock()
         defer { lock.unlock() }
         expireInputs(at: queuedAt)
@@ -157,7 +155,7 @@ public final class VMPerformanceTimeline: @unchecked Sendable {
 
     public func recordInputDisposition(_ identity: TouchTraceIdentity?, reason: String,
                                        atNanoseconds timestamp: UInt64) {
-        guard attributionEnabled, let identity else { return }
+        guard let identity else { return }
         lock.lock()
         defer { lock.unlock() }
         expireInputs(at: timestamp)
@@ -209,7 +207,6 @@ public final class VMPerformanceTimeline: @unchecked Sendable {
     }
 
     public func recordGuestGraphics(_ event: GuestGraphicsTraceEvent) {
-        guard attributionEnabled else { return }
         lock.lock()
         if guestGraphics.count == Self.maximumTouchSamples { guestGraphics.removeFirst() }
         guestGraphics.append(event)
@@ -228,13 +225,11 @@ public final class VMPerformanceTimeline: @unchecked Sendable {
 
     public init(
         startNanoseconds: UInt64? = nil,
-        attributionEnabled: Bool = false,
         clock: @escaping @Sendable () -> UInt64 = {
             DispatchTime.now().uptimeNanoseconds
         }
     ) {
         self.clock = clock
-        self.attributionEnabled = attributionEnabled
         self.startNanoseconds = startNanoseconds ?? clock()
         milestones[.guestExecutionStarted] = self.startNanoseconds
     }

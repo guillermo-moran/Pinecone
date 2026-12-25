@@ -81,7 +81,7 @@ public extension InterruptController {
 
 public final class SimpleInterruptController: InterruptController {
     private static let initialLineCapacity = 64
-    private let lock = NSRecursiveLock()
+    private let lock = NSLock()
     private var pending: [UInt32] = []
     private var enabled: Set<UInt32> = []
     private var active: [UInt32] = []
@@ -94,28 +94,40 @@ public final class SimpleInterruptController: InterruptController {
     private var targetedEnabled: [Int: Set<UInt32>] = [:]
     private var targetedActive: [Int: [UInt32]] = [:]
     private var sharedTargetMasks: [UInt32: UInt8] = [:]
-    private var wakeHandler: (() -> Void)?
+    private var wakeHandler: ((UInt8) -> Void)?
 
     public init() {}
 
+    /// Notify when a line becomes deliverable. A repeated assertion while
+    /// pending updates diagnostics without waking the same sleeper twice.
     public func setWakeHandler(_ handler: (() -> Void)?) {
+        setTargetedWakeHandler(handler.map { wake in { _ in wake() } })
+    }
+
+    func setTargetedWakeHandler(_ handler: ((UInt8) -> Void)?) {
         withLock { wakeHandler = handler }
     }
 
+    // Publish the new state first. A worker may be checking its interrupt
+    // level while holding its sleep lock, so always call out after unlocking.
+    private func updateAndWake(_ update: () -> UInt8) {
+        lock.lock()
+        let targets = update()
+        let handler = wakeHandler
+        lock.unlock()
+        if targets != 0 { handler?(targets) }
+    }
+
     public func raise(line: UInt32) {
-        let wake = withLock {
+        updateAndWake {
             increment(&raisedCounts, line: line)
-            if active.contains(line) {
-                increment(&activeRaiseDropCounts, line: line)
-            }
-            // GIC interrupt state may be active and pending at the same time.
-            // Preserve a reassertion until EOI instead of losing the event.
-            if !pending.contains(line) {
-                pending.append(line)
-            }
-            return wakeHandler
+            let isActive = active.contains(line)
+            if isActive { increment(&activeRaiseDropCounts, line: line) }
+            guard !pending.contains(line) else { return 0 }
+            // Active and pending may coexist. EOI publishes the next wake.
+            pending.append(line)
+            return !isActive && isEnabledLocked(line: line) ? targetMaskLocked(line: line) : 0
         }
-        wake?()
     }
 
     public func clear(line: UInt32) {
@@ -126,16 +138,21 @@ public final class SimpleInterruptController: InterruptController {
     }
 
     public func setEnabled(line: UInt32, enabled: Bool) {
-        let wake = withLock {
-            if enabled {
-                self.enabled.insert(line)
-            } else {
+        updateAndWake {
+            guard enabled else {
                 self.enabled.remove(line)
+                return 0
             }
-            return enabled && (pending.contains(line) ||
-                targetedPending.values.contains { $0.contains(line) }) ? wakeHandler : nil
+            guard self.enabled.insert(line).inserted, line >= 16 else { return 0 }
+            var targets: UInt8 = pending.contains(line) && !active.contains(line)
+                ? targetMaskLocked(line: line) : 0
+            for (id, queue) in targetedPending where queue.contains(line) &&
+                targetedEnabled[id]?.contains(line) != true &&
+                targetedActive[id]?.contains(line) != true {
+                targets |= Self.targetBit(for: id)
+            }
+            return targets
         }
-        wake?()
     }
 
     public func isEnabled(line: UInt32) -> Bool {
@@ -156,12 +173,7 @@ public final class SimpleInterruptController: InterruptController {
     }
 
     public func complete(line: UInt32) {
-        let wake = withLock {
-            active.removeAll { $0 == line }
-            increment(&completedCounts, line: line)
-            return pending.contains(line) ? wakeHandler : nil
-        }
-        wake?()
+        complete(line: line, targetVCPU: 0)
     }
 
     public func activeLine() -> UInt32? {
@@ -169,38 +181,39 @@ public final class SimpleInterruptController: InterruptController {
     }
 
     public func raise(line: UInt32, targetVCPU: Int) {
-        let wake = withLock {
+        updateAndWake {
             increment(&raisedCounts, line: line)
-            if targetedActive[targetVCPU, default: []].contains(line) {
-                increment(&activeRaiseDropCounts, line: line)
-            }
-            if !targetedPending[targetVCPU, default: []].contains(line) {
-                targetedPending[targetVCPU, default: []].append(line)
-            }
-            return wakeHandler
+            let isActive = targetedActive[targetVCPU]?.contains(line) == true
+            if isActive { increment(&activeRaiseDropCounts, line: line) }
+            guard targetedPending[targetVCPU]?.contains(line) != true else { return 0 }
+            targetedPending[targetVCPU, default: []].append(line)
+            return !isActive && isEnabledLocked(line: line, targetVCPU: targetVCPU)
+                ? Self.targetBit(for: targetVCPU) : 0
         }
-        wake?()
     }
 
     public func clear(line: UInt32, targetVCPU: Int) {
         withLock {
             increment(&clearedCounts, line: line)
-            targetedPending[targetVCPU]?.removeAll { $0 == line }
+            if let index = targetedPending[targetVCPU]?.firstIndex(of: line) {
+                targetedPending[targetVCPU]?.remove(at: index)
+            }
         }
     }
 
     public func setEnabled(line: UInt32, enabled: Bool, targetVCPU: Int) {
-        let wake = withLock { () -> (() -> Void)? in
-            guard line >= 16 else { return nil }
-            if enabled {
-                targetedEnabled[targetVCPU, default: []].insert(line)
-            } else {
-                targetedEnabled[targetVCPU, default: []].remove(line)
+        guard line >= 16 else { return }
+        updateAndWake {
+            guard enabled else {
+                targetedEnabled[targetVCPU]?.remove(line)
+                return 0
             }
-            return enabled && (targetedPending[targetVCPU, default: []].contains(line) ||
-                pending.contains(line)) ? wakeHandler : nil
+            guard targetedEnabled[targetVCPU, default: []].insert(line).inserted,
+                  !self.enabled.contains(line),
+                  targetedPending[targetVCPU]?.contains(line) == true,
+                  targetedActive[targetVCPU]?.contains(line) != true else { return 0 }
+            return Self.targetBit(for: targetVCPU)
         }
-        wake?()
     }
 
     public func isEnabled(line: UInt32, targetVCPU: Int) -> Bool {
@@ -222,40 +235,47 @@ public final class SimpleInterruptController: InterruptController {
     }
 
     public func complete(line: UInt32, targetVCPU: Int) {
-        let wake = withLock {
-            let wasTargeted = targetedActive[targetVCPU]?.contains(line) ?? false
-            targetedActive[targetVCPU]?.removeAll { $0 == line }
-            if wasTargeted {
+        updateAndWake {
+            if let index = targetedActive[targetVCPU]?.firstIndex(of: line) {
+                targetedActive[targetVCPU]?.remove(at: index)
                 increment(&completedCounts, line: line)
-            } else if active.contains(line) {
-                active.removeAll { $0 == line }
-                increment(&completedCounts, line: line)
+                return targetedPending[targetVCPU]?.contains(line) == true &&
+                    isEnabledLocked(line: line, targetVCPU: targetVCPU)
+                    ? Self.targetBit(for: targetVCPU) : 0
             }
-            return pending.contains(line) ||
-                targetedPending[targetVCPU, default: []].contains(line) ? wakeHandler : nil
+            guard let index = active.firstIndex(of: line) else { return 0 }
+            active.remove(at: index)
+            increment(&completedCounts, line: line)
+            return pending.contains(line) && isEnabledLocked(line: line)
+                ? targetMaskLocked(line: line) : 0
         }
-        wake?()
     }
 
     public func activeLine(targetVCPU: Int) -> UInt32? {
         withLock {
             targetedActive[targetVCPU]?.first ?? active.first {
-                (targetMask(line: $0) & Self.targetBit(for: targetVCPU)) != 0
+                (targetMaskLocked(line: $0) & Self.targetBit(for: targetVCPU)) != 0
             }
         }
     }
 
     public func setTargetMask(line: UInt32, mask: UInt8) {
-        let wake = withLock { () -> (() -> Void)? in
-            guard line >= 32 else { return nil }
+        guard line >= 32 else { return }
+        updateAndWake {
+            let old = targetMaskLocked(line: line)
             sharedTargetMasks[line] = mask
-            return pending.contains(line) ? wakeHandler : nil
+            guard pending.contains(line), !active.contains(line),
+                  isEnabledLocked(line: line) else { return 0 }
+            return mask & ~old
         }
-        wake?()
     }
 
     public func targetMask(line: UInt32) -> UInt8 {
-        withLock { line < 32 ? 1 : sharedTargetMasks[line, default: 1] }
+        withLock { targetMaskLocked(line: line) }
+    }
+
+    private func targetMaskLocked(line: UInt32) -> UInt8 {
+        line < 32 ? 1 : sharedTargetMasks[line, default: 1]
     }
 
     public func diagnostics() -> InterruptControllerDiagnostics {
@@ -335,7 +355,7 @@ public final class SimpleInterruptController: InterruptController {
         return pending.first {
             isEnabledLocked(line: $0) &&
                 !active.contains($0) &&
-                (targetMask(line: $0) & targetBit) != 0
+                (targetMaskLocked(line: $0) & targetBit) != 0
         }
     }
 
@@ -643,6 +663,9 @@ public final class VirtualUART: MMIODevice {
     public let range: AddressRange
     public let interruptLine: UInt32?
     public var onByte: ((UInt8) -> Void)?
+    /// Called under the UART lock. A host with queued input may immediately
+    /// refill the FIFO without waiting for a second interrupt or VM slice.
+    public var onReceiveFIFOEmpty: ((VirtualUART) -> Void)?
     private let interruptController: InterruptController?
     private let lock = NSRecursiveLock()
     private var output: [UInt8] = []
@@ -682,7 +705,7 @@ public final class VirtualUART: MMIODevice {
 
     /// Scan only new output plus the overlap needed for a split UTF-8 marker.
     /// The output buffer stays under its lock, avoiding a copy per UART byte.
-    func containsOutput(_ marker: [UInt8], scannedCount: inout Int) -> Bool {
+    public func containsOutput(_ marker: [UInt8], scannedCount: inout Int) -> Bool {
         withLock {
             let previousCount = scannedCount <= output.count ? scannedCount : 0
             let start = max(0, previousCount - max(0, marker.count - 1))
@@ -739,6 +762,7 @@ public final class VirtualUART: MMIODevice {
                 return 0
             }
             let byte = receiveFIFO.removeFirst()
+            if receiveFIFO.isEmpty { onReceiveFIFOEmpty?(self) }
             if receiveFIFO.isEmpty {
                 rawInterruptStatus &= ~Self.receiveInterrupt
                 updateInterruptLine()

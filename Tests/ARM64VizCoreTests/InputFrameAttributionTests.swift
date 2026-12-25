@@ -20,12 +20,13 @@ final class InputFrameAttributionTests: XCTestCase {
         #"{"version":2,"event":"present","epoch":7,"frameID":20,"outputID":9,"sequence":4294967295,"guestUs":4000,"inputSequence":3,"inputUs":1000,"renderUs":2000,"submitUs":3000,"commitUs":3500,"association":"temporalOnly"}"#
     }
 
-    func testTracingIsOptIn() throws {
+    func testAttributionRecordsHostAndGuestEventsByDefault() throws {
         let timeline = VMPerformanceTimeline(startNanoseconds: 0) { 1 }
-        XCTAssertNil(timeline.beginInputTrace(event(), queuedAt: 1))
+        let identity = timeline.beginInputTrace(event(), queuedAt: 1)
         timeline.recordGuestGraphics(try trace(touch))
-        XCTAssertTrue(timeline.snapshot().guestGraphics.isEmpty)
-        XCTAssertTrue(timeline.snapshot().inputAttribution.isEmpty)
+        let snapshot = timeline.snapshot()
+        XCTAssertEqual(snapshot.guestGraphics.count, 1)
+        XCTAssertEqual(snapshot.inputAttribution.map(\.identity), [identity])
     }
 
     func testMalformedOptionalTraceMetadataCannotDropARelease() throws {
@@ -50,8 +51,8 @@ final class InputFrameAttributionTests: XCTestCase {
 
     func testShortSwipeDoesNotBecomeResponseToUnrelatedFrame52SecondsLater() throws {
         let clock = Clock()
-        let timeline = VMPerformanceTimeline(startNanoseconds: 0, attributionEnabled: true) { clock.now }
-        let id = try XCTUnwrap(timeline.beginInputTrace(event(), queuedAt: 1))
+        let timeline = VMPerformanceTimeline(startNanoseconds: 0) { clock.now }
+        let id = timeline.beginInputTrace(event(), queuedAt: 1)
         timeline.recordInputDisposition(id, reason: "injectedUncorrelated", atNanoseconds: 2)
         clock.now = 52_000_000_000
         timeline.recordFramePublished(generation: 1, committedAtNanoseconds: clock.now,
@@ -68,8 +69,8 @@ final class InputFrameAttributionTests: XCTestCase {
     }
 
     func testEvenImmediateUnrelatedFrameCannotCompleteAnInput() throws {
-        let timeline = VMPerformanceTimeline(startNanoseconds: 0, attributionEnabled: true) { 3 }
-        let id = try XCTUnwrap(timeline.beginInputTrace(event(), queuedAt: 1))
+        let timeline = VMPerformanceTimeline(startNanoseconds: 0) { 3 }
+        let id = timeline.beginInputTrace(event(), queuedAt: 1)
         timeline.recordInputDisposition(id, reason: "injectedUncorrelated", atNanoseconds: 2)
         timeline.recordFramePublished(generation: 1, committedAtNanoseconds: 3,
                                       publishedAtNanoseconds: 4, damagedByteCount: 4)
@@ -127,8 +128,8 @@ final class InputFrameAttributionTests: XCTestCase {
 
     func testTerminalDispositionCannotBeRewrittenByLateInjection() throws {
         let clock = Clock()
-        let timeline = VMPerformanceTimeline(startNanoseconds: 0, attributionEnabled: true) { clock.now }
-        let id = try XCTUnwrap(timeline.beginInputTrace(event(), queuedAt: 1))
+        let timeline = VMPerformanceTimeline(startNanoseconds: 0) { clock.now }
+        let id = timeline.beginInputTrace(event(), queuedAt: 1)
         timeline.recordInputDisposition(id, reason: "coalesced", atNanoseconds: 2)
         timeline.recordInputDisposition(id, reason: "injectedUncorrelated", atNanoseconds: 3)
         clock.now = 60_000_000_000
@@ -138,10 +139,10 @@ final class InputFrameAttributionTests: XCTestCase {
 
     func testExpiryAndResetRejectOldEpochAndReusedSequence() throws {
         let clock = Clock()
-        let timeline = VMPerformanceTimeline(startNanoseconds: 0, attributionEnabled: true) { clock.now }
-        let old = try XCTUnwrap(timeline.beginInputTrace(event(), queuedAt: 1))
+        let timeline = VMPerformanceTimeline(startNanoseconds: 0) { clock.now }
+        let old = timeline.beginInputTrace(event(), queuedAt: 1)
         timeline.resetInputTrace()
-        let new = try XCTUnwrap(timeline.beginInputTrace(event(), queuedAt: 2))
+        let new = timeline.beginInputTrace(event(), queuedAt: 2)
         XCTAssertNotEqual(old.epoch, new.epoch)
         XCTAssertEqual(old.sequence, new.sequence)
         timeline.recordInputDisposition(old, reason: "injectedUncorrelated", atNanoseconds: 3)
@@ -151,7 +152,7 @@ final class InputFrameAttributionTests: XCTestCase {
     }
 
     func testInputHistoryBoundAndCumulativeEvictionCounts() {
-        let timeline = VMPerformanceTimeline(startNanoseconds: 0, attributionEnabled: true) { 1000 }
+        let timeline = VMPerformanceTimeline(startNanoseconds: 0) { 1000 }
         for _ in 1...300 { _ = timeline.beginInputTrace(event(), queuedAt: 1) }
         let snapshot = timeline.snapshot()
         XCTAssertEqual(snapshot.inputAttribution.count, 256)
@@ -217,7 +218,7 @@ final class InputFrameAttributionTests: XCTestCase {
     }
 
     func testGuestRawRingBoundAndHistoricalReportCompatibility() throws {
-        let timeline = VMPerformanceTimeline(startNanoseconds: 0, attributionEnabled: true) { 0 }
+        let timeline = VMPerformanceTimeline(startNanoseconds: 0) { 0 }
         for _ in 1...400 { timeline.recordGuestGraphics(try trace(frame)) }
         XCTAssertEqual(timeline.snapshot().guestGraphics.count, 256)
         XCTAssertEqual(timeline.snapshot().guestFrameStages.count, 1)

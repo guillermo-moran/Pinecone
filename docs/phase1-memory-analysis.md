@@ -1,5 +1,7 @@
 # Phase 1: Scalar Memory Analysis
 
+> Historical performance evidence. Backend names, flags, and source paths in this report describe a removed experimental implementation. Current execution uses the full-system C interpreter or the native-kernel Kernarium interpreter.
+
 Status: read-only source investigation, October 28 benchmark baseline. No fixes,
 compilation, tests, new timing, Simulator actions, runtime flag changes, app
 changes, or disk changes were performed. Only this report was written. Parent

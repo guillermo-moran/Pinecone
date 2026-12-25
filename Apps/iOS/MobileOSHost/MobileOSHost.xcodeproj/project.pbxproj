@@ -13,7 +13,10 @@
 		30DC752EA0A0D089D811DB7B /* Image in Resources */ = {isa = PBXBuildFile; fileRef = 942BA3A83D3B012158298AD8 /* Image */; };
 		61CE7EEF7ECF78B80D022196 /* PineconeMetalGraphicsAccelerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FEDED036DC86C38AFD5E249 /* PineconeMetalGraphicsAccelerator.swift */; };
 		63E2DEB16EA00117E6E4A039 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 6031B3F9DB3C409383BB7921 /* Assets.xcassets */; };
+		69D7D490020EBAD078CF1646 /* NativeKernelBackgroundLease.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A5B9CFC59A5E38DD096D5D7 /* NativeKernelBackgroundLease.swift */; };
+		6A296B3B2C8234EE7D41D314 /* PineconeNativeKernel in Frameworks */ = {isa = PBXBuildFile; productRef = CEC52BDA82E1ED9873FA6B7D /* PineconeNativeKernel */; };
 		6DFA7DB73D9BBF201BCA860C /* GuestDisplaySurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6CCF29983394EF8C729111D /* GuestDisplaySurface.swift */; };
+		74FF16C82C11FEF48037F30F /* NativeKernelDisplaySurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = B896180B0DEBFA1419C30FBE /* NativeKernelDisplaySurface.swift */; };
 		895FD4095CE1478FC1758444 /* ARM64VizCore in Frameworks */ = {isa = PBXBuildFile; productRef = AF1D82503BD19E36F56FAEB0 /* ARM64VizCore */; };
 		9CDA5A868711F5D8834C6122 /* initramfs-minimal-ttyinit.cpio in Resources */ = {isa = PBXBuildFile; fileRef = 75E32F58ABBA3AA329470C7A /* initramfs-minimal-ttyinit.cpio */; };
 		C3F7BCCE762994663D9097D0 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E06DFAFCEC27CD260D45334C /* ContentView.swift */; };
@@ -23,12 +26,15 @@
 /* Begin PBXFileReference section */
 		0C274EA8835F23ACEEF5CC8B /* rootfs.ext4.sha256 */ = {isa = PBXFileReference; path = rootfs.ext4.sha256; sourceTree = "<group>"; };
 		335C90A880A12B1504E53825 /* arm64viz */ = {isa = PBXFileReference; lastKnownFileType = folder; name = arm64viz; path = ../../..; sourceTree = SOURCE_ROOT; };
+		48A97774BB8BB496A097E666 /* Pinecone.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Pinecone.entitlements; sourceTree = "<group>"; };
 		49A999D2DC1723A0A54AF0EC /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		6031B3F9DB3C409383BB7921 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		6FEDED036DC86C38AFD5E249 /* PineconeMetalGraphicsAccelerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PineconeMetalGraphicsAccelerator.swift; sourceTree = "<group>"; };
 		75E32F58ABBA3AA329470C7A /* initramfs-minimal-ttyinit.cpio */ = {isa = PBXFileReference; path = "initramfs-minimal-ttyinit.cpio"; sourceTree = "<group>"; };
+		7A5B9CFC59A5E38DD096D5D7 /* NativeKernelBackgroundLease.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeKernelBackgroundLease.swift; sourceTree = "<group>"; };
 		8058E225562743A074060043 /* MobileOSHost.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MobileOSHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		942BA3A83D3B012158298AD8 /* Image */ = {isa = PBXFileReference; path = Image; sourceTree = "<group>"; };
+		B896180B0DEBFA1419C30FBE /* NativeKernelDisplaySurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeKernelDisplaySurface.swift; sourceTree = "<group>"; };
 		C0215C91AA40F568F9DCD279 /* rootfs.ext4 */ = {isa = PBXFileReference; path = rootfs.ext4; sourceTree = "<group>"; };
 		D1FDA047CF469DEA2FDA55D6 /* MobileOSHostModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileOSHostModel.swift; sourceTree = "<group>"; };
 		D6CCF29983394EF8C729111D /* GuestDisplaySurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestDisplaySurface.swift; sourceTree = "<group>"; };
@@ -42,6 +48,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				895FD4095CE1478FC1758444 /* ARM64VizCore in Frameworks */,
+				6A296B3B2C8234EE7D41D314 /* PineconeNativeKernel in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -73,6 +80,9 @@
 				49A999D2DC1723A0A54AF0EC /* Info.plist */,
 				FF42DF3F91CA92DC1D8E54AE /* MobileOSHostApp.swift */,
 				D1FDA047CF469DEA2FDA55D6 /* MobileOSHostModel.swift */,
+				7A5B9CFC59A5E38DD096D5D7 /* NativeKernelBackgroundLease.swift */,
+				B896180B0DEBFA1419C30FBE /* NativeKernelDisplaySurface.swift */,
+				48A97774BB8BB496A097E666 /* Pinecone.entitlements */,
 				6FEDED036DC86C38AFD5E249 /* PineconeMetalGraphicsAccelerator.swift */,
 			);
 			path = Sources;
@@ -110,7 +120,8 @@
 				1010D2B0F303AC4CF650E939 /* Sources */,
 				D4AB2044CB92EBD3E47C07AD /* Resources */,
 				AC7B66FFF86F30E10B175D73 /* Frameworks */,
-				B9F217C64E23F00161AB5F61 /* Embed optional VirGL graphics frameworks */,
+				8F0E31A757E66C91E4FB8F96 /* Embed staged native kernel runtime */,
+				B9F217C64E23F00161AB5F61 /* Embed staged VirGL graphics frameworks */,
 			);
 			buildRules = (
 			);
@@ -119,6 +130,7 @@
 			name = MobileOSHost;
 			packageProductDependencies = (
 				AF1D82503BD19E36F56FAEB0 /* ARM64VizCore */,
+				CEC52BDA82E1ED9873FA6B7D /* PineconeNativeKernel */,
 			);
 			productName = MobileOSHost;
 			productReference = 8058E225562743A074060043 /* MobileOSHost.app */;
@@ -177,7 +189,26 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
-		B9F217C64E23F00161AB5F61 /* Embed optional VirGL graphics frameworks */ = {
+		8F0E31A757E66C91E4FB8F96 /* Embed staged native kernel runtime */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed staged native kernel runtime";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "sh \"$SRCROOT/scripts/embed-native-kernel.sh\"";
+		};
+		B9F217C64E23F00161AB5F61 /* Embed staged VirGL graphics frameworks */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
@@ -188,7 +219,7 @@
 			inputPaths = (
 				"$(SRCROOT)/../../../.build",
 			);
-			name = "Embed optional VirGL graphics frameworks";
+			name = "Embed staged VirGL graphics frameworks";
 			outputFileListPaths = (
 			);
 			outputPaths = (
@@ -209,6 +240,8 @@
 				6DFA7DB73D9BBF201BCA860C /* GuestDisplaySurface.swift in Sources */,
 				2D37BB4EF54DE93C7376E69B /* MobileOSHostApp.swift in Sources */,
 				CE8D5515995E824D0DDF3AC8 /* MobileOSHostModel.swift in Sources */,
+				69D7D490020EBAD078CF1646 /* NativeKernelBackgroundLease.swift in Sources */,
+				74FF16C82C11FEF48037F30F /* NativeKernelDisplaySurface.swift in Sources */,
 				61CE7EEF7ECF78B80D022196 /* PineconeMetalGraphicsAccelerator.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -220,6 +253,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Sources/Pinecone.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
@@ -299,6 +333,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Sources/Pinecone.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
@@ -415,6 +450,10 @@
 		AF1D82503BD19E36F56FAEB0 /* ARM64VizCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = ARM64VizCore;
+		};
+		CEC52BDA82E1ED9873FA6B7D /* PineconeNativeKernel */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = PineconeNativeKernel;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

@@ -1,0 +1,53 @@
+diff --git a/darwin/platform/apple/camera_capture.mm b/darwin/platform/apple/camera_capture.mm
+index b45c35e..f02454e 100644
+--- a/darwin/platform/apple/camera_capture.mm
++++ b/darwin/platform/apple/camera_capture.mm
+@@ -200,10 +200,12 @@ CameraDeviceType deviceTypeOf(AVCaptureDeviceType type)
+     if ([type isEqualToString:AVCaptureDeviceTypeBuiltInDualWideCamera]) return CameraDeviceType::dualWide;
+     if ([type isEqualToString:AVCaptureDeviceTypeBuiltInTripleCamera]) return CameraDeviceType::triple;
+     if ([type isEqualToString:AVCaptureDeviceTypeExternal]) return CameraDeviceType::external;
++#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+     if (@available(iOS 27.1, *)) {
+         if ([type isEqualToString:AVCaptureDeviceTypeBuiltInOuterUltraWideCamera]) return CameraDeviceType::outerUltraWide;
+         if ([type isEqualToString:AVCaptureDeviceTypeBuiltInInnerUltraWideCamera]) return CameraDeviceType::innerUltraWide;
+     }
++#endif
+     return CameraDeviceType::other;
+ }
+ 
+@@ -451,8 +453,10 @@ void logFormatTables(const std::vector<Entry>& entries)
++#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+     if (@available(iOS 27.1, *)) {
+         [types addObjectsFromArray:@[
+             AVCaptureDeviceTypeBuiltInOuterUltraWideCamera, AVCaptureDeviceTypeBuiltInInnerUltraWideCamera
+         ]];
+     }
++#endif
+ #endif
+     AVCaptureDeviceDiscoverySession* session =
+         [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+@@ -492,9 +496,11 @@ void logFormatTables(const std::vector<Entry>& entries)
+         if ([type isEqualToString:AVCaptureDeviceTypeBuiltInWideAngleCamera]) info.lens = CameraLensKind::wide;
+ #if TARGET_OS_IOS
+         bool ultraWide = [type isEqualToString:AVCaptureDeviceTypeBuiltInUltraWideCamera];
++#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+         if (@available(iOS 27.1, *))
+             ultraWide = ultraWide || [type isEqualToString:AVCaptureDeviceTypeBuiltInOuterUltraWideCamera] ||
+                 [type isEqualToString:AVCaptureDeviceTypeBuiltInInnerUltraWideCamera];
++#endif
+         if (ultraWide) info.lens = CameraLensKind::ultraWide;
+         else if ([type isEqualToString:AVCaptureDeviceTypeBuiltInTelephotoCamera]) info.lens = CameraLensKind::telephoto;
+         else if (device.virtualDevice) info.lens = CameraLensKind::zoom;
+@@ -518,8 +524,12 @@ void logFormatTables(const std::vector<Entry>& entries)
+         // Vision Pro: it is unavailable there and raises), the camera keeps the mounting its sensor states, as a Mac's own
+         // do.
+         AVCaptureDeviceRotationCoordinator* rotation = [[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:device previewLayer:nil];
++        // The selector bridge takes the stable legacy orientation numbers.
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+         if (const auto angles = apple::rotationAnglesOf(rotation, {AVCaptureVideoOrientationPortrait, AVCaptureVideoOrientationPortraitUpsideDown,
+                                                                      AVCaptureVideoOrientationLandscapeRight, AVCaptureVideoOrientationLandscapeLeft})) {
++#pragma clang diagnostic pop
+             for (std::size_t index = 0; index < angles->size(); ++index) entry.discovered.coordinatorAngles[index] = angleNumber((*angles)[index]);
+             entry.mounting = presentedMountingOf(info.position, (*angles)[0]);
+             info.sensorOrientation = entry.mounting.stated;

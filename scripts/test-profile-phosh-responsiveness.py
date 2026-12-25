@@ -65,22 +65,22 @@ elif command != ["simctl", "terminate"]:
         return next(json.loads(line)["env"] for line in self.calls.read_text().splitlines()
                     if json.loads(line)["args"][1] == "launch")
 
-    def test_auto_unlock_zero_retired_touch_samples_exits_with_semantic_warning(self):
-        result = self.run_profile(PINECONE_PROFILE_AUTO_UNLOCK="1")
+    def test_readiness_requires_no_synthetic_input(self):
+        result = self.run_profile()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["touchSampleCount"], 0)
-        self.assertIn("does not wait for injection completion or prove unlock", result.stderr)
-        self.assertIn("semantic UI observation is required", result.stderr)
-        self.assertEqual(self.launch_environment()["SIMCTL_CHILD_PINECONE_INTERACTION_TRACE"], "1")
+        self.assertEqual(self.launch_environment()["SIMCTL_CHILD_PINECONE_SIMULATOR_POST_READY_COMMAND"], "")
 
-    def test_trace_off_forwarded_to_host_and_guest_without_policy_changes(self):
-        result = self.run_profile(PINECONE_PROFILE_INTERACTION_TRACE="0")
+    def test_profile_passes_only_workload_inputs(self):
+        result = self.run_profile(PINECONE_VCPU_COUNT="3",
+                                  PINECONE_PROFILE_APPLICATION_COMMAND="pinecone-launch-settings")
         self.assertEqual(result.returncode, 0, result.stderr)
-        env = self.launch_environment()
-        self.assertEqual(env["SIMCTL_CHILD_PINECONE_INTERACTION_TRACE"], "0")
-        self.assertIn("PINECONE_INTERACTION_TRACE=0", env["SIMCTL_CHILD_PINECONE_SIMULATOR_AUTORUN_COMMAND"])
-        self.assertEqual(env["SIMCTL_CHILD_PINECONE_VCPU_COUNT"], "2")
-        self.assertEqual(env["SIMCTL_CHILD_PINECONE_EXPERIMENTAL_PARALLEL_VCPU"], "1")
+        self.assertIn("semantic UI observation is required", result.stderr)
+        self.assertEqual(self.launch_environment(), {
+            "SIMCTL_CHILD_PINECONE_VCPU_COUNT": "3",
+            "SIMCTL_CHILD_PINECONE_SIMULATOR_POST_READY_COMMAND": "pinecone-launch-settings",
+            "SIMCTL_CHILD_PINECONE_SIMULATOR_POST_READY_DELAY_MS": "",
+        })
 
     def test_positive_minimum_fails_before_any_device_command(self):
         for value in ("1", "001", "99999999999999999999999999999999999"):
@@ -90,10 +90,9 @@ elif command != ["simctl", "terminate"]:
                 self.assertIn("causal interaction identity is unavailable", result.stderr)
                 self.assertFalse(self.calls.exists())
 
-    def test_invalid_minimum_and_trace_still_fail_before_any_device_command(self):
+    def test_invalid_minimum_still_fails_before_any_device_command(self):
         for env in ({"PINECONE_PROFILE_MIN_INTERACTIONS": "-1"},
-                    {"PINECONE_PROFILE_MIN_INTERACTIONS": "x"},
-                    {"PINECONE_PROFILE_INTERACTION_TRACE": "2"}):
+                    {"PINECONE_PROFILE_MIN_INTERACTIONS": "x"}):
             with self.subTest(env=env):
                 self.assertEqual(self.run_profile(**env).returncode, 2)
                 self.assertFalse(self.calls.exists())

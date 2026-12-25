@@ -1,0 +1,15 @@
+diff --git a/tools/rootfs/boot-ramdisk/accepted-aarch64.env b/tools/rootfs/boot-ramdisk/accepted-aarch64.env
+index e97e848..0d82279 100644
+--- a/tools/rootfs/boot-ramdisk/accepted-aarch64.env
++++ b/tools/rootfs/boot-ramdisk/accepted-aarch64.env
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ UML_BOOT_BASE_SCHEMA=1
+-UML_BOOT_BASE_RELEASE='starter-20260928-boot-base-r1'
++UML_BOOT_BASE_RELEASE='pinecone-alpine-r1'
+ UML_BOOT_BASE_FILE='uml-boot-base-aarch64.cpio.gz'
+ UML_BOOT_BASE_ARCHITECTURE='aarch64'
+-UML_BOOT_BASE_SIZE=1398138
+-UML_BOOT_BASE_SHA256='5ee756a9a42f8ad6765d5950234357e9e10089be81205160cd41f3f44da7cf01'
++UML_BOOT_BASE_SIZE=1706553
++UML_BOOT_BASE_SHA256='d8ca230359e54e6d807fe82d2d3fb1d84ab98460dbf618d27abb4f6e5e39f062'

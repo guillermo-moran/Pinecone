@@ -95,8 +95,7 @@ separate check, not implied by the native Linux image test.
 
 ## Limits
 
-This is a package utility, not an AppStream storefront or an Android APK
-installer. Repository queries and transactions still execute through the
+The utility manages Alpine packages through `apk`. Repository queries and transactions run through the
 guest CPU interpreter and can be slow. There is no new background update
 service, privilege escalation daemon, CPU fallback, or graphics backend change.
 The image must be rebuilt with a registered APK database; placing the UI alone

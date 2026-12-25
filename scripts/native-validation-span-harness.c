@@ -282,7 +282,11 @@ static void recycling(void) {
     warm(&f);
     AVZNativeBlockKey key = f.key; key.pc = BASE;
     int hit = 0;
-    const AVZNativeSuperblock *trace = avz_native_find_superblock(f.context, f.cache, &key, &hit);
+    const AVZNativeSuperblock *trace = avz_native_find_superblock(
+        f.context, f.cache, &key, &hit,
+        avz_native_block_cache_reset_epoch(f.cache),
+        avz_native_block_cache_code_mutation_epoch(f.cache),
+        avz_native_block_cache_shared_code_mutation_epoch(f.cache));
     CHECK(trace && trace->count >= 2);
     const AVZNativeDecodedBlock *old = trace->blocks[0];
     uint64_t serial = trace->serials[0];

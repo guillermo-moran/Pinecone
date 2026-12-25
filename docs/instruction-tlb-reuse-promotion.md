@@ -5,7 +5,7 @@ Instruction mapping validation and instruction fetch share a fully associative
 including repeated certification of a page held in slot fifteen. The earlier
 Firefox cache audit found mapping certification, rather than demand fetch, in
 about 96% of instruction-translation samples. That audit is attribution from
-an Alpine workload, not a measurement of the current Android guest.
+an Alpine workload.
 
 The accepted candidate promotes a reused nonzero hot slot to slot zero after
 it is encountered again. It swaps complete entries and retains all sixteen
@@ -51,7 +51,7 @@ Native stage-one translation, median nanoseconds per certification:
 Callback-backed translation showed 43.0% and 21.4% less time for slot-fifteen
 reuse and sixteen-page bursts, with the two cyclic patterns within 1%.
 These are isolated translation microbenchmarks on a shared development Mac;
-they do not establish an Android boot-time or whole-emulator speedup.
+whole-emulator performance requires a separate end-to-end test.
 
 ## Validation
 

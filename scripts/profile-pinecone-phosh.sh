@@ -16,24 +16,8 @@ MIN_INTERACTIONS="${PINECONE_PROFILE_MIN_INTERACTIONS:-0}"
   echo 'PINECONE_PROFILE_MIN_INTERACTIONS > 0 is unsupported: host-to-Phoc causal interaction identity is unavailable; use semantic observation acceptance instead' >&2
   exit 2
 }
-INTERACTION_TRACE="${PINECONE_PROFILE_INTERACTION_TRACE:-1}"
-[[ "$INTERACTION_TRACE" == 0 || "$INTERACTION_TRACE" == 1 ]] || {
-  echo 'PINECONE_PROFILE_INTERACTION_TRACE must be 0 or 1' >&2
-  exit 2
-}
-AUTORUN_COMMAND="PINECONE_INTERACTION_TRACE=${INTERACTION_TRACE} start-pinecone-phosh"
-AUTO_UNLOCK="${PINECONE_PROFILE_AUTO_UNLOCK:-0}"
 if [[ -n "${APPLICATION_COMMAND}" ]]; then
-  # Keep the login shell available for the post-readiness launch request. The
-  # session itself is still supervised by pinecone-session-launcher.
-  AUTORUN_COMMAND="PINECONE_INTERACTION_TRACE=${INTERACTION_TRACE} start-pinecone-phosh &"
-  AUTO_UNLOCK="${PINECONE_PROFILE_AUTO_UNLOCK:-1}"
-fi
-if [[ "${PINECONE_PROFILE_PIXMAN_DIAGNOSTICS:-0}" == "1" ]]; then
-  AUTORUN_COMMAND="PINECONE_PIXMAN_DIAGNOSTICS=1 ${AUTORUN_COMMAND}"
-fi
-if [[ "${AUTO_UNLOCK}" == "1" ]]; then
-  echo 'Auto-unlock requests diagnostic input only: profile readiness does not wait for injection completion or prove unlock; semantic UI observation is required' >&2
+  echo 'A scripted launch includes a guest swipe. Readiness alone does not prove unlock. A semantic UI observation is required.' >&2
 fi
 
 CONTAINER="$(xcrun simctl get_app_container "${DEVICE_ID}" "${BUNDLE_ID}" data)"
@@ -42,18 +26,9 @@ RUNTIME_LOG="${CONTAINER}/Library/Caches/pinecone-performance.log"
 rm -f "${METRICS}" "$RUNTIME_LOG"
 xcrun simctl terminate "${DEVICE_ID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
 
-SIMCTL_CHILD_PINECONE_SIMULATOR_AUTORUN_COMMAND="${AUTORUN_COMMAND}" \
-SIMCTL_CHILD_PINECONE_INTERACTION_TRACE="${INTERACTION_TRACE}" \
-SIMCTL_CHILD_PINECONE_SIMULATOR_AUTO_UNLOCK="${AUTO_UNLOCK}" \
 SIMCTL_CHILD_PINECONE_SIMULATOR_POST_READY_COMMAND="${APPLICATION_COMMAND}" \
 SIMCTL_CHILD_PINECONE_SIMULATOR_POST_READY_DELAY_MS="${PINECONE_PROFILE_POST_READY_DELAY_MS:-}" \
-SIMCTL_CHILD_PINECONE_SIMULATOR_SHOW_DISPLAY=1 \
-SIMCTL_CHILD_PINECONE_SIMULATOR_DUMP_UART=1 \
-SIMCTL_CHILD_PINECONE_SIMULATOR_WRITE_PERFORMANCE_METRICS=1 \
-SIMCTL_CHILD_PINECONE_SIMULATOR_HOT_PC_PROFILE="${PINECONE_PROFILE_HOT_PC:-0}" \
-SIMCTL_CHILD_PINECONE_SIMULATOR_DUMP_PERFORMANCE="${PINECONE_PROFILE_DETAILED:-0}" \
 SIMCTL_CHILD_PINECONE_VCPU_COUNT="${PINECONE_VCPU_COUNT:-2}" \
-SIMCTL_CHILD_PINECONE_EXPERIMENTAL_PARALLEL_VCPU="${PINECONE_EXPERIMENTAL_PARALLEL_VCPU:-1}" \
   xcrun simctl launch "${DEVICE_ID}" "${BUNDLE_ID}" >/dev/null
 
 deadline=$((SECONDS + TIMEOUT_SECONDS))

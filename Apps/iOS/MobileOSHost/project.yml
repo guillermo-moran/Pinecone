@@ -22,23 +22,25 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Sources
-      - path: ../../../artifacts/linux-shell/out/Image
-        type: file
+      - path: ../../../artifacts/linux-shell/out
+        type: group
         buildPhase: resources
-      - path: ../../../artifacts/linux-shell/out/initramfs-minimal-ttyinit.cpio
-        type: file
-        buildPhase: resources
-      - path: ../../../artifacts/linux-shell/out/rootfs.ext4
-        type: file
-        buildPhase: resources
-      - path: ../../../artifacts/linux-shell/out/rootfs.ext4.sha256
-        type: file
-        buildPhase: resources
+        optional: true
+        includes:
+          - Image
+          - initramfs-minimal-ttyinit.cpio
+          - rootfs.ext4
+          - rootfs.ext4.sha256
     dependencies:
       - package: ARM64Viz
         product: ARM64VizCore
+      - package: ARM64Viz
+        product: PineconeNativeKernel
     postBuildScripts:
-      - name: Embed optional VirGL graphics frameworks
+      - name: Embed staged native kernel runtime
+        script: 'sh "$SRCROOT/scripts/embed-native-kernel.sh"'
+        basedOnDependencyAnalysis: false
+      - name: Embed staged VirGL graphics frameworks
         script: 'sh "$SRCROOT/../../../scripts/graphics/embed-renderer-frameworks.sh"'
         basedOnDependencyAnalysis: false
         inputFiles:
@@ -54,6 +56,7 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         UIApplicationSupportsIndirectInputEvents: true
         UIRequiresFullScreen: true
+        UIRequiresFullScreenIgnoredStartingWithVersion: "27.0"
         UIFileSharingEnabled: true
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
@@ -68,4 +71,5 @@ targets:
         CURRENT_PROJECT_VERSION: 1
         SWIFT_VERSION: 5.0
         CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: Sources/Pinecone.entitlements
         DEVELOPMENT_TEAM: ""

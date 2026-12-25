@@ -1,0 +1,79 @@
+{
+  "build": "Apple Clang 21, macOS arm64, SwiftPM release, C -O3. Testing disabled for all timed CLI builds.",
+  "previous": "Updated release from interpreter.json, including the primary CPU yield fix.",
+  "updated": "Same working sources with scalar trace suffixes and shifted register changes.",
+  "timing": "Interleaved builds. Values are wallClockElapsedMilliseconds from each run.",
+  "machOTextBytes": {
+    "previous": 2293760,
+    "updated": 2310144
+  },
+  "executableSHA256": {
+    "previous": "56fa0262de7c9d945da3a504cf51452a6f944b5d5b3ea924a5da84c1d955c9fb",
+    "updated": "60d150a0d07bd52463a3eb398f51fd40395620a92bf66612b645beff4651a4e4"
+  },
+  "linux": {
+    "workload": "Same minimal Linux arguments and images as interpreter.json",
+    "marker": "Run /init",
+    "previous": {
+      "elapsedMs": [609, 600, 1369, 1379, 1379, 643, 1375, 1363, 1345, 1437, 1414, 705],
+      "medianMs": 1366.0,
+      "primarySteps": [22245301, 14881675, 25288057, 21014412, 25534123, 26396205, 20989003, 20972466, 20994535, 20996530, 25291478, 26298488],
+      "secondarySteps": [8807973, 16228055, 6145412, 10502312, 5740536, 4335086, 10575502, 10583512, 10405593, 10483531, 6242572, 4307493],
+      "waitForInterruptCount": [24, 34, 94, 133, 94, 16, 101, 101, 101, 104, 98, 18]
+    },
+    "updated": {
+      "elapsedMs": [625, 1390, 643, 1402, 668, 1403, 1395, 1313, 1400, 1357, 1352, 1429],
+      "medianMs": 1373.5,
+      "primarySteps": [22344433, 20974207, 26423267, 21009662, 21868611, 20997740, 21569875, 21029579, 21014166, 20314501, 21004640, 19821002],
+      "secondarySteps": [8540565, 10579801, 4270615, 10495889, 9092848, 10335129, 10337053, 10403049, 10573750, 11263989, 10513859, 11799721],
+      "waitForInterruptCount": [24, 104, 15, 103, 25, 103, 102, 98, 104, 104, 101, 105]
+    }
+  },
+  "checks": {
+    "executionCases": 153239,
+    "hardwareCases": 144405,
+    "executionDigest": "79f73e2d56c2ce20",
+    "mappedBoundaries": 1647,
+    "validationGroups": 12,
+    "allMilestonesReached": true,
+    "swiftFallbackSteps": 0,
+    "secondaryFallbackSteps": 0,
+    "nativeUnsupportedExits": 0,
+    "traceComparisonsPerBuild": 13872,
+    "traceBuilds": ["-O3", "-O1 with undefined behavior sanitizer"],
+    "guestRuns": 24,
+    "releaseSwiftTests": {
+      "total": 781,
+      "failures": 0,
+      "skipped": 1
+    }
+  },
+  "executorSHA256": {
+    "previous": "651b97b578cf138059462d771472158bec8d78eabdeaeca060c5a6a99bca07c8",
+    "updated": "bd3a3817dc15bc73b2320dcadd197ebc52975ef0ce963b44409cb9a820a32d0f"
+  },
+  "nativeBenchmarks": {
+    "command": "python3 scripts/native-execution-overhead-run.py <previous-ARM64VizNative-directory> --rounds 6 --steps 15000000",
+    "unit": "Median milliseconds per workload. All checksums and step counts matched.",
+    "previous": {
+      "add64": 58.594,
+      "sub32": 60.001,
+      "flagged": 86.3785,
+      "mixed": 58.0565,
+      "memory": 86.2325,
+      "simd": 65.44,
+      "generic": 291.619,
+      "cached-chain": 67.813
+    },
+    "updated": {
+      "add64": 57.3685,
+      "sub32": 58.8885,
+      "flagged": 78.646,
+      "mixed": 54.0615,
+      "memory": 83.6505,
+      "simd": 63.034,
+      "generic": 284.6445,
+      "cached-chain": 57.5615
+    }
+  }
+}

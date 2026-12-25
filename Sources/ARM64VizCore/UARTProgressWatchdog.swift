@@ -12,16 +12,15 @@ public struct UARTProgressWatchdogSnapshot: Sendable, Equatable {
 /// A wall-clock watchdog renewed only by ordered, meaningful UART markers.
 /// Arbitrary bytes and repeated log spam intentionally do not extend it.
 public final class UARTProgressWatchdog: @unchecked Sendable {
-    public static let lineageOSMilestones = [
+    public static let alpineMilestones = [
         "Booting Linux",
         "Linux version ",
         "Kernel command line:",
         "Run /init as init process",
-        "init: second stage started!",
-        "init: starting service 'servicemanager'",
-        "SurfaceFlinger: Connecting display",
-        "SystemServerTiming: StartSystemUI",
-        "init: processing action (sys.boot_completed=1)"
+        "arm64viz init: mounting persistent root",
+        "arm64viz init: switching to persistent root",
+        "arm64viz rootfs: persistent /dev/vda is mounted as /",
+        "arm64viz-root:~#"
     ]
 
     public let timeoutNanoseconds: UInt64
@@ -36,7 +35,7 @@ public final class UARTProgressWatchdog: @unchecked Sendable {
 
     public init(
         timeoutNanoseconds: UInt64,
-        milestones: [String] = UARTProgressWatchdog.lineageOSMilestones,
+        milestones: [String] = UARTProgressWatchdog.alpineMilestones,
         startedAtNanoseconds: UInt64
     ) {
         precondition(timeoutNanoseconds > 0)

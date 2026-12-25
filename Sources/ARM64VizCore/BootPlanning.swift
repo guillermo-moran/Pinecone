@@ -3,10 +3,6 @@ import Foundation
 public enum BootUseCase: String, Codable, CaseIterable {
     case toyUART
     case linuxDirect
-    case aosp
-    case lineageOS
-    case bsd
-    case rtos
     case rawARM64Binary
     case proprietaryBoundary
 }
@@ -25,13 +21,6 @@ public enum BootArtifactKind: String, Codable, CaseIterable {
     case deviceTreeBlob
     case diskImage
     case rootFilesystem
-    case androidSystemImage
-    case androidVendorImage
-    case androidProductImage
-    case androidSuperImage
-    case androidBootImage
-    case androidInitBootImage
-    case androidVendorBootImage
     case rawARM64Binary
     case metadataManifest
     case restrictedPackage
@@ -135,32 +124,8 @@ public enum BootArtifactClassifier {
             return .arm64KernelImage
         }
 
-        if lastPathComponent == "system.img" {
-            return .androidSystemImage
-        }
-
-        if lastPathComponent == "vendor.img" {
-            return .androidVendorImage
-        }
-
-        if lastPathComponent == "product.img" {
-            return .androidProductImage
-        }
-
-        if lastPathComponent == "super.img" {
-            return .androidSuperImage
-        }
-
-        if lastPathComponent == "boot.img" {
-            return .androidBootImage
-        }
-
-        if lastPathComponent == "init_boot.img" {
-            return .androidInitBootImage
-        }
-
-        if lastPathComponent == "vendor_boot.img" {
-            return .androidVendorBootImage
+        if lastPathComponent.hasSuffix(".ext4") {
+            return .rootFilesystem
         }
 
         if lastPathComponent.hasSuffix(".json") {
@@ -185,11 +150,7 @@ public enum BootAdapterRegistry {
     public static let adapters: [any BootPlanningAdapter] = [
         ToyUARTPlanningAdapter(),
         RawARM64BinaryPlanningAdapter(),
-        RTOSPlanningAdapter(),
         LinuxDirectBootPlanningAdapter(),
-        AOSPBootPlanningAdapter(),
-        LineageOSBootPlanningAdapter(),
-        BSDDirectBootPlanningAdapter(),
         ProprietaryBoundaryPlanningAdapter()
     ]
 
@@ -252,38 +213,15 @@ public struct RawARM64BinaryPlanningAdapter: BootPlanningAdapter {
     }
 }
 
-public struct RTOSPlanningAdapter: BootPlanningAdapter {
-    public let descriptor = BootAdapterDescriptor(
-        identifier: "rtos-direct",
-        displayName: "RTOS / Microkernel",
-        useCase: .rtos,
-        status: .planned,
-        requiredArtifactKinds: [.arm64KernelImage],
-        optionalArtifactKinds: [.deviceTreeBlob, .rawARM64Binary],
-        notes: ["Suitable for Zephyr, FreeRTOS-style demos, seL4 research images, or teaching kernels."]
-    )
-
-    public init() {}
-
-    public func plan(for artifacts: [BootArtifactDescriptor], preferences: ARM64VizPreferences) -> BootPlan {
-        standardPlan(
-            descriptor: descriptor,
-            artifacts: artifacts,
-            preferences: preferences,
-            nextSteps: ["Define the image entry point.", "Add timer and UART device expectations.", "Keep MMU optional for early bring-up."]
-        )
-    }
-}
-
 public struct LinuxDirectBootPlanningAdapter: BootPlanningAdapter {
     public let descriptor = BootAdapterDescriptor(
         identifier: "linux-direct",
-        displayName: "Linux Direct Boot",
+        displayName: "Alpine Linux Direct Boot",
         useCase: .linuxDirect,
         status: .loadable,
         requiredArtifactKinds: [.arm64KernelImage],
         optionalArtifactKinds: [.initrd, .deviceTreeBlob, .diskImage, .rootFilesystem],
-        notes: ["Loads open ARM64 Linux Image artifacts, stages initrd/disk storage, and passes x0 as an FDT pointer."]
+        notes: ["Loads an ARM64 Linux Image with optional initramfs and Alpine root filesystem, passing the FDT address in x0."]
     )
 
     public init() {}
@@ -294,118 +232,9 @@ public struct LinuxDirectBootPlanningAdapter: BootPlanningAdapter {
             artifacts: artifacts,
             preferences: preferences,
             nextSteps: [
-                "Harden GIC/timer driver compatibility.",
-                "Harden PL011 FIFO/control register behavior.",
-                "Add virtio descriptor-ring execution for net/input/display.",
-                "Expand MMU shareability, cacheability, and TLB maintenance."
+                "Use prepare-linux to verify the kernel, initramfs and disk handoff.",
+                "Use run-linux-trace to observe the Alpine shell on the serial console."
             ]
-        )
-    }
-}
-
-public struct AOSPBootPlanningAdapter: BootPlanningAdapter {
-    public let descriptor = BootAdapterDescriptor(
-        identifier: "aosp",
-        displayName: "AOSP Android",
-        useCase: .aosp,
-        status: .planned,
-        requiredArtifactKinds: [.arm64KernelImage, .initrd],
-        optionalArtifactKinds: [.androidSystemImage, .androidVendorImage, .androidProductImage, .androidSuperImage, .diskImage],
-        notes: ["Targets open AOSP-style artifacts without Google Mobile Services or vendor firmware blobs."]
-    )
-
-    public init() {}
-
-    public func plan(for artifacts: [BootArtifactDescriptor], preferences: ARM64VizPreferences) -> BootPlan {
-        standardPlan(
-            descriptor: descriptor,
-            artifacts: artifacts,
-            preferences: preferences,
-            nextSteps: ["Boot open Linux first.", "Add Android ramdisk and partition metadata.", "Model virtio block/net/input/display.", "Keep proprietary Google or vendor components out of scope."]
-        )
-    }
-}
-
-public struct LineageOSBootPlanningAdapter: BootPlanningAdapter {
-    public let descriptor = BootAdapterDescriptor(
-        identifier: "lineageos",
-        displayName: "LineageOS (VirtIO ARM64)",
-        useCase: .lineageOS,
-        status: .loadable,
-        requiredArtifactKinds: [],
-        optionalArtifactKinds: [
-            .androidBootImage,
-            .androidInitBootImage,
-            .androidVendorBootImage,
-            .arm64KernelImage,
-            .initrd,
-            .androidSystemImage,
-            .androidVendorImage,
-            .androidProductImage,
-            .androidSuperImage,
-            .diskImage
-        ],
-        notes: [
-            "Targets LineageOS virtio_arm64 builds on the emulator's generic VirtIO platform.",
-            "The launcher accepts Android v3/v4 boot.img or an unpacked ARM64 Image plus ramdisk.",
-            "Device-specific phone OTA packages, vendor_boot merging, AVB, and dynamic-partition assembly are not launchable yet."
-        ]
-    )
-
-    public init() {}
-
-    public func plan(for artifacts: [BootArtifactDescriptor], preferences: ARM64VizPreferences) -> BootPlan {
-        var plan = standardPlan(
-            descriptor: descriptor,
-            artifacts: artifacts,
-            preferences: preferences,
-            nextSteps: [
-                "Use a LineageOS virtio_arm64 build rather than a phone-specific OTA.",
-                "Run prepare-linux boot.img --lineageos, or supply Image --lineageos --initrd ramdisk.",
-                "Add vendor_boot/init_boot composition and Android partition mapping.",
-                "Complete DRM/HWC, Android input, networking, and required HAL compatibility."
-            ]
-        )
-
-        let kinds = Set(artifacts.map(\.kind))
-        let hasPackedBoot = kinds.contains(.androidBootImage)
-        let hasUnpackedBoot = kinds.contains(.arm64KernelImage) && kinds.contains(.initrd)
-        var findings = plan.findings
-        if !hasPackedBoot && !hasUnpackedBoot {
-            findings.append("LineageOS requires boot.img or both an unpacked ARM64 kernel Image and ramdisk")
-        }
-
-        plan = BootPlan(
-            adapter: descriptor,
-            matchesArtifacts: (hasPackedBoot || hasUnpackedBoot) && findings.isEmpty,
-            canLaunchNow: false,
-            findings: findings,
-            warnings: plan.warnings,
-            nextSteps: plan.nextSteps
-        )
-        return plan
-    }
-}
-
-public struct BSDDirectBootPlanningAdapter: BootPlanningAdapter {
-    public let descriptor = BootAdapterDescriptor(
-        identifier: "bsd-direct",
-        displayName: "BSD ARM64",
-        useCase: .bsd,
-        status: .planned,
-        requiredArtifactKinds: [.arm64KernelImage],
-        optionalArtifactKinds: [.diskImage, .deviceTreeBlob],
-        notes: ["Targets legally obtained FreeBSD, NetBSD, or OpenBSD ARM64 research images."]
-    )
-
-    public init() {}
-
-    public func plan(for artifacts: [BootArtifactDescriptor], preferences: ARM64VizPreferences) -> BootPlan {
-        standardPlan(
-            descriptor: descriptor,
-            artifacts: artifacts,
-            preferences: preferences,
-            nextSteps: ["Confirm guest boot ABI.", "Generate platform description.", "Add disk and network devices expected by the chosen BSD."]
         )
     }
 }
@@ -476,7 +305,7 @@ private func warnings(for status: BootAdapterStatus) -> [String] {
     case .runnable:
         return []
     case .loadable:
-        return ["adapter can prepare VM state; full guest execution awaits Linux-grade MMU/device/interrupt completeness"]
+        return ["Use run-linux-trace to execute the prepared Linux boot configuration."]
     case .planned:
         return ["adapter is planned but not implemented as a launcher"]
     case .disabled:

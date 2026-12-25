@@ -1,4 +1,4 @@
-import ARM64VizNative
+import ARM64VizDevices
 import Foundation
 
 public struct VirtualGPUResourceDiagnosticsSnapshot: Codable, Sendable, Equatable {
@@ -1268,7 +1268,7 @@ final class VirtIOGPUDevice {
         }
     }
 
-    func process(request: [UInt8], memory: PhysicalMemory) -> [UInt8] {
+    func process(request: [UInt8], memory: PhysicalMemory, negotiatedFeatures: UInt32 = .max) -> [UInt8] {
         guard request.count >= Header.byteCount else {
             return responseHeader(.errorInvalidParameter, requestHeader: nil)
         }
@@ -1289,7 +1289,9 @@ final class VirtIOGPUDevice {
             executionGate.end()
         }
         do {
-            if let virgl {
+            // A guest that did not negotiate VIRTIO_GPU_F_VIRGL owns only
+            // paravirtual 2D resources, even with a working renderer on the host.
+            if let virgl, negotiatedFeatures & 1 != 0 {
                 let response = try processVirGL(command, request: request, header: header, memory: memory, state: virgl)
                 // Fences also cover transfers and resource operations, not just
                 // command-buffer submissions. Ack only after actual completion.

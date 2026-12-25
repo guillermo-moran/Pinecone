@@ -4,12 +4,12 @@ import Metal
 
 final class PineconeMetalGraphicsAccelerator: PineconeGraphicsAccelerator {
 #if targetEnvironment(simulator) || PINECONE_TEST_SIMULATOR_COPY
-    private static let defaultMinimumMetalPixelCount = 8_192
+    private static let minimumMetalPixelCount = 8_192
 #else
     // A synchronous Metal submission has a fixed scheduling cost. Keep small
     // glyph, icon, and control composites in the native C rasterizer and use
     // Metal for large surfaces or batches that amortize the command-buffer wait.
-    private static let defaultMinimumMetalPixelCount = 32_768
+    private static let minimumMetalPixelCount = 32_768
 #endif
     private struct Parameters {
         var operation: UInt32
@@ -53,9 +53,6 @@ final class PineconeMetalGraphicsAccelerator: PineconeGraphicsAccelerator {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
-    private let minimumMetalPixelCount: Int
-    private let enabledOperatorMask: UInt64
-    private let enabledCapabilities: PineconeGraphicsCapabilities
     private let cacheLock = NSLock()
     private let pendingWrites = DispatchGroup()
     private let diagnosticsLock = NSLock()
@@ -152,38 +149,6 @@ final class PineconeMetalGraphicsAccelerator: PineconeGraphicsAccelerator {
         self.device = device
         self.commandQueue = commandQueue
         self.pipeline = pipeline
-        let requestedThreshold = ProcessInfo.processInfo.environment[
-            "PINECONE_METAL_MIN_PIXELS"
-        ].flatMap(Int.init)
-        self.minimumMetalPixelCount = max(
-            0,
-            requestedThreshold ?? Self.defaultMinimumMetalPixelCount
-        )
-        self.enabledOperatorMask = Self.environmentUInt64(
-            "PINECONE_METAL_OPERATOR_MASK",
-            default: PineconeGraphicsProtocol.exactOperatorMask
-        ) & PineconeGraphicsProtocol.exactOperatorMask
-        var capabilities = PineconeGraphicsCapabilities.all
-        let environment = ProcessInfo.processInfo.environment
-        if environment["PINECONE_METAL_COMPONENT_ALPHA"] == "0" {
-            capabilities.remove(.componentAlphaMask)
-        }
-        if environment["PINECONE_METAL_PACKED_A8_SOURCE"] == "0" {
-            capabilities.remove(.packedA8Source)
-        }
-        if environment["PINECONE_METAL_PACKED_A8_MASK"] == "0" {
-            capabilities.remove(.packedA8Mask)
-        }
-        if environment["PINECONE_METAL_PACKED_A8_DESTINATION"] == "0" {
-            capabilities.remove(.packedA8Destination)
-        }
-        if environment["PINECONE_METAL_BILINEAR"] == "0" {
-            capabilities.remove(.bilinearScaling)
-        }
-        if environment["PINECONE_METAL_ORDERED_BATCH"] == "0" {
-            capabilities.remove(.orderedBatch)
-        }
-        self.enabledCapabilities = capabilities
         initializationNanoseconds = DispatchTime.now().uptimeNanoseconds &-
             initializationStarted
         prewarm()
@@ -219,9 +184,6 @@ final class PineconeMetalGraphicsAccelerator: PineconeGraphicsAccelerator {
               workItems.count <= PineconeGraphicsProtocol.maximumBatchCommandCount else {
             return rejectEligibility("invalidBatch", workItems)
         }
-        guard workItems.count == 1 || enabledCapabilities.contains(.orderedBatch) else {
-            return rejectEligibility("orderedBatchDisabled", workItems)
-        }
         var pixels = 0
         var packedFormats: [UInt32: Bool] = [:]
         func acceptFormat(_ surface: PineconeGraphicsSurface?, packed: Bool) -> Bool {
@@ -238,15 +200,8 @@ final class PineconeMetalGraphicsAccelerator: PineconeGraphicsAccelerator {
                   pixels <= Int.max - count.partialValue else {
                 return rejectEligibility("invalidGeometry", workItems)
             }
-            guard enabledOperatorMask & (1 << UInt64(command.blendOperator.rawValue)) != 0 else {
-                return rejectEligibility("operatorDisabled", workItems)
-            }
-            guard !command.componentAlphaMask || enabledCapabilities.contains(.componentAlphaMask),
-                  !command.sourceIsPackedA8 || enabledCapabilities.contains(.packedA8Source),
-                  !command.maskIsPackedA8 || enabledCapabilities.contains(.packedA8Mask),
-                  !command.destinationIsPackedA8 || enabledCapabilities.contains(.packedA8Destination),
-                  !command.usesBilinearFiltering || enabledCapabilities.contains(.bilinearScaling) else {
-                return rejectEligibility("capabilityDisabled", workItems)
+            guard PineconeGraphicsProtocol.exactOperatorMask & (1 << UInt64(command.blendOperator.rawValue)) != 0 else {
+                return rejectEligibility("unsupportedOperator", workItems)
             }
             guard acceptFormat(item.destination, packed: command.destinationIsPackedA8),
                   acceptFormat(command.sourceIsSolid ? nil : item.source, packed: command.sourceIsPackedA8),
@@ -255,7 +210,7 @@ final class PineconeMetalGraphicsAccelerator: PineconeGraphicsAccelerator {
             }
             pixels += count.partialValue
         }
-        return pixels >= minimumMetalPixelCount || rejectEligibility("belowThreshold", workItems)
+        return pixels >= Self.minimumMetalPixelCount || rejectEligibility("belowThreshold", workItems)
     }
 
     private func rejectEligibility(_ reason: String, _ workItems: [PineconeGraphicsWorkItem]) -> Bool {
@@ -289,26 +244,8 @@ final class PineconeMetalGraphicsAccelerator: PineconeGraphicsAccelerator {
         guard acceptsBatch(workItems) else { return false }
 
         var totalPixelCount = 0
-        if workItems.count > 1 &&
-            !enabledCapabilities.contains(.orderedBatch) {
-            return false
-        }
         for item in workItems {
             let command = item.command
-            let operatorBit = UInt64(1) << UInt64(command.blendOperator.rawValue)
-            guard enabledOperatorMask & operatorBit != 0,
-                  (!command.componentAlphaMask ||
-                    enabledCapabilities.contains(.componentAlphaMask)),
-                  (!command.sourceIsPackedA8 ||
-                    enabledCapabilities.contains(.packedA8Source)),
-                  (!command.maskIsPackedA8 ||
-                    enabledCapabilities.contains(.packedA8Mask)),
-                  (!command.destinationIsPackedA8 ||
-                    enabledCapabilities.contains(.packedA8Destination)),
-                  (!command.usesBilinearFiltering ||
-                    enabledCapabilities.contains(.bilinearScaling)) else {
-                return false
-            }
             let rectangle = command.destinationRectangle
             guard rectangle.width > 0, rectangle.height > 0,
                   rectangle.x >= 0, rectangle.y >= 0,
@@ -346,9 +283,6 @@ final class PineconeMetalGraphicsAccelerator: PineconeGraphicsAccelerator {
             guard !pixels.overflow,
                   totalPixelCount <= Int.max - pixels.partialValue else { return false }
             totalPixelCount += pixels.partialValue
-        }
-        guard totalPixelCount >= minimumMetalPixelCount else {
-            return false
         }
         // Serial dispatch with tracked buffers preserves RAW, WAR and WAW
         // dependencies without optional compute-memory-barrier support (which
@@ -618,20 +552,6 @@ final class PineconeMetalGraphicsAccelerator: PineconeGraphicsAccelerator {
         }
     }
 
-    private static func environmentUInt64(
-        _ name: String,
-        default defaultValue: UInt64
-    ) -> UInt64 {
-        guard let value = ProcessInfo.processInfo.environment[name] else {
-            return defaultValue
-        }
-        let text = value.lowercased()
-        if text.hasPrefix("0x") {
-            return UInt64(text.dropFirst(2), radix: 16) ?? defaultValue
-        }
-        return UInt64(text) ?? defaultValue
-    }
-
     private static func percentileMilliseconds(_ samples: [UInt64]) -> Double {
         guard !samples.isEmpty else { return 0 }
         let sorted = samples.sorted()
@@ -669,10 +589,6 @@ final class PineconeMetalGraphicsAccelerator: PineconeGraphicsAccelerator {
     /// Force Metal's lazy device, queue, pipeline, and first-dispatch work to
     /// complete before the guest can submit a user-visible Phosh frame.
     private func prewarm() {
-        guard ProcessInfo.processInfo.environment["PINECONE_METAL_PREWARM"] != "0" else {
-            return
-        }
-
         let bufferCreationStarted = DispatchTime.now().uptimeNanoseconds
         guard let source = device.makeBuffer(length: 4, options: .storageModeShared),
               let destination = device.makeBuffer(length: 4, options: .storageModeShared),

@@ -1,5 +1,7 @@
 # Phase 1 Controlled Attribution Results
 
+> Historical performance evidence. The former experiment runner has been removed; recorded commands below are provenance, not current execution instructions.
+
 Follow-up: the subsequent fresh cohort completed. See
 [clean cohort results](phase1-clean-cohort-results.md) for measured attribution.
 This document preserves the earlier aborted cohort and must not be interpreted

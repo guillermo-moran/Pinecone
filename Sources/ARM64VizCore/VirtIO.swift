@@ -1992,8 +1992,7 @@ public final class VirtualVirtIODevice: MMIODevice {
         inputMaximumX: UInt32 = 639,
         inputMaximumY: UInt32 = 479,
         displayWidth: Int = 480,
-        displayHeight: Int = 800,
-        enableVirGL: Bool = false
+        displayHeight: Int = 800
     ) {
         precondition(length >= 0x200, "virtio-mmio device range must include config space")
         precondition(blockSize > 0)
@@ -2007,11 +2006,8 @@ public final class VirtualVirtIODevice: MMIODevice {
         self.interruptController = interruptController
         self.memory = memory
         self.blockSize = blockSize
-        // Renderer choice belongs to this VM, not the host process. In
-        // particular, an Android launch flag must not change Alpine's device
-        // features or divert its paravirtual 2D resources through VirGL.
         self.gpu = kind == .gpu ? VirtIOGPUDevice(width: displayWidth, height: displayHeight,
-            virglRenderer: enableVirGL ? NativeVirGLRenderer.requested() : nil) : nil
+            virglRenderer: NativeVirGLRenderer.discover()) : nil
 
         if kind == .block {
             let size = blockStorage?.count ?? max(storageSize, blockSize)
@@ -2516,7 +2512,8 @@ public final class VirtualVirtIODevice: MMIODevice {
                 case let .completed(response):
                     command.response = response
                 case .unhandled:
-                    command.response = gpu.process(request: command.request, memory: memory)
+                    command.response = gpu.process(request: command.request, memory: memory,
+                                                   negotiatedFeatures: driverFeatures[0] ?? 0)
                 }
             }
             completed += try retireGPUCommands(memory: memory)

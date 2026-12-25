@@ -444,6 +444,32 @@ final class ARM64ScopedTLBITests: XCTestCase {
         }
     }
 
+    func testDecodedBlockRevalidatesSecondInstructionPageAfterRemap() throws {
+        let rig = try ScopedTLBIRig()
+        rig.store(0x9100_0400_9100_0400, at: 0x8ff8) // add x0, x0, #1 twice
+        rig.store(0x1400_0000, at: 0x9000) // b .
+        rig.store(0x1400_0001, at: 0xb000) // b .+4
+        var key = AVZNativeBlockKey(
+            pc: 0x4ff8, sctlr_el1: rig.state.sctlr_el1,
+            tcr_el1: rig.state.tcr_el1, ttbr0_el1: rig.state.ttbr0_el1,
+            ttbr1_el1: rig.state.ttbr1_el1, current_el: 1
+        )
+        func finalInstruction() throws -> UInt32 {
+            let block = try XCTUnwrap(avz_native_block_cache_get_or_decode(
+                rig.cache, &key, avz_native_fast_fetch_instruction,
+                UnsafeMutableRawPointer(rig.fast), nil, nil
+            ))
+            XCTAssertEqual(avz_native_decoded_block_instruction_count(block), 3)
+            return try XCTUnwrap(avz_native_decoded_block_instructions(block))[2].raw
+        }
+        XCTAssertEqual(try finalInstruction(), 0x1400_0000)
+        rig.tlbi(0xd508_8720, va: 0x6000)
+        XCTAssertEqual(try finalInstruction(), 0x1400_0000)
+        rig.map(0x5000, to: 0xb000)
+        rig.tlbi(0xd508_8720, va: 0x5000)
+        XCTAssertEqual(try finalInstruction(), 0x1400_0001)
+    }
+
     func testTLBIRetainsDecodedContentsAndPhysicalCodeGenerations() throws {
         let rig = try ScopedTLBIRig()
         rig.store(0x1400_0000, at: 0x8000)

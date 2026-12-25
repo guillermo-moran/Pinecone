@@ -65,7 +65,6 @@ final class NativeDCZVAFillTests: XCTestCase {
         }
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let vm = VirtualMachine(memory: memory, backend: backend)
         vm.reset(entryPoint: 0x1_000)
         vm.cpu.pstate = 0x3c5 // EL1h, interrupts masked.
@@ -110,7 +109,6 @@ final class NativeDCZVAFillTests: XCTestCase {
 
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let vm = VirtualMachine(memory: memory, backend: backend)
         vm.reset(entryPoint: 0x1_000)
         vm.cpu.pstate = 0x3c5 // EL1h, interrupts masked.
@@ -172,7 +170,6 @@ final class NativeDCZVAFillTests: XCTestCase {
     func testSoftwareBackendRoutesIsolatedDCZVAThroughNativeFill() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let destination = entry + 0x1_000
@@ -236,8 +233,7 @@ final class NativeDCZVAFillTests: XCTestCase {
         pstate: UInt64,
         memory: DCZVAFillMemory
     ) {
-        // Linux arm64 __pi_memset's DC ZVA loop. The register allocation and
-        // words are taken from the Lineage kernel image used by this project.
+        // Linux arm64 __pi_memset's DC ZVA loop.
         var instructions = decode([
             0xd50b_7428, // dc zva, x8
             0x8b05_0108, // add x8, x8, x5
@@ -278,7 +274,7 @@ final class NativeDCZVAFillTests: XCTestCase {
         return (result, registers, pc, pstate, memory)
     }
 
-    func testLineageKernelDCZVALoopBulkZerosPageExactly() {
+    func testKernelDCZVALoopBulkZerosPageExactly() {
         let run = run(maxSteps: 256)
 
         XCTAssertEqual(run.result.fast_path_hits, 1)
@@ -296,7 +292,7 @@ final class NativeDCZVAFillTests: XCTestCase {
         XCTAssertTrue(run.memory.bytes[0x2000..<0x2040].allSatisfy { $0 == 0xa5 })
     }
 
-    func testLineageKernelDCZVALoopHonorsExecutionBudget() {
+    func testKernelDCZVALoopHonorsExecutionBudget() {
         let run = run(maxSteps: 40)
 
         // The direct decoded-block API reports an internal loop PC as an
@@ -324,7 +320,7 @@ final class NativeDCZVAFillTests: XCTestCase {
         XCTAssertTrue(run.memory.bytes.allSatisfy { $0 == 0xa5 })
     }
 
-    func testLineageKernelDCZVALoopUsesNativeFillCallback() throws {
+    func testKernelDCZVALoopUsesNativeFillCallback() throws {
         var instructions = decode([
             0xd50b_7428, 0x8b05_0108, 0xeb05_0042, 0x54ff_ffaa
         ])

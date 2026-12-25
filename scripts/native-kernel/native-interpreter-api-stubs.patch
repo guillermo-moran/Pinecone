@@ -1,0 +1,19 @@
+--- a/darwin/cpu/engine_factory.cpp
++++ b/darwin/cpu/engine_factory.cpp
+@@ -143,6 +143,16 @@
+ }
+ 
+ void release_translation_cache_run_session() noexcept {}
++#ifndef UML_APP_STORE_RUNTIME
++/* Preserve the public non-JIT runtime ABI without executable-memory code. */
++JitMemoryStatus prepare_jit_memory(std::size_t, unsigned, std::size_t) noexcept
++{
++    return JitMemoryStatus::unsupported;
++}
++bool jit_debugger_attached() noexcept { return false; }
++void release_jit_debugger() noexcept {}
++std::size_t prepared_jit_region_bytes() noexcept { return 0; }
++#endif
+ #endif
+ 
+ std::size_t parse_translation_cache_quantity(const char *text) noexcept

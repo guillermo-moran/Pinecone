@@ -577,7 +577,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendCachesDecodedInstructions() throws {
         let backend = SoftwareARM64Backend()
-        backend.collectCacheStatistics = true
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let program = littleEndianWords([
@@ -600,7 +599,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendExecutesDecodedBasicBlocksWhenTracingIsDisabled() throws {
         let backend = SoftwareARM64Backend()
-        backend.collectCacheStatistics = true
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let program = littleEndianWords([
@@ -762,7 +760,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendRetainsSinglePageBasicBlocksAcrossRuns() throws {
         let backend = SoftwareARM64Backend()
-        backend.collectCacheStatistics = true
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         var words: [UInt32] = []
@@ -809,7 +806,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendUsesFastRAMForUnsignedImmediateLoadStores() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let dataAddress = entry + 0x100
@@ -842,7 +838,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendServicesNativeMMIOWithoutUnsupportedExit() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let program = littleEndianWords([
@@ -958,7 +953,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendUsesNativeCoreForPostConsoleIntegerHotspots() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let program = littleEndianWords([
@@ -998,7 +992,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendCollapsesNativeStorePairFillLoop() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let target = entry + 0x1000
@@ -1040,7 +1033,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendUsesNativeCoreForSignedAndRegisterOffsetLoadStores() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let dataAddress = entry + 0x100
@@ -1076,7 +1068,6 @@ final class ARM64VizCoreTests: XCTestCase {
 
     func testSoftwareBackendUsesNativeCoreForPairLoadStores() throws {
         let backend = SoftwareARM64Backend()
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let dataAddress = entry + 0x200
@@ -1335,7 +1326,7 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(backend.nativeBasicBlockSteps, 2)
     }
 
-    func testCRC32CInstructionsSupportAndroidInit() throws {
+    func testCRC32CInstructions() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
@@ -2773,7 +2764,7 @@ final class ARM64VizCoreTests: XCTestCase {
     func testFileBackedVirtIOBlockStorageZeroKeepsLargeImageSparse() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let imageURL = directory.appendingPathComponent("userdata.raw")
+        let imageURL = directory.appendingPathComponent("disk.raw")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
 
@@ -2810,7 +2801,7 @@ final class ARM64VizCoreTests: XCTestCase {
     func testResearchMachinePublishesSecondaryBlockDevice() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let imageURL = directory.appendingPathComponent("userdata.img")
+        let imageURL = directory.appendingPathComponent("disk.img")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         try Data(repeating: 0, count: 64 * 1024).write(to: imageURL)
@@ -4205,13 +4196,12 @@ final class ARM64VizCoreTests: XCTestCase {
                 kernelImage: kernel,
                 initrd: initrd,
                 diskImage: disk
-            ),
-            profile: .postmarketOS
+            )
         )
 
         let result = try adapter.loadWithResult(into: machine.vm)
 
-        XCTAssertEqual(result.configuration.machineName, "arm64viz-postmarketos")
+        XCTAssertEqual(result.configuration.machineName, "arm64viz-linux-direct")
         XCTAssertEqual(machine.vm.cpu.pc, result.layout.kernelLoadAddress)
         XCTAssertEqual(machine.vm.cpu.x[0], result.layout.fdtLoadAddress)
         XCTAssertEqual(machine.vm.cpu.x[1], 0)
@@ -4229,160 +4219,42 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertTrue(result.layout.bootArguments.contains("root=/dev/vda"))
     }
 
-    func testAndroidBootImageV4ExtractsKernelRamdiskAndCommandLine() throws {
-        let kernel: [UInt8] = [0xaa, 0xbb, 0xcc]
-        let ramdisk: [UInt8] = [0x11, 0x22, 0x33, 0x44]
-        var bytes = [UInt8](repeating: 0, count: 8192 + ramdisk.count)
-        bytes.replaceSubrange(0..<AndroidBootImage.magic.count, with: AndroidBootImage.magic)
-        putLittleEndian(UInt32(kernel.count), in: &bytes, at: 8)
-        putLittleEndian(UInt32(ramdisk.count), in: &bytes, at: 12)
-        putLittleEndian(1584, in: &bytes, at: 20)
-        putLittleEndian(4, in: &bytes, at: 40)
-        let commandLine = Array("androidboot.hardware=virtio".utf8)
-        bytes.replaceSubrange(44..<(44 + commandLine.count), with: commandLine)
-        bytes.replaceSubrange(4096..<(4096 + kernel.count), with: kernel)
-        bytes.replaceSubrange(8192..<(8192 + ramdisk.count), with: ramdisk)
-
-        let image = try AndroidBootImage(bytes: bytes)
-
-        XCTAssertEqual(image.headerVersion, 4)
-        XCTAssertEqual(image.kernel, kernel)
-        XCTAssertEqual(image.ramdisk, ramdisk)
-        XCTAssertEqual(image.commandLine, "androidboot.hardware=virtio")
-    }
-
-    func testAndroidVendorBootImageV4AssemblesRamdisksAndBootconfigTrailer() throws {
-        let pageSize = 2048
-        let headerSize = 2128
-        let vendorRamdisk: [UInt8] = [0x02, 0x21, 0x4c, 0x18, 0xaa]
-        let bootconfig = Array("androidboot.hardware=virtio\n".utf8)
-        let ramdiskStart = 4096
-        let tableStart = ramdiskStart + pageSize
-        let bootconfigStart = tableStart + pageSize
-        var bytes = [UInt8](repeating: 0, count: bootconfigStart + bootconfig.count)
-        bytes.replaceSubrange(0..<AndroidVendorBootImage.magic.count, with: AndroidVendorBootImage.magic)
-        putLittleEndian(4, in: &bytes, at: 8)
-        putLittleEndian(UInt32(pageSize), in: &bytes, at: 12)
-        putLittleEndian(UInt32(vendorRamdisk.count), in: &bytes, at: 24)
-        let commandLine = Array("binder.impl=rust".utf8)
-        bytes.replaceSubrange(28..<(28 + commandLine.count), with: commandLine)
-        putLittleEndian(UInt32(headerSize), in: &bytes, at: 2096)
-        putLittleEndian(108, in: &bytes, at: 2112)
-        putLittleEndian(1, in: &bytes, at: 2116)
-        putLittleEndian(108, in: &bytes, at: 2120)
-        putLittleEndian(UInt32(bootconfig.count), in: &bytes, at: 2124)
-        bytes.replaceSubrange(ramdiskStart..<(ramdiskStart + vendorRamdisk.count), with: vendorRamdisk)
-        putLittleEndian(UInt32(vendorRamdisk.count), in: &bytes, at: tableStart)
-        bytes.replaceSubrange(bootconfigStart..<(bootconfigStart + bootconfig.count), with: bootconfig)
-
-        let image = try AndroidVendorBootImage(bytes: bytes)
-        let assembled = image.assembledRamdisk(genericRamdisk: [0x1f, 0x8b])
-        let paddedBootconfig = bootconfig + Array(
-            repeating: 0,
-            count: (4 - (bootconfig.count & 3)) & 3
-        )
-        let trailerStart = vendorRamdisk.count + 2 + paddedBootconfig.count
-
-        XCTAssertEqual(image.headerVersion, 4)
-        XCTAssertEqual(image.commandLine, "binder.impl=rust")
-        XCTAssertEqual(Array(assembled.prefix(vendorRamdisk.count)), vendorRamdisk)
-        XCTAssertEqual(Array(assembled[vendorRamdisk.count..<(vendorRamdisk.count + 2)]), [0x1f, 0x8b])
-        XCTAssertEqual(Array(assembled[(vendorRamdisk.count + 2)..<trailerStart]), paddedBootconfig)
-        XCTAssertEqual(readLE32ForTest(assembled, at: trailerStart), UInt32(paddedBootconfig.count))
-        XCTAssertEqual(
-            readLE32ForTest(assembled, at: trailerStart + 4),
-            paddedBootconfig.reduce(UInt32(0)) { $0 + UInt32($1) }
-        )
-        XCTAssertEqual(String(decoding: assembled[(trailerStart + 8)...], as: UTF8.self), "#BOOTCONFIG\n")
-    }
-
-    func testLineageOSProfileStagesAndroidHandoff() throws {
+    func testAlpineBootStagesTwoCPUsWithPSCIAndSerialConsole() throws {
+        let profile = LinuxGuestProfile.generic
+        XCTAssertEqual(profile.recommendedVirtualCPUCount, 2)
+        XCTAssertEqual(profile.recommendedCounterTicksPerHostSecond, 24_000_000)
+        XCTAssertEqual(profile.recommendedSMPActiveCounterTicksPerHostSecond, 24_000_000)
         let machine = try MachineFactory.makeResearchMachine(
             memorySize: 32 * 1024 * 1024,
-            virtualCPUCount: LinuxGuestProfile.lineageOS.recommendedVirtualCPUCount
+            virtualCPUCount: profile.recommendedVirtualCPUCount
         )
-        let adapter = LineageOSBootAdapter(
-            artifacts: LinuxBootArtifacts(
-                kernelImage: [UInt8](repeating: 0x5a, count: 4096),
-                initrd: [0x01, 0x02, 0x03]
-            )
-        )
-
-        let result = try adapter.loadWithResult(into: machine.vm)
-
-        XCTAssertEqual(result.configuration.machineName, "arm64viz-lineageos")
-        XCTAssertEqual(result.layout.profile, .lineageOS)
-        XCTAssertTrue(result.layout.bootArguments.contains("androidboot.hardware=virtio"))
-        XCTAssertTrue(result.layout.bootArguments.contains("androidboot.console=ttyAMA0"))
-        XCTAssertEqual(machine.vm.cpu.x[0], result.layout.fdtLoadAddress)
-        let fdtText = String(decoding: result.deviceTreeBlob, as: UTF8.self)
-        XCTAssertTrue(fdtText.contains("android,firmware"))
-        XCTAssertTrue(fdtText.contains("android,fstab"))
-        XCTAssertTrue(fdtText.contains("first_stage_mount"))
-        XCTAssertTrue(fdtText.contains("/dev/block/by-name/metadata"))
-        XCTAssertTrue(fdtText.contains("cpu@0"))
-        XCTAssertTrue(fdtText.contains("cpu@1"))
-        XCTAssertTrue(fdtText.contains("cpu@2"))
-        XCTAssertTrue(fdtText.contains("cpu@3"))
-        XCTAssertTrue(fdtText.contains("enable-method"))
-        XCTAssertTrue(fdtText.contains("psci"))
-    }
-
-    func testLinuxProfilesRecommendInteractiveVCPUTopologies() {
-        XCTAssertEqual(LinuxGuestProfile.generic.recommendedVirtualCPUCount, 2)
-        XCTAssertEqual(LinuxGuestProfile.postmarketOS.recommendedVirtualCPUCount, 2)
-        XCTAssertEqual(LinuxGuestProfile.lineageOS.recommendedVirtualCPUCount, 4)
-        XCTAssertFalse(
-            LinuxGuestProfile.lineageOS.defaultBootArguments
-                .contains("console=tty0")
-        )
-        XCTAssertTrue(
-            LinuxGuestProfile.lineageOS.defaultBootArguments
-                .contains("loglevel=6")
-        )
-        XCTAssertFalse(
-            LinuxGuestProfile.lineageOS.defaultBootArguments
-                .contains(" quiet ")
-        )
-        XCTAssertFalse(
-            LinuxGuestProfile.lineageOS.defaultBootArguments
-                .contains("androidboot.low_perf=1")
-        )
-        XCTAssertEqual(
-            LinuxGuestProfile.lineageOS.recommendedCounterTicksPerHostSecond,
-            1_000_000
-        )
-        XCTAssertEqual(
-            LinuxGuestProfile.lineageOS
-                .recommendedSMPActiveCounterTicksPerHostSecond,
-            6_000_000
-        )
-        XCTAssertEqual(
-            LinuxGuestProfile.generic.recommendedCounterTicksPerHostSecond,
-            24_000_000
-        )
-    }
-
-    func testEmbeddedAndroidArgumentsCannotReenableFramebufferConsole() {
-        let fragments = ["console=ttyAMA0 loglevel=7", "rw console=tty0 bootconfig"]
-        XCTAssertEqual(LinuxGuestProfile.lineageOS.mergedBootArguments(fragments),
-                       "console=ttyAMA0 loglevel=7 rw bootconfig")
-        XCTAssertEqual(LinuxGuestProfile.generic.mergedBootArguments(fragments),
-                       "console=ttyAMA0 loglevel=7 rw console=tty0 bootconfig")
-    }
-
-    func testLineageOSProfileRequiresRamdisk() throws {
-        let machine = try MachineFactory.makeResearchMachine()
-        let adapter = LineageOSBootAdapter(
+        let result = try LinuxDirectBootAdapter(
             artifacts: LinuxBootArtifacts(kernelImage: [0x00])
-        )
+        ).loadWithResult(into: machine.vm)
 
-        XCTAssertThrowsError(try adapter.loadWithResult(into: machine.vm)) { error in
-            guard case VMError.unsupportedGuest = error else {
-                XCTFail("expected unsupportedGuest, got \(error)")
-                return
-            }
-        }
+        XCTAssertEqual(result.layout.profile, .generic)
+        XCTAssertNil(result.layout.initrdLoadAddress)
+        XCTAssertTrue(result.layout.bootArguments.contains("console=ttyAMA0"))
+        XCTAssertTrue(result.layout.bootArguments.contains("root=/dev/vda"))
+        let fdt = String(decoding: result.deviceTreeBlob, as: UTF8.self)
+        XCTAssertTrue(fdt.contains("cpu@0"))
+        XCTAssertTrue(fdt.contains("cpu@1"))
+        XCTAssertFalse(fdt.contains("cpu@2"))
+        XCTAssertTrue(fdt.contains("enable-method"))
+        XCTAssertTrue(fdt.contains("psci"))
+        XCTAssertFalse(fdt.contains("fstab"))
+    }
+
+    func testAlpineBootPreservesExplicitCommandLine() throws {
+        let machine = try MachineFactory.makeResearchMachine()
+        let arguments = "console=ttyAMA0 rdinit=/init console=tty0 rootwait"
+        let result = try LinuxDirectBootAdapter(
+            artifacts: LinuxBootArtifacts(kernelImage: [0], initrd: [0x42]),
+            bootArguments: arguments
+        ).loadWithResult(into: machine.vm)
+
+        XCTAssertEqual(result.layout.bootArguments, arguments)
+        XCTAssertTrue(String(decoding: result.deviceTreeBlob, as: UTF8.self).contains(arguments))
     }
 
     func testInstructionTraceRecordsUnsupportedInstruction() throws {
@@ -6431,7 +6303,7 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(machine.vm.instructionTrace[0].decode, "umaxp-vector")
     }
 
-    func testSIMDUnsignedMinPairwiseSupportsAndroidInit() throws {
+    func testSIMDUnsignedMinPairwise() throws {
         let machine = try MachineFactory.makeResearchMachine()
         let entry = ARM64VizMachineLayout.toyEntryPoint
         try machine.vm.loadBinary(littleEndianWords([
@@ -6570,11 +6442,11 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(machine.vm.instructionTrace[2].decode, "sshll2-s-to-d")
     }
 
-    func testSIMDPolynomialMultiplySupportsAndroidCryptoPath() throws {
+    func testSIMDPolynomialMultiply() throws {
         let machine = try MachineFactory.makeResearchMachine()
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let program = littleEndianWords([
-            0x0e23_e210, // pmull v16.8h, v16.8b, v3.8b (live Android instruction)
+            0x0e23_e210, // pmull v16.8h, v16.8b, v3.8b
             0x4e25_e083, // pmull2 v3.8h, v4.16b, v5.16b
             0xd440_0000
         ])
@@ -7596,7 +7468,6 @@ final class ARM64VizCoreTests: XCTestCase {
     func testNativeMemorySessionRetainsTLBAcrossRunsAndHonorsHostInvalidation() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let table0 = ARM64VizMachineLayout.ramBase + 0x1000
         let table1 = ARM64VizMachineLayout.ramBase + 0x2000
@@ -7661,7 +7532,6 @@ final class ARM64VizCoreTests: XCTestCase {
     func testNativeFastTLBIsInvalidatedWhenIRQEntersEL1() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        backend.setNativeDetailedMemoryStatisticsEnabled(true)
         let machine = try MachineFactory.makeResearchMachine(backend: backend)
         let table0 = ARM64VizMachineLayout.ramBase + 0x1000
         let table1 = ARM64VizMachineLayout.ramBase + 0x2000
@@ -8380,27 +8250,18 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertEqual(artifact.kind, .restrictedPackage)
     }
 
-    func testBootArtifactClassifierRecognizesAndroidBootPartitions() {
-        XCTAssertEqual(BootArtifactClassifier.classify(name: "boot.img"), .androidBootImage)
-        XCTAssertEqual(BootArtifactClassifier.classify(name: "init_boot.img"), .androidInitBootImage)
-        XCTAssertEqual(BootArtifactClassifier.classify(name: "vendor_boot.img"), .androidVendorBootImage)
-    }
-
-    func testBootAdapterRegistryPlansLineageOSPackedBootImage() {
-        let plans = BootAdapterRegistry.plans(for: [
-            BootArtifactDescriptor(name: "boot.img", byteCount: 64 * 1024 * 1024)
-        ])
-        let lineagePlan = plans.first { $0.adapter.identifier == "lineageos" }
-
-        XCTAssertEqual(lineagePlan?.matchesArtifacts, true)
-        XCTAssertEqual(lineagePlan?.canLaunchNow, false)
-        XCTAssertEqual(lineagePlan?.adapter.useCase, .lineageOS)
+    func testBootArtifactClassifierRecognizesBundledAlpineArtifacts() {
+        XCTAssertEqual(BootArtifactClassifier.classify(name: "Image"), .arm64KernelImage)
+        XCTAssertEqual(BootArtifactClassifier.classify(name: "initramfs-minimal-ttyinit.cpio"), .initrd)
+        XCTAssertEqual(BootArtifactClassifier.classify(name: "out/rootfs.ext4"), .rootFilesystem)
+        XCTAssertEqual(BootArtifactClassifier.classify(name: "disk.img"), .diskImage)
     }
 
     func testBootAdapterRegistryPlansLinuxDirectBoot() {
         let artifacts = [
             BootArtifactDescriptor(name: "Image", byteCount: 4096),
-            BootArtifactDescriptor(name: "initrd.cpio.gz", byteCount: 1024)
+            BootArtifactDescriptor(name: "initrd.cpio.gz", byteCount: 1024),
+            BootArtifactDescriptor(name: "rootfs.ext4", byteCount: 4096)
         ]
 
         let plans = BootAdapterRegistry.plans(for: artifacts)
@@ -8408,7 +8269,8 @@ final class ARM64VizCoreTests: XCTestCase {
 
         XCTAssertEqual(linuxPlan?.matchesArtifacts, true)
         XCTAssertEqual(linuxPlan?.canLaunchNow, false)
-        XCTAssertEqual(linuxPlan?.warnings, ["adapter can prepare VM state; full guest execution awaits Linux-grade MMU/device/interrupt completeness"])
+        XCTAssertEqual(linuxPlan?.adapter.optionalArtifactKinds.contains(.rootFilesystem), true)
+        XCTAssertEqual(plans.filter { $0.matchesArtifacts }.map { $0.adapter.identifier }, ["linux-direct"])
     }
 
     func testBootAdapterRegistryExcludesRemovedJavaScriptOS() {
@@ -8753,13 +8615,6 @@ final class ARM64VizCoreTests: XCTestCase {
         bytes.append(UInt8((value >> 16) & 0xff))
         bytes.append(UInt8((value >> 8) & 0xff))
         bytes.append(UInt8(value & 0xff))
-    }
-
-    private func putLittleEndian(_ value: UInt32, in bytes: inout [UInt8], at offset: Int) {
-        bytes[offset] = UInt8(value & 0xff)
-        bytes[offset + 1] = UInt8((value >> 8) & 0xff)
-        bytes[offset + 2] = UInt8((value >> 16) & 0xff)
-        bytes[offset + 3] = UInt8((value >> 24) & 0xff)
     }
 
     private final class FakeOutboundTCPConnection: VirtIOOutboundTCPConnection {

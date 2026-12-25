@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 import sys
-import measure
+import artifact_tools
 
 
 def main():
@@ -50,9 +50,9 @@ def main():
                         'established_steps_by_subtraction': r['steps'] - d['prototype_steps'],
                         'validations': d['validations'], 'checkpoints': r['checkpoints'],
                         'superblocks': r['superblocks'], 'status_hist': d['status_hist']})
-    measure.write_json(output / 'verification-audit.json', {'passed': True, 'records': len(rows),
+    artifact_tools.write_json(output / 'verification-audit.json', {'passed': True, 'records': len(rows),
         'prefix_cases': len(rows) - len(ledgers), 'million_step_ledgers': len(ledgers),
-        'verification_sha256': measure.sha(output / 'verification.jsonl'), 'ledger_summary': ledgers})
+        'verification_sha256': artifact_tools.sha(output / 'verification.jsonl'), 'ledger_summary': ledgers})
     print('PASS', len(rows), 'records;', len(ledgers), 'independent million-step ledgers')
 
 

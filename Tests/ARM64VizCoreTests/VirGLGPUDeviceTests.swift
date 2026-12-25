@@ -1,4 +1,4 @@
-import ARM64VizNative
+import ARM64VizDevices
 import XCTest
 @testable import ARM64VizCore
 
@@ -211,27 +211,26 @@ final class VirGLGPUDeviceTests: XCTestCase {
         XCTAssertEqual(value(disabled.process(request: command(0x0101, body: [1, 2, 2, 2]), memory: memory)), 0x1100)
     }
 
+    func testTwoDimensionalGuestRetainsItsOwnResourcePath() {
+        let renderer = Renderer()
+        let gpu = VirtIOGPUDevice(width: 2, height: 2, virglRenderer: renderer)
+        let memory = PhysicalMemory(base: 0x1000, size: 0x4000)
+        XCTAssertTrue(gpu.supportsVirGL)
+        let create = command(0x0101, body: [1, 2, 2, 2])
+        XCTAssertEqual(value(gpu.process(request: create, memory: memory, negotiatedFeatures: 0)), 0x1100)
+        XCTAssertTrue(renderer.events.isEmpty)
+        XCTAssertEqual(value(gpu.process(request: command(0x0108, body: [0, 0]),
+                                         memory: memory, negotiatedFeatures: 0)), 0x1200)
+    }
+
     func testRealMetalCommandsReachExistingGuestDisplaySurface() throws {
-        guard let frameworks = ProcessInfo.processInfo.environment["PINECONE_VIRGL_TEST_FRAMEWORKS"] else {
-            throw XCTSkip("Set PINECONE_VIRGL_TEST_FRAMEWORKS to run the real Metal integration")
+        let frameworks = ProcessInfo.processInfo.environment["PINECONE_VIRGL_TEST_FRAMEWORKS"]
+            ?? Bundle.main.privateFrameworksPath
+        guard let frameworks,
+              FileManager.default.fileExists(atPath: "\(frameworks)/virglrenderer.1.framework/virglrenderer.1") else {
+            throw XCTSkip("The VirGL Metal test frameworks are absent")
         }
-        // Reproduce selecting Alpine after an Android run in the same host
-        // process: the Android opt-in remains set, but the default VM must keep
-        // its 2D features and must not even claim the singleton renderer.
-        let previousEnabled = ProcessInfo.processInfo.environment["PINECONE_VIRGL"]
-        let previousDirectory = ProcessInfo.processInfo.environment["PINECONE_VIRGL_LIBRARY_DIRECTORY"]
-        setenv("PINECONE_VIRGL", "1", 1)
-        setenv("PINECONE_VIRGL_LIBRARY_DIRECTORY", frameworks, 1)
-        defer {
-            if let previousEnabled { setenv("PINECONE_VIRGL", previousEnabled, 1) }
-            else { unsetenv("PINECONE_VIRGL") }
-            if let previousDirectory { setenv("PINECONE_VIRGL_LIBRARY_DIRECTORY", previousDirectory, 1) }
-            else { unsetenv("PINECONE_VIRGL_LIBRARY_DIRECTORY") }
-        }
-        let alpine = try MachineFactory.makeResearchMachine()
-        XCTAssertEqual(try alpine.virtioDisplay.read(offset: 0x10, width: .word) & 1, 0)
-        XCTAssertEqual(try alpine.virtioDisplay.read(offset: 0x10c, width: .word), 0)
-        let renderer = try NativeVirGLRenderer(frameworkDirectory: frameworks)
+        let renderer = try XCTUnwrap(NativeVirGLRenderer.discover(in: frameworks))
         XCTAssertTrue(renderer.name.contains("Metal"))
         let gpu = VirtIOGPUDevice(width: 2, height: 2, virglRenderer: renderer)
         let memory = PhysicalMemory(base: 0x1000, size: 0x4000)
@@ -246,7 +245,7 @@ final class VirGLGPUDeviceTests: XCTestCase {
         XCTAssertEqual(Array(frame.pixels.prefix(8)), [0, 0, 255, 255, 0, 0, 255, 255])
 
         // Upload vertices after attaching backing, using the embedded transfer
-        // Mesa uses in Android. Without refreshing the shadow iovec these stay
+        // from Mesa. Without refreshing the shadow iovec these stay
         // zero and the triangle has no area, leaving the red clear unchanged.
         XCTAssertEqual(value(gpu.process(request: command(0x0204,
             body: [8, 0, 64, 16, 48, 1, 1, 1, 0, 0, 0, 0]), memory: memory)), 0x1100)

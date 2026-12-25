@@ -23,18 +23,42 @@ final class ParallelVCPUClockTests: XCTestCase {
     }
 
     func testClusterResetRestoresBootClockAndLeavesCNTFRQUnchanged() throws {
-        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2,
-            parallelVCPUExecution: true, parallelCounterTicksPerHostSecond: 1_000_000,
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2, parallelCounterTicksPerHostSecond: 1_000_000,
             parallelActiveCounterTicksPerHostSecond: 6_000_000)
         let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
         defer { cluster.stop() }
-        let interactiveRate = LinuxGuestProfile.lineageOS.recommendedInteractiveCounterTicksPerHostSecond
-        cluster.setCounterTicksPerHostSecond(interactiveRate)
+        cluster.setCounterTicksPerHostSecond(12_000_000)
         XCTAssertEqual(cluster.counterTicksPerHostSecond, 12_000_000)
         XCTAssertEqual(machine.vm.systemRegisters.rawValue(for: ARM64SystemRegister.cntfrqEL0), 24_000_000)
         cluster.setCounterTicksPerHostSecond(0)
         XCTAssertEqual(cluster.counterTicksPerHostSecond, 12_000_000)
         machine.vm.reset(entryPoint: ARM64VizMachineLayout.toyEntryPoint)
         XCTAssertEqual(cluster.counterTicksPerHostSecond, 1_000_000)
+    }
+
+    func testSingleVCPUClockWaitsWithoutFastForwardingAndRestoresBootRate() throws {
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 1)
+        let vm = machine.vm
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        try vm.memory.write32(0xd503_207f, at: entry) // wfi
+        vm.reset(entryPoint: entry)
+        vm.configureSingleVCPUCounter(ticksPerHostSecond: 8_000_000)
+        vm.writeSystemRegister(ARM64SystemRegister.cntpCvalEL0, value: 48_000_000)
+        vm.writeSystemRegister(ARM64SystemRegister.cntpCtlEL0, value: 1)
+        XCTAssertEqual(try vm.run(maxSteps: 32).stopReason, .yielded)
+        XCTAssertTrue(vm.activeVirtualCPUIsWaitingForInterrupt)
+        XCTAssertEqual(try vm.run(maxSteps: 32).steps, 0)
+        XCTAssertEqual(vm.timerFastForwardCount, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(vm.hostTimerWaitNanoseconds), 0)
+
+        let before = try XCTUnwrap(vm.nativeCounterClock)
+        vm.setSingleVCPUCounterRate(12_000_000)
+        let after = try XCTUnwrap(vm.nativeCounterClock)
+        XCTAssertEqual(after.frequency, 12_000_000)
+        XCTAssertGreaterThanOrEqual(after.counter_anchor, before.counter_anchor)
+        XCTAssertEqual(vm.systemRegisters.rawValue(for: ARM64SystemRegister.cntfrqEL0), 24_000_000)
+        vm.reset(entryPoint: entry)
+        XCTAssertEqual(vm.hostCounterTicksPerSecond, 8_000_000)
+        XCTAssertFalse(vm.activeVirtualCPUIsWaitingForInterrupt)
     }
 }

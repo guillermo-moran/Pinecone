@@ -1,0 +1,1890 @@
+{
+  "schemaVersion": 1,
+  "dictionaryVersion": "0d86c91c74069356",
+  "entries": [
+    {
+      "token": 1,
+      "guestInstructions": 2,
+      "operations": [
+        "ADDI",
+        "ADDI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 2,
+      "guestInstructions": 3,
+      "operations": [
+        "ADD_LSL",
+        "ADDI",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read",
+          "shift:in_width"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 3,
+      "guestInstructions": 2,
+      "operations": [
+        "ADD_LSL",
+        "ADDI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read",
+          "shift:in_width"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 4,
+      "guestInstructions": 2,
+      "operations": [
+        "MOV",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 5,
+      "guestInstructions": 3,
+      "operations": [
+        "SUB",
+        "ADDI",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 6,
+      "guestInstructions": 2,
+      "operations": [
+        "MOV",
+        "MOVZ"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 7,
+      "guestInstructions": 2,
+      "operations": [
+        "SUB",
+        "ADDI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 8,
+      "guestInstructions": 4,
+      "operations": [
+        "MOV",
+        "ADD",
+        "ADD",
+        "SUB"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 13,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 9,
+      "guestInstructions": 2,
+      "operations": [
+        "ADDI",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 10,
+      "guestInstructions": 3,
+      "operations": [
+        "MOV",
+        "ADD",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 11,
+      "guestInstructions": 2,
+      "operations": [
+        "SUBI",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 12,
+      "guestInstructions": 3,
+      "operations": [
+        "ADD",
+        "ADD",
+        "SUB"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 13,
+      "guestInstructions": 2,
+      "operations": [
+        "ADD",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 14,
+      "guestInstructions": 2,
+      "operations": [
+        "ADD",
+        "SUB"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 15,
+      "guestInstructions": 2,
+      "operations": [
+        "MOV",
+        "ADDI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 16,
+      "guestInstructions": 2,
+      "operations": [
+        "SUB",
+        "SUB"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 17,
+      "guestInstructions": 3,
+      "operations": [
+        "SUB",
+        "ADDI",
+        "SMULL"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write_x",
+          "rn:read_w",
+          "rm:read_w"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 18,
+      "guestInstructions": 2,
+      "operations": [
+        "MOVZ",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 19,
+      "guestInstructions": 3,
+      "operations": [
+        "SUB",
+        "SUB",
+        "ASRI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "shift:in_width"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 20,
+      "guestInstructions": 2,
+      "operations": [
+        "ADDI",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 21,
+      "guestInstructions": 3,
+      "operations": [
+        "MOV",
+        "MOVZ",
+        "SUBI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 22,
+      "guestInstructions": 3,
+      "operations": [
+        "MOVZ",
+        "ADDI",
+        "MOVK"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:read_write",
+          "imm:u16_lane"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 23,
+      "guestInstructions": 3,
+      "operations": [
+        "MOV",
+        "ADDI",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 24,
+      "guestInstructions": 3,
+      "operations": [
+        "MOVZ",
+        "MOV",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 25,
+      "guestInstructions": 2,
+      "operations": [
+        "MOVZ",
+        "SUBI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 26,
+      "guestInstructions": 4,
+      "operations": [
+        "SUBI",
+        "MOV",
+        "MOV",
+        "ORR"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 13,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 27,
+      "guestInstructions": 3,
+      "operations": [
+        "ADDI",
+        "ADDI",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 28,
+      "guestInstructions": 2,
+      "operations": [
+        "ADDI",
+        "MOVZ"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 29,
+      "guestInstructions": 2,
+      "operations": [
+        "AND",
+        "ADDI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 30,
+      "guestInstructions": 3,
+      "operations": [
+        "MOVZ",
+        "SUBI",
+        "AND"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 31,
+      "guestInstructions": 2,
+      "operations": [
+        "MOV",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 32,
+      "guestInstructions": 3,
+      "operations": [
+        "MOV",
+        "MOV",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 33,
+      "guestInstructions": 3,
+      "operations": [
+        "ADDI",
+        "MOVZ",
+        "LSRI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "shift:in_width"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 34,
+      "guestInstructions": 3,
+      "operations": [
+        "ADDI",
+        "ADDI",
+        "ADDI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 35,
+      "guestInstructions": 2,
+      "operations": [
+        "ADDI",
+        "SMULL"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write_x",
+          "rn:read_w",
+          "rm:read_w"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 36,
+      "guestInstructions": 2,
+      "operations": [
+        "ADD_LSL",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read",
+          "shift:in_width"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 37,
+      "guestInstructions": 2,
+      "operations": [
+        "SUB",
+        "ASRI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "shift:in_width"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 38,
+      "guestInstructions": 3,
+      "operations": [
+        "SUBI",
+        "MOV",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 39,
+      "guestInstructions": 2,
+      "operations": [
+        "MOVZ",
+        "MOVK"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:read_write",
+          "imm:u16_lane"
+        ]
+      ],
+      "guards": [
+        "ops[1].rd == ops[0].rd && ops[1].width == ops[0].width"
+      ],
+      "estimatedCost": 7,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": true,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 40,
+      "guestInstructions": 3,
+      "operations": [
+        "MOVZ",
+        "MOVK",
+        "MOVK"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:read_write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:read_write",
+          "imm:u16_lane"
+        ]
+      ],
+      "guards": [
+        "ops[1].rd == ops[0].rd && ops[1].width == ops[0].width",
+        "ops[2].rd == ops[0].rd && ops[2].width == ops[0].width"
+      ],
+      "estimatedCost": 8,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": true,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 41,
+      "guestInstructions": 4,
+      "operations": [
+        "MOVZ",
+        "MOVK",
+        "MOVK",
+        "MOVK"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:read_write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:read_write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:read_write",
+          "imm:u16_lane"
+        ]
+      ],
+      "guards": [
+        "ops[1].rd == ops[0].rd && ops[1].width == ops[0].width",
+        "ops[2].rd == ops[0].rd && ops[2].width == ops[0].width",
+        "ops[3].rd == ops[0].rd && ops[3].width == ops[0].width"
+      ],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": true,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 42,
+      "guestInstructions": 4,
+      "operations": [
+        "ADDI",
+        "SMULL",
+        "LSRI",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write_x",
+          "rn:read_w",
+          "rm:read_w"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "shift:in_width"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 13,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 43,
+      "guestInstructions": 3,
+      "operations": [
+        "SMULL",
+        "LSRI",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write_x",
+          "rn:read_w",
+          "rm:read_w"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "shift:in_width"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 44,
+      "guestInstructions": 2,
+      "operations": [
+        "LSRI",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "shift:in_width"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 45,
+      "guestInstructions": 3,
+      "operations": [
+        "ASRI",
+        "SUB_ASR",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "shift:in_width"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read",
+          "shift:in_width"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 46,
+      "guestInstructions": 2,
+      "operations": [
+        "SUB_ASR",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read",
+          "shift:in_width"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 47,
+      "guestInstructions": 3,
+      "operations": [
+        "MOV",
+        "MOV",
+        "ORR"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 48,
+      "guestInstructions": 2,
+      "operations": [
+        "MOV",
+        "ORR"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 49,
+      "guestInstructions": 2,
+      "operations": [
+        "MOVZ",
+        "ADDI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 50,
+      "guestInstructions": 2,
+      "operations": [
+        "ADDI",
+        "MOVK"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:read_write",
+          "imm:u16_lane"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 51,
+      "guestInstructions": 2,
+      "operations": [
+        "ADD",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 52,
+      "guestInstructions": 2,
+      "operations": [
+        "SUBI",
+        "LSRI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "shift:in_width"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 53,
+      "guestInstructions": 2,
+      "operations": [
+        "SUBI",
+        "AND"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 54,
+      "guestInstructions": 2,
+      "operations": [
+        "MOVZ",
+        "MOVZ"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 55,
+      "guestInstructions": 2,
+      "operations": [
+        "MOVZ",
+        "LSRI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "shift:in_width"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 56,
+      "guestInstructions": 3,
+      "operations": [
+        "ADDI",
+        "MOV",
+        "MOVZ"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 57,
+      "guestInstructions": 2,
+      "operations": [
+        "SUBI",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 58,
+      "guestInstructions": 3,
+      "operations": [
+        "SUB",
+        "MOV",
+        "LSRI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "shift:in_width"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 59,
+      "guestInstructions": 4,
+      "operations": [
+        "MOV",
+        "MOV",
+        "ADDI",
+        "ADD"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 13,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 60,
+      "guestInstructions": 2,
+      "operations": [
+        "SUB",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rn:read",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 61,
+      "guestInstructions": 2,
+      "operations": [
+        "ADRP",
+        "ADDI"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write_x",
+          "pc:read_page",
+          "offset:s21_pages"
+        ],
+        [
+          "rd:write",
+          "rn:read",
+          "imm:u12_lsl0_12"
+        ]
+      ],
+      "guards": [
+        "ops[1].rn == ops[0].rd && ops[1].width == 64"
+      ],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 62,
+      "guestInstructions": 2,
+      "operations": [
+        "CMPI",
+        "BCOND"
+      ],
+      "normalizedOperands": [
+        [
+          "rn:read",
+          "imm:u12_lsl0_12",
+          "nzcv:write"
+        ],
+        [
+          "cond:u4",
+          "nzcv:read",
+          "offset:s19_words",
+          "pc:conditional_branch"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": true,
+      "nextPC": "conditional"
+    },
+    {
+      "token": 63,
+      "guestInstructions": 3,
+      "operations": [
+        "MOV",
+        "MOVZ",
+        "MOV"
+      ],
+      "normalizedOperands": [
+        [
+          "rd:write",
+          "rm:read"
+        ],
+        [
+          "rd:write",
+          "imm:u16_lane"
+        ],
+        [
+          "rd:write",
+          "rm:read"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 11,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": false,
+      "nextPC": "fallthrough"
+    },
+    {
+      "token": 64,
+      "guestInstructions": 2,
+      "operations": [
+        "CMPR",
+        "BCOND"
+      ],
+      "normalizedOperands": [
+        [
+          "rn:read",
+          "rm:read",
+          "nzcv:write"
+        ],
+        [
+          "cond:u4",
+          "nzcv:read",
+          "offset:s19_words",
+          "pc:conditional_branch"
+        ]
+      ],
+      "guards": [],
+      "estimatedCost": 9,
+      "readsMemory": false,
+      "writesMemory": false,
+      "constantFold": false,
+      "writesNZCV": true,
+      "nextPC": "conditional"
+    }
+  ]
+}

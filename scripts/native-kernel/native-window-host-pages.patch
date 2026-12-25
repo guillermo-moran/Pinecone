@@ -1,0 +1,83 @@
+diff --git a/darwin/runtime/native_kernel_layout.cpp b/darwin/runtime/native_kernel_layout.cpp
+index b00353c..d650870 100644
+--- a/darwin/runtime/native_kernel_layout.cpp
++++ b/darwin/runtime/native_kernel_layout.cpp
+@@ -173,11 +173,19 @@ NativeKernelLayout reserve_native_kernel_window(
+ 	 * told. The loader and guest RAM map over the reservation in place.
+ 	 */
+ 	const std::size_t reservation = host_reservation_length(length);
+-	void *reserved = mmap(reinterpret_cast<void *>(geometry.window_start),
+-		reservation, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1,
+-		0);
++	/* A 4 KiB guest geometry need not begin on a 16 KiB host page.
++	 * mmap rounds such a hint upward, which is not the address compared
++	 * below. Anywhere placement admits a host-page-aligned base: align the
++	 * hint down first and retain the same guest window length at that base.
++	 * Exact placement must still name precisely the requested address.
++	 */
++	const auto host_page = static_cast<std::uintptr_t>(getpagesize());
++	const auto hint = placement == WindowPlacement::anywhere ?
++		geometry.window_start & ~(host_page - 1U) : geometry.window_start;
++	void *reserved = mmap(reinterpret_cast<void *>(hint), reservation,
++		PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+ 	if (reserved != MAP_FAILED &&
+-	    reinterpret_cast<std::uintptr_t>(reserved) != geometry.window_start) {
++	    reinterpret_cast<std::uintptr_t>(reserved) != hint) {
+ 		munmap(reserved, reservation);
+ 		reserved = placement == WindowPlacement::exact ? MAP_FAILED :
+ 			mmap(nullptr, reservation, PROT_NONE,
+diff --git a/tests/unit/emulator/emulator_options_tests.cpp b/tests/unit/emulator/emulator_options_tests.cpp
+index d20bea7..bf5a9cf 100644
+--- a/tests/unit/emulator/emulator_options_tests.cpp
++++ b/tests/unit/emulator/emulator_options_tests.cpp
+@@ -605,6 +605,42 @@ void test_process_native_window_is_one_reservation()
+ 		"an invalid geometry took the process's window");
+ }
+ 
++/* The guest geometry is 4 KiB-aligned; a host-page reservation must not
++ * reject the address solely because Darwin rounded an unaligned hint. */
++void test_native_window_accepts_host_page_alignment()
++{
++	constexpr std::uint64_t gib = 1024ULL * 1024ULL * 1024ULL;
++	const auto geometry =
++		uml::runtime::DeviceNativeKernelGeometry::derive(2U * gib);
++	const auto host_page = static_cast<std::uintptr_t>(getpagesize());
++	const auto aligned = geometry.window_start & ~(host_page - 1U);
++	const auto length = geometry.window_end - geometry.window_start;
++	if (geometry.window_start != aligned) {
++		require(!uml::runtime::reserve_native_kernel_window(geometry,
++				uml::runtime::WindowPlacement::exact).valid,
++			"exact placement accepted a rounded host-page address");
++	}
++	const auto window = uml::runtime::reserve_native_kernel_window(
++		geometry, uml::runtime::WindowPlacement::anywhere);
++	require(window.valid && window.reserved &&
++		window.window_start == aligned &&
++		window.window_end - window.window_start == length &&
++		window.load_bias == aligned - DARWIN_UML_NATIVE_LINK_ADDRESS,
++		"anywhere placement rejected a host-aligned guest geometry");
++	const auto reservation = (length + host_page - 1U) & ~(host_page - 1U);
++	void *const first = reinterpret_cast<void *>(window.window_start);
++	require(mprotect(first, host_page, PROT_READ | PROT_WRITE) == 0,
++		"could not prepare the existing mapping sentinel");
++	auto *const sentinel = static_cast<std::uint64_t *>(first);
++	*sentinel = 0x6755657374506167ULL;
++	const auto occupied = uml::runtime::reserve_native_kernel_window(
++		window, uml::runtime::WindowPlacement::exact);
++	require(!occupied.valid && *sentinel == 0x6755657374506167ULL,
++		"an exact reservation replaced an existing mapping");
++	require(munmap(first, reservation) == 0,
++		"could not release the standalone window test reservation");
++}
++
+ void test_guest_cpu_count_matches_kernel_policy()
+ {
+ 	const auto online = sysconf(_SC_NPROCESSORS_ONLN);
+@@ -772,6 +808,7 @@ int main()
+ 		test_guest_hibernation_option();
+ 		test_session_record_option();
+ 		test_scalable_native_kernel_layout_geometry();
++		test_native_window_accepts_host_page_alignment();
+ 		test_process_native_window_is_one_reservation();
+ 		test_guest_cpu_count_matches_kernel_policy();
+ 		test_application_default_cpu_count_is_the_physical_cores_at_most_eight();

@@ -1,0 +1,128 @@
+diff --git a/dependencies/build-ios-network.sh b/dependencies/build-ios-network.sh
+index 178937e..81b69fb 100755
+--- a/dependencies/build-ios-network.sh
++++ b/dependencies/build-ios-network.sh
+@@ -12,7 +12,7 @@ PREFIX=${UML_IOS_NETWORK_DEPENDENCY_PREFIX:-}
+ WORK_ROOT=${UML_IOS_NETWORK_DEPENDENCY_BUILD_ROOT:-"$ROOT_DIR/.build/dependency-build/ios-network"}
+ VERIFY_SCRIPT="$ROOT_DIR/dependencies/cmake/VerifyIosNetworkPrefix.cmake"
+ JOBS=${UML_IOS_NETWORK_DEPENDENCY_JOBS:-8}
+-DEPLOYMENT_TARGET=27.0
++DEPLOYMENT_TARGET=26.2
+ PLATFORM=ios-simulator
+ VERIFY_ONLY=0
+ 
+diff --git a/dependencies/cmake/VerifyIosNetworkPrefix.cmake b/dependencies/cmake/VerifyIosNetworkPrefix.cmake
+index e880d5b..22c49b4 100644
+--- a/dependencies/cmake/VerifyIosNetworkPrefix.cmake
++++ b/dependencies/cmake/VerifyIosNetworkPrefix.cmake
+@@ -52,5 +52,5 @@ uml_verify_provenance_copy(
+ foreach(_archive IN ITEMS
+         libpcre2-8.a libffi.a libintl.a libglib-2.0.a libslirp.a)
+     uml_verify_apple_binary(PATH "${PREFIX}/lib/${_archive}"
+-        PLATFORM ${_mach_platform} MINOS 27.0)
++        PLATFORM ${_mach_platform} MINOS 26.2)
+ endforeach()
+diff --git a/dependencies/cmake/VerifyIosStaticXCFramework.cmake b/dependencies/cmake/VerifyIosStaticXCFramework.cmake
+index d0952f4..08cbd4a 100644
+--- a/dependencies/cmake/VerifyIosStaticXCFramework.cmake
++++ b/dependencies/cmake/VerifyIosStaticXCFramework.cmake
+@@ -64,7 +64,7 @@ function(uml_verify_ios_static_xcframework)
+             set(_mach_platform 7)
+         endif()
+         uml_verify_apple_binary(PATH "${_archive}"
+-            PLATFORM ${_mach_platform} MINOS 27.0)
++            PLATFORM ${_mach_platform} MINOS 26.2)
+ 
+         execute_process(
+             COMMAND nm -g "${_archive}"
+diff --git a/dependencies/ios-static-xcframework.sh b/dependencies/ios-static-xcframework.sh
+index b3b0417..51285bb 100644
+--- a/dependencies/ios-static-xcframework.sh
++++ b/dependencies/ios-static-xcframework.sh
+@@ -13,7 +13,7 @@
+ # to fill.
+ 
+ SOURCE_ROOT=${UML_DEPENDENCY_SOURCE_ROOT:-"$ROOT_DIR/external/sources"}
+-DEPLOYMENT_TARGET=27.0
++DEPLOYMENT_TARGET=26.2
+ VERIFY_ONLY=0
+ 
+ fail()
+diff --git a/dependencies/platforms/ios-device-compression-arm64.tsv b/dependencies/platforms/ios-device-compression-arm64.tsv
+index 9acca6b..434765d 100644
+--- a/dependencies/platforms/ios-device-compression-arm64.tsv
++++ b/dependencies/platforms/ios-device-compression-arm64.tsv
+@@ -3,7 +3,7 @@ field	value
+ format	1
+ platform	ios
+ architecture	arm64
+-deployment_target	27.0
++deployment_target	26.2
+ linkage	static
+ components	zstd-decompression
+ source_manifest	dependencies/manifest.tsv
+diff --git a/dependencies/platforms/ios-device-network-arm64.tsv b/dependencies/platforms/ios-device-network-arm64.tsv
+index 452c8b1..4c595ab 100644
+--- a/dependencies/platforms/ios-device-network-arm64.tsv
++++ b/dependencies/platforms/ios-device-network-arm64.tsv
+@@ -3,7 +3,7 @@ field	value
+ format	2
+ platform	ios
+ architecture	arm64
+-deployment_target	27.0
++deployment_target	26.2
+ linkage	static
+ components	pcre2,libffi,proxy-libintl,glib-ios,gvdb,libslirp
+ source_manifest	dependencies/manifest.tsv
+diff --git a/dependencies/platforms/ios-device-storage-arm64.tsv b/dependencies/platforms/ios-device-storage-arm64.tsv
+index 8eecdea..2b32dac 100644
+--- a/dependencies/platforms/ios-device-storage-arm64.tsv
++++ b/dependencies/platforms/ios-device-storage-arm64.tsv
+@@ -3,7 +3,7 @@ field	value
+ format	1
+ platform	ios
+ architecture	arm64
+-deployment_target	27.0
++deployment_target	26.2
+ linkage	static
+ components	gptfdisk-core
+ source_manifest	dependencies/manifest.tsv
+diff --git a/dependencies/platforms/ios-simulator-compression-arm64.tsv b/dependencies/platforms/ios-simulator-compression-arm64.tsv
+index 6f4aa5b..fe41e66 100644
+--- a/dependencies/platforms/ios-simulator-compression-arm64.tsv
++++ b/dependencies/platforms/ios-simulator-compression-arm64.tsv
+@@ -3,7 +3,7 @@ field	value
+ format	1
+ platform	ios-simulator
+ architecture	arm64
+-deployment_target	27.0
++deployment_target	26.2
+ linkage	static
+ components	zstd-decompression
+ source_manifest	dependencies/manifest.tsv
+diff --git a/dependencies/platforms/ios-simulator-network-arm64.tsv b/dependencies/platforms/ios-simulator-network-arm64.tsv
+index 188f371..65fe7f4 100644
+--- a/dependencies/platforms/ios-simulator-network-arm64.tsv
++++ b/dependencies/platforms/ios-simulator-network-arm64.tsv
+@@ -3,7 +3,7 @@ field	value
+ format	2
+ platform	ios-simulator
+ architecture	arm64
+-deployment_target	27.0
++deployment_target	26.2
+ linkage	static
+ components	pcre2,libffi,proxy-libintl,glib-ios,gvdb,libslirp
+ source_manifest	dependencies/manifest.tsv
+diff --git a/dependencies/platforms/ios-simulator-storage-arm64.tsv b/dependencies/platforms/ios-simulator-storage-arm64.tsv
+index c5d9c9a..b470b8e 100644
+--- a/dependencies/platforms/ios-simulator-storage-arm64.tsv
++++ b/dependencies/platforms/ios-simulator-storage-arm64.tsv
+@@ -3,7 +3,7 @@ field	value
+ format	1
+ platform	ios-simulator
+ architecture	arm64
+-deployment_target	27.0
++deployment_target	26.2
+ linkage	static
+ components	gptfdisk-core
+ source_manifest	dependencies/manifest.tsv

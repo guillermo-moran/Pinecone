@@ -88,14 +88,17 @@ final class NativeLSEAtomicTests: XCTestCase {
         var pc: UInt64 = 0x8000
         var pstate: UInt64 = 0
         var halted: UInt8 = 0
+        let read: AVZNativeMemoryReadCallback = avz_native_fast_memory_read
+        let write: AVZNativeMemoryWriteCallback = avz_native_fast_memory_write
+        let canAccess: AVZNativeMemoryCanAccessCallback = avz_native_fast_memory_can_access
         return withUnsafeMutablePointer(to: &instruction) { instructionPointer in
             registers.withUnsafeMutableBufferPointer { registerBuffer in
                 avz_native_run_threaded_decoded_block_registers(
                     instructionPointer, 1, 0x8000, 1,
                     registerBuffer.baseAddress, &sp, &pc, &pstate, &halted,
-                    fastPath == nil ? nil : avz_native_fast_memory_read,
-                    fastPath == nil ? nil : avz_native_fast_memory_write,
-                    fastPath == nil ? nil : avz_native_fast_memory_can_access,
+                    fastPath == nil ? nil : read,
+                    fastPath == nil ? nil : write,
+                    fastPath == nil ? nil : canAccess,
                     nil,
                     fastPath.map(UnsafeMutableRawPointer.init)
                 )

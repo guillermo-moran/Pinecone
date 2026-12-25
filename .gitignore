@@ -129,7 +129,7 @@ fastlane/test_output
 !Tests/**/Fixtures/**/*.raw
 !Tests/**/Fixtures/**/*.qcow2
 
-# Android build output accidentally directed into the repository root
+# Ad-hoc build output in the repository root
 /out/
 
 # Ad-hoc captures in the root; curated experiment evidence remains visible

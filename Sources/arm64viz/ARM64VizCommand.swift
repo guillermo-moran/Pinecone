@@ -22,12 +22,8 @@ struct ARM64VizCommand {
             try benchmarkNative(arguments: arguments)
         case "prepare-linux":
             try prepareLinux(arguments: arguments)
-        case "prepare-lineageos":
-            try prepareLinux(arguments: arguments + ["--lineageos"])
         case "run-linux-trace":
             try runLinuxTrace(arguments: arguments)
-        case "run-lineageos-trace":
-            try runLinuxTrace(arguments: arguments + ["--lineageos"])
         case "diff-linux-blocks":
             try diffLinuxBlocks(arguments: arguments)
         case "audit-instructions":
@@ -104,6 +100,7 @@ struct ARM64VizCommand {
         let warmupSteps = min(2_000_000, requestedSteps)
         _ = try machine.vm.run(maxSteps: warmupSteps)
         let totalsBefore = backend.executionTotals()
+        let aceBefore = backend.performanceSnapshot().ace
         let start = DispatchTime.now().uptimeNanoseconds
         let result = try machine.vm.run(maxSteps: requestedSteps)
         let elapsed = DispatchTime.now().uptimeNanoseconds &- start
@@ -124,6 +121,12 @@ struct ARM64VizCommand {
             millionsPerSecond,
             result.stopReason.description
         ))
+        if let before = aceBefore, let after = backend.performanceSnapshot().ace {
+            print("ace tokens=\(after.tokenDispatches - before.tokenDispatches) " +
+                  "fusedSteps=\(after.fusedSteps - before.fusedSteps) " +
+                  "loopIterations=\(after.loopIterations - before.loopIterations) " +
+                  "cacheBytes=\(after.cacheBytes)")
+        }
     }
 
     private static func prepareLinux(arguments: [String]) throws {
@@ -173,15 +176,11 @@ struct ARM64VizCommand {
         let machine = prepared.machine
         defer { machine.parallelVCPUCluster?.stop() }
         let result = prepared.loadResult
-        let isLineageOS = result.layout.profile == .lineageOS
         try dumpGeneratedDTBIfRequested(result.deviceTreeBlob, arguments: arguments)
         let maxSteps = try optionalInt(after: "--max-steps", in: arguments) ?? 128
-        // Retaining per-instruction diagnostic rings disables the native basic-
-        // block engine. Keep LineageOS on the fast path unless tracing is
-        // explicitly requested; a full Android boot is otherwise orders of
-        // magnitude slower.
-        let traceDepth = try optionalNonNegativeInt(after: "--trace-depth", in: arguments)
-            ?? (isLineageOS ? 0 : 32)
+        // Per-instruction trace buffers force single-step dispatch. Keep
+        // them empty unless a debugger requests specific trace depths.
+        let traceDepth = try optionalNonNegativeInt(after: "--trace-depth", in: arguments) ?? 0
         let exceptionStormThreshold = try optionalNonNegativeInt(after: "--exception-storm-threshold", in: arguments) ?? 16
         let symbolMapPath = try optionalValue(after: "--symbols", in: arguments)
         let symbols = try symbolMapPath.map { try KernelSymbolMap(path: $0) }
@@ -212,20 +211,27 @@ struct ARM64VizCommand {
             return nanoseconds
         }
         let streamUART = hasFlag("--stream-uart", in: arguments)
-        let mmioTraceDepth = try optionalNonNegativeInt(after: "--mmio-trace-depth", in: arguments)
-            ?? (isLineageOS ? 0 : 64)
+        let mmioTraceDepth = try optionalNonNegativeInt(after: "--mmio-trace-depth", in: arguments) ?? 0
         let memoryTraceDepth = try optionalNonNegativeInt(after: "--memory-trace-depth", in: arguments) ?? 0
         let memoryTraceEL0Only = hasFlag("--memory-trace-el0-only", in: arguments)
         let stopOnMemoryWriteVirtual = try optionalValue(after: "--stop-on-memory-write-virtual", in: arguments).map(parseAddress)
         let stopOnMemoryWritePhysical = try optionalValue(after: "--stop-on-memory-write-physical", in: arguments).map(parseAddress)
         let memoryWriteSkip = try optionalNonNegativeInt(after: "--memory-write-skip", in: arguments) ?? 0
-        let sysregTraceDepth = try optionalNonNegativeInt(after: "--sysreg-trace-depth", in: arguments)
-            ?? (isLineageOS ? 0 : 128)
-        let timerScale = UInt64(try optionalNonNegativeInt(after: "--timer-scale", in: arguments) ?? 1)
+        let sysregTraceDepth = try optionalNonNegativeInt(after: "--sysreg-trace-depth", in: arguments) ?? 0
+        let requestedTimerScale = try optionalNonNegativeInt(after: "--timer-scale", in: arguments)
+        let singleCounterRate = try optionalInt(after: "--single-vcpu-counter-hz", in: arguments)
+        if let singleCounterRate {
+            guard machine.vm.virtualCPUCount == 1, requestedTimerScale == nil,
+                  UInt32(exactly: singleCounterRate) != nil, singleCounterRate > 0 else {
+                throw VMError.deviceError(
+                    "--single-vcpu-counter-hz requires one vCPU, a positive UInt32 rate, and no --timer-scale"
+                )
+            }
+        }
+        let timerScale = UInt64(requestedTimerScale ?? (singleCounterRate == nil ? 1 : 0))
         let uartInputBytes = try linuxTraceUARTInputBytes(arguments: arguments)
         let uartInputAfterOutput = try optionalValue(after: "--uart-input-after-output", in: arguments).map(decodeEscapedArgument)
         let writebackDiskPath = try optionalValue(after: "--writeback-disk", in: arguments)
-        let profileBackendTiming = hasFlag("--profile-backend-timing", in: arguments)
         let wallClockBudgetMS = try optionalNonNegativeInt(after: "--wall-clock-budget-ms", in: arguments)
         let totalWallClockBudgetMS = try optionalNonNegativeInt(
             after: "--total-wall-clock-budget-ms",
@@ -247,7 +253,7 @@ struct ARM64VizCommand {
             traceStartedNanoseconds &+ $0
         }
         let uartProgressMilestones = requestedUARTProgressMilestones.isEmpty
-            ? UARTProgressWatchdog.lineageOSMilestones
+            ? UARTProgressWatchdog.alpineMilestones
             : requestedUARTProgressMilestones
         let uartProgressWatchdog: UARTProgressWatchdog?
         if let uartNoProgressTimeoutMS {
@@ -268,12 +274,17 @@ struct ARM64VizCommand {
             traceStartedNanoseconds &+ UInt64($0) * 1_000_000
         }
         var uartInputInjected = false
-        let hotPCProfilingEnabled =
-            ProcessInfo.processInfo.environment["PINECONE_HOT_PC_PROFILE"] == "1"
-
-        if let backend = machine.vm.backend as? SoftwareARM64Backend {
-            backend.collectPerformanceTimings = profileBackendTiming
-            backend.setNativeHotPCProfilingEnabled(hotPCProfilingEnabled)
+        var pendingUARTInput = uartInputBytes[...]
+        let trigger = uartInputAfterOutput.map { Array($0.utf8) }
+        var triggerCursor = 0
+        // The PL011 accepts only the available FIFO space. Keep the suffix
+        // until the guest consumes the previous chunk, including across WFI.
+        func feedUART(_ uart: VirtualUART) {
+            let chunk = pendingUARTInput.prefix(uart.receiveFIFOAvailableCapacity)
+            uart.injectReceiveBytes(Array(chunk))
+            pendingUARTInput.removeFirst(chunk.count)
+            uartInputInjected = pendingUARTInput.isEmpty
+            uart.onReceiveFIFOEmpty = uartInputInjected ? nil : feedUART
         }
 
         for breakpoint in breakpoints {
@@ -292,6 +303,9 @@ struct ARM64VizCommand {
         machine.vm.stopOnGuestMemoryWritePhysicalAddress = stopOnMemoryWritePhysical
         machine.vm.guestMemoryWriteStopSkipCount = memoryWriteSkip
         machine.vm.timerCyclesPerInstruction = timerScale
+        if let singleCounterRate {
+            machine.vm.configureSingleVCPUCounter(ticksPerHostSecond: UInt32(singleCounterRate))
+        }
         machine.vm.wallClockRunBudgetNanoseconds = wallClockBudgetMS.map { UInt64($0) * 1_000_000 }
         machine.vm.exceptionStormThreshold = exceptionStormThreshold
         machine.vm.systemRegisterTraceCapacity = sysregTraceDepth
@@ -327,7 +341,8 @@ struct ARM64VizCommand {
         var recentUARTOutput: [UInt8] = []
         if streamUART || uartInputAfterOutput != nil || stopOnUARTOutput != nil ||
             !uartInputBytes.isEmpty || uartProgressWatchdog != nil {
-            machine.uart.onByte = { byte in
+            machine.uart.onByte = { [weak uart = machine.uart] byte in
+                guard let uart else { return }
                 if let uartStreamChunker {
                     uartStreamWriteLock.lock()
                     if let bytes = uartStreamChunker.append(byte) {
@@ -344,20 +359,17 @@ struct ARM64VizCommand {
                     recentUARTOutput.removeFirst(recentUARTOutput.count - cursorPositionQuery.count)
                 }
                 if recentUARTOutput == cursorPositionQuery {
-                    machine.uart.injectReceiveBytes(cursorPositionReply)
+                    uart.injectReceiveBytes(cursorPositionReply)
                     recentUARTOutput.removeAll(keepingCapacity: true)
                 }
-                if !uartInputInjected,
-                   let uartInputAfterOutput,
-                   machine.uart.outputString.contains(uartInputAfterOutput) {
-                    machine.uart.injectReceiveBytes(uartInputBytes)
-                    uartInputInjected = true
+                if let trigger, !pendingUARTInput.isEmpty, uart.onReceiveFIFOEmpty == nil,
+                   uart.containsOutput(trigger, scannedCount: &triggerCursor) {
+                    feedUART(uart)
                 }
             }
         }
         if !uartInputBytes.isEmpty, uartInputAfterOutput == nil {
-            machine.uart.injectReceiveBytes(uartInputBytes)
-            uartInputInjected = true
+            feedUART(machine.uart)
         }
 
         var stopReason: String?
@@ -368,6 +380,8 @@ struct ARM64VizCommand {
         var stoppedOnWallClockBudget = false
         var stoppedOnUARTNoProgress = false
         let runSliceQuantum = uartInputAfterOutput == nil ? 5_000_000 : 250_000
+        let uartStopBytes = stopOnUARTOutput.map { Array($0.utf8) } ?? []
+        var uartStopCursor = 0
         do {
             var totalSteps = 0
             var finalResult: RunResult?
@@ -408,6 +422,14 @@ struct ARM64VizCommand {
                 totalSteps += runResult.steps
                 finalResult = runResult
                 flushUARTStream()
+                // A secondary vCPU can print the milestone while the primary is running.
+                if let marker = stopOnUARTOutput, machine.parallelVCPUCluster != nil,
+                   !uartStopBytes.isEmpty,
+                   machine.uart.containsOutput(uartStopBytes, scannedCount: &uartStopCursor) {
+                    finalResult = RunResult(steps: runResult.steps, stopReason: .uartOutputContains(marker),
+                                            lastException: runResult.lastException)
+                    break
+                }
 
                 if let displaySnapshotIntervalNanoseconds,
                    let snapshotDeadline = nextDisplaySnapshotNanoseconds {
@@ -460,17 +482,29 @@ struct ARM64VizCommand {
                     remainingSteps -= runResult.steps
                 case .yielded:
                     remainingSteps -= min(remainingSteps, runResult.steps)
+                    guard remainingSteps > 0 else { break }
                     if let cluster = machine.parallelVCPUCluster {
-                        if let timerWait = machine.vm.hostTimerWaitNanoseconds {
-                            let boundedWait = min(timerWait, UInt64(10_000_000))
-                            if boundedWait > 0 {
-                                usleep(useconds_t(max(1, boundedWait / 1_000)))
-                            }
-                            cluster.signal()
-                        } else if machine.vm.hasPendingInterruptForAnyVirtualCPU {
-                            cluster.signal()
-                        } else {
+                        // Native IRQ checks can yield while the primary is still
+                        // runnable. Re-enter the VM to service the interrupt. A
+                        // zero-step yield must still take the idle/stop path.
+                        if runResult.steps > 0 && !machine.vm.activeVirtualCPUIsWaitingForInterrupt {
+                            continue
+                        }
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        let remaining = totalWallClockDeadlineNanoseconds.map {
+                            $0 > now ? $0 - now : 0
+                        } ?? UInt64.max
+                        if !cluster.waitForPrimaryInterrupt(maximumNanoseconds: min(remaining, 10_000_000)) {
                             remainingSteps = 0
+                        }
+                    } else if singleCounterRate != nil,
+                              machine.vm.activeVirtualCPUIsWaitingForInterrupt {
+                        // A host-paced WFI yields until its timer or an IRQ.
+                        let maximumWait: UInt64 = 10_000_000
+                        let boundedWait = min(machine.vm.hostTimerWaitNanoseconds ?? maximumWait,
+                                              maximumWait)
+                        if boundedWait > 0 {
+                            usleep(useconds_t(max(1, boundedWait / 1_000)))
                         }
                     } else if runResult.steps == 0 {
                         remainingSteps = 0
@@ -504,6 +538,7 @@ struct ARM64VizCommand {
             runtimeError = String(describing: error)
             lastException = machine.vm.lastException
         }
+        let guestRunFinishedNanoseconds = DispatchTime.now().uptimeNanoseconds
         machine.parallelVCPUCluster?.stop()
         flushUARTStream()
         if let writebackDiskPath {
@@ -514,13 +549,7 @@ struct ARM64VizCommand {
         let exception = lastException ?? machine.vm.lastException
         let physicalKernelLoadAddress = result.layout.kernelLoadAddress
         let backendPerformance = (machine.vm.backend as? SoftwareARM64Backend)?.performanceSnapshot()
-        let primaryAssemblyStatistics = (machine.vm.backend as? SoftwareARM64Backend)?
-            .nativeAssemblyStatistics ?? [:]
-        let secondaryAssemblyStatistics = machine.parallelVCPUCluster?
-            .secondaryAssemblyStatistics ?? [:]
-        let secondaryHotPCs = hotPCProfilingEnabled
-            ? machine.parallelVCPUCluster?.secondaryHotPCProfile ?? []
-            : []
+        (machine.vm.backend as? SoftwareARM64Backend)?.saveACECache()
         let primaryHotPCs = (machine.vm.backend as? SoftwareARM64Backend)?
             .nativeHotPCSnapshot(limit: 32)
             .map {
@@ -533,7 +562,7 @@ struct ARM64VizCommand {
             } ?? []
         let secondaryExecutionTotals = machine.parallelVCPUCluster?.secondaryExecutionTotals
         let wallClockElapsedMilliseconds =
-            (DispatchTime.now().uptimeNanoseconds &- traceStartedNanoseconds) / 1_000_000
+            (guestRunFinishedNanoseconds &- traceStartedNanoseconds) / 1_000_000
         let uartProgressSnapshot = uartProgressWatchdog?.snapshot(
             atNanoseconds: DispatchTime.now().uptimeNanoseconds
         )
@@ -580,8 +609,6 @@ struct ARM64VizCommand {
             secondaryExecutedSteps: machine.parallelVCPUCluster?.secondaryExecutedSteps ?? 0,
             secondaryNativeSteps: secondaryExecutionTotals?.nativeSteps ?? 0,
             secondaryFallbackSteps: secondaryExecutionTotals?.fallbackSteps ?? 0,
-            primaryAssemblyStatistics: primaryAssemblyStatistics,
-            secondaryAssemblyStatistics: secondaryAssemblyStatistics,
             entryPoint: hex(result.layout.kernelLoadAddress),
             fdtAddress: hex(result.layout.fdtLoadAddress),
             fdtByteCount: result.layout.fdtByteCount,
@@ -616,6 +643,7 @@ struct ARM64VizCommand {
             observedMemoryWriteWatchCount: machine.vm.observedGuestMemoryWriteWatchCount,
             sysregTraceDepth: sysregTraceDepth,
             timerScale: timerScale,
+            hostCounterTicksPerSecond: machine.vm.hostCounterTicksPerSecond,
             waitForInterruptCount: machine.vm.waitForInterruptCount,
             waitForEventCount: machine.vm.waitForEventCount,
             timerFastForwardCount: machine.vm.timerFastForwardCount,
@@ -655,8 +683,9 @@ struct ARM64VizCommand {
             translationCacheHits: machine.vm.translationCacheHits,
             translationCacheMisses: machine.vm.translationCacheMisses,
             backendPerformance: backendPerformance,
+            secondaryACEStatistics: machine.parallelVCPUCluster?.secondaryACEStatistics,
             primaryHotPCs: primaryHotPCs,
-            secondaryHotPCs: secondaryHotPCs,
+            secondaryHotPCs: machine.parallelVCPUCluster?.secondaryHotPCProfile ?? [],
             symbolMap: symbols.map { SymbolMapSummary(path: symbolMapPath ?? "", symbolCount: $0.symbolCount) },
             stopReason: stopReason,
             error: runtimeError,
@@ -745,39 +774,10 @@ struct ARM64VizCommand {
         arguments: [String],
         forceSingleVCPU: Bool = false
     ) throws -> PreparedLinuxMachine {
-        let positional = positionalArguments(in: arguments)
-        guard let kernelPath = positional.first else {
-            throw VMError.deviceError("missing Linux ARM64 Image path")
-        }
-
-        let profile = try linuxGuestProfile(arguments: arguments)
-        let kernelOrBootImage = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
-        let parsedBootImage: AndroidBootImage?
-        if profile == .lineageOS, AndroidBootImage.isAndroidBootImage([UInt8](kernelOrBootImage)) {
-            parsedBootImage = try AndroidBootImage(bytes: [UInt8](kernelOrBootImage))
-        } else {
-            parsedBootImage = nil
-        }
-
-        let explicitInitrd = try optionalData(path: optionalValue(after: "--initrd", in: arguments))
-        let initBoot = try optionalData(path: optionalValue(after: "--init-boot", in: arguments)).map {
-            try AndroidBootImage(bytes: [UInt8]($0))
-        }
-        let vendorBoot = try optionalData(path: optionalValue(after: "--vendor-boot", in: arguments)).map {
-            try AndroidVendorBootImage(bytes: [UInt8]($0))
-        }
-        guard initBoot == nil || initBoot?.kernel.isEmpty == true else {
-            throw VMError.unsupportedGuest("--init-boot must reference an Android init_boot image without a kernel payload")
-        }
-
-        let kernel = parsedBootImage.map { Data($0.kernel) } ?? kernelOrBootImage
-        let initBootRamdisk: Data? = initBoot?.ramdisk.map { Data($0) }
-        let packedBootRamdisk: Data? = parsedBootImage?.ramdisk.map { Data($0) }
-        let genericInitrd: Data? = explicitInitrd ?? initBootRamdisk ?? packedBootRamdisk
-        let initrd: Data? = genericInitrd.map { generic in
-            guard let vendorBoot else { return generic }
-            return Data(vendorBoot.assembledRamdisk(genericRamdisk: [UInt8](generic)))
-        }
+        let kernelPath = try linuxKernelPath(in: arguments)
+        let profile = LinuxGuestProfile.generic
+        let kernel = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
+        let initrd = try optionalData(path: optionalValue(after: "--initrd", in: arguments))
         let dtb = try optionalData(path: optionalValue(after: "--dtb", in: arguments))
         let diskPath = try optionalValue(after: "--disk", in: arguments)
         let secondaryDiskPath = try optionalValue(after: "--secondary-disk", in: arguments)
@@ -796,8 +796,6 @@ struct ARM64VizCommand {
         guard (1...8).contains(requestedVirtualCPUCount) else {
             throw VMError.deviceError("--vcpus must be between 1 and 8")
         }
-        let parallelVCPUExecution = requestedVirtualCPUCount > 1 &&
-            !hasFlag("--cooperative-vcpus", in: arguments)
         let blockStorageSize = max(1024 * 1024, diskStorage?.count ?? 0)
         let activeCounterRate = try optionalInt(after: "--smp-counter-hz", in: arguments)
             ?? Int(profile.recommendedSMPActiveCounterTicksPerHostSecond)
@@ -807,19 +805,7 @@ struct ARM64VizCommand {
         let initialCounterRate = profile.recommendedCounterTicksPerHostSecond
         let publishedDevices: ResearchMachineDevicePublication = hasFlag("--minimal-devices", in: arguments) ? .linuxConsole : .full
 
-        let explicitBootArguments = try optionalValue(after: "--bootargs", in: arguments)
-        let embeddedBootArguments = [
-            vendorBoot?.commandLine ?? "",
-            parsedBootImage?.commandLine ?? ""
-        ].filter { !$0.isEmpty }.joined(separator: " ")
-        let bootArguments: String?
-        if let explicitBootArguments {
-            bootArguments = explicitBootArguments
-        } else if profile == .lineageOS, !embeddedBootArguments.isEmpty {
-            bootArguments = profile.mergedBootArguments([profile.defaultBootArguments, embeddedBootArguments])
-        } else {
-            bootArguments = nil
-        }
+        let bootArguments = try optionalValue(after: "--bootargs", in: arguments)
 
         let machine = try MachineFactory.makeResearchMachine(
             memorySize: memorySize,
@@ -827,13 +813,10 @@ struct ARM64VizCommand {
             blockStorage: diskStorage,
             secondaryBlockStorage: secondaryDiskStorage,
             virtualCPUCount: requestedVirtualCPUCount,
-            parallelVCPUExecution: parallelVCPUExecution,
             parallelCounterTicksPerHostSecond:
                 initialCounterRate,
             parallelActiveCounterTicksPerHostSecond:
                 UInt32(activeCounterRate),
-            virtioTransport: profile == .lineageOS ? .pci : .mmio,
-            enableVirGL: profile == .lineageOS,
             publishedDevices: publishedDevices
         )
         let networkBackend = LinkLocalVirtIONetworkBackend()
@@ -844,19 +827,11 @@ struct ARM64VizCommand {
             deviceTreeBlob: dtb.map { [UInt8]($0) },
             diskByteCountHint: diskStorage?.count
         )
-        let loadResult: LinuxBootLoadResult
-        if profile == .lineageOS {
-            loadResult = try LineageOSBootAdapter(
-                artifacts: artifacts,
-                bootArguments: bootArguments
-            ).loadWithResult(into: machine.vm)
-        } else {
-            loadResult = try LinuxDirectBootAdapter(
-                artifacts: artifacts,
-                profile: profile,
-                bootArguments: bootArguments
-            ).loadWithResult(into: machine.vm)
-        }
+        let loadResult = try LinuxDirectBootAdapter(
+            artifacts: artifacts,
+            profile: profile,
+            bootArguments: bootArguments
+        ).loadWithResult(into: machine.vm)
         if machine.parallelVCPUCluster != nil {
             machine.vm.memory.beginConcurrentExecution()
         }
@@ -872,18 +847,6 @@ struct ARM64VizCommand {
                 cpu: machine.vm.cpu
             )
         )
-    }
-
-    private static func linuxGuestProfile(arguments: [String]) throws -> LinuxGuestProfile {
-        let profileFlags: [(String, LinuxGuestProfile)] = [
-            ("--postmarketos", .postmarketOS),
-            ("--lineageos", .lineageOS)
-        ]
-        let selected = profileFlags.filter { hasFlag($0.0, in: arguments) }
-        guard selected.count <= 1 else {
-            throw VMError.deviceError("select only one Linux guest profile: --postmarketos or --lineageos")
-        }
-        return selected.first?.1 ?? .generic
     }
 
     private static func diffLinuxBlocks(arguments: [String]) throws {
@@ -1169,23 +1132,17 @@ struct ARM64VizCommand {
               benchmark-native [--steps n]
                          Measure the trained native C execution loop without
                          tracing, timers, MMIO, or interpreter fallback.
-              prepare-linux <Image|boot.img> [--postmarketos|--lineageos]
-                         [--initrd path] [--init-boot init_boot.img]
-                         [--dtb path] [--disk path] [--memory-mib n]
-                         [--vcpus 1...8] [--cooperative-vcpus]
+              prepare-linux <Image> [--initrd path] [--dtb path]
+                         [--disk path] [--secondary-disk path] [--memory-mib n]
+                         [--vcpus 1...8] [--smp-counter-hz n]
                          [--bootargs "..."] [--minimal-devices]
                          [--dump-generated-dtb path]
-                         Prepare native ARM64 Linux/postmarketOS/LineageOS boot state
-                         without invoking QEMU. This loads artifacts, stages
-                         FDT/initrd/disk state, and reports the handoff.
-                         With --lineageos, Android boot header v3/v4 boot.img
-                         is unpacked automatically. Android 13+ builds can pass
-                         their separate ramdisk with --init-boot.
-              prepare-lineageos <Image|boot.img> [same options]
-                         Alias for prepare-linux --lineageos.
-              run-linux-trace <Image|boot.img> [--postmarketos|--lineageos]
-                         [--initrd path] [--init-boot init_boot.img]
-                         [--dtb path] [--disk path] [--memory-mib n]
+                         Prepare the ARM64 Linux kernel, device tree, initramfs
+                         and Alpine disk and report the handoff.
+              run-linux-trace <Image> [--initrd path] [--dtb path]
+                         [--disk path] [--secondary-disk path] [--memory-mib n]
+                         [--vcpus 1...8] [--smp-counter-hz n]
+                         [--single-vcpu-counter-hz n]
                          [--bootargs "..."] [--minimal-devices] [--max-steps n]
                          [--dump-generated-dtb path]
                          [--trace-depth n] [--exception-storm-threshold n]
@@ -1207,14 +1164,16 @@ struct ARM64VizCommand {
                          [--sysreg-trace-depth n] [--timer-scale n]
                          [--uart-input text] [--uart-input-line text]
                          [--uart-input-after-output text]
-                         [--writeback-disk path] [--profile-backend-timing]
+                         [--writeback-disk path]
                          [--wall-clock-budget-ms n]
                          [--total-wall-clock-budget-ms n]
                          [--uart-no-progress-timeout-ms n]
                          [--uart-progress-marker text]...
-                         Attempt native execution with the owned software
-                         backend and emit a bounded instruction trace. This is
-                         diagnostic only; full Linux execution is still pending.
+                         Run Alpine in the software interpreter and emit a
+                         report of native block execution. Instruction, MMIO,
+                         memory and system register trace depths default to 0.
+                         Any positive depth requests a bounded trace with
+                         single-instruction dispatch for debugging.
                          Use --exception-storm-threshold 0 to continue through
                          repeated handled guest exceptions such as Linux WARNs.
                          Use --breakpoint-skip to stop on a later breakpoint hit.
@@ -1232,8 +1191,7 @@ struct ARM64VizCommand {
                          the active scanout's guest RAM for comparison.
                          Use --display-snapshot-interval-ms to atomically update
                          supplied snapshot and resource-diagnostic paths while
-                         execution continues; final files are still written
-                         when execution ends.
+                         execution continues and once more when execution ends.
                          Use --display-resource-diagnostics to compare each GPU
                          resource's committed host pixels with raw guest backing.
                          Use --memory-trace-depth to retain recent normal RAM
@@ -1249,29 +1207,25 @@ struct ARM64VizCommand {
                          Use --uart-input-after-output to delay injection until
                          escaped output text has appeared on PL011.
                          Use --sysreg-trace-depth to retain recent MRS/MSR state.
-                         Use --profile-backend-timing when nanosecond backend
-                         timing counters are worth the extra timestamp overhead.
+                         Reports include backend timings in nanoseconds,
+                         detailed memory counters and up to 32 hot PCs per vCPU.
                          Use --total-wall-clock-budget-ms to end the complete
                          trace cleanly with diagnostics after a fixed duration.
                          Use --uart-no-progress-timeout-ms 300000 for a
-                         five-minute LineageOS progress watchdog. Only ordered
-                         boot milestones renew it, so repeated UART log spam
-                         cannot keep a stuck boot alive. Repeat
-                         --uart-progress-marker to replace the built-in Linux,
-                         init, SurfaceFlinger, and SystemUI milestones.
-                         Interactive runs default to two parallel vCPUs, or four
-                         for LineageOS. --cooperative-vcpus keeps the selected
-                         topology on the single-threaded scheduler for diagnosis.
-                         Use --timer-scale to set counter ticks per instruction;
-                         0 means event-driven timer advancement at WFI only.
+                         five-minute boot watchdog. Ordered boot milestones
+                         renew it through the Alpine shell prompt. Repeat
+                         --uart-progress-marker to supply custom markers.
+                         Alpine defaults to two parallel vCPUs and a 24 MHz
+                         counter. Use --smp-counter-hz to change the rate after
+                         secondary startup. Multiple vCPUs always run in parallel.
+                         Use --timer-scale to set counter ticks per instruction.
+                         Zero selects event-driven advancement at WFI only.
+                         With one vCPU, --single-vcpu-counter-hz n selects a
+                         host-paced guest counter in place of --timer-scale.
                          Use --minimal-devices for initramfs shell traces that
                          only publish GIC, timer, and UART in the guest FDT.
                          Use --writeback-disk to persist virtio-block storage
                          after the trace run completes.
-              run-lineageos-trace <Image|boot.img> [same options]
-                         [--smp-counter-hz n] diagnostic counter ticks per host
-                         second after secondary CPU startup (default 6000000).
-                         Alias for run-linux-trace --lineageos.
               diff-linux-blocks <Image> [--initrd path] [--dtb path]
                          [--disk path] [--memory-mib n] [--bootargs "..."]
                          [--minimal-devices] [--max-steps n]
@@ -2036,63 +1990,48 @@ struct ARM64VizCommand {
         arguments.contains(flag)
     }
 
-    private static func positionalArguments(in arguments: [String]) -> [String] {
-        var result: [String] = []
-        var index = arguments.index(after: arguments.startIndex)
+    /// Validate switches before opening a kernel or writable guest disk. A stale
+    /// guest option must never silently select the default Linux machine.
+    private static func linuxKernelPath(in arguments: [String]) throws -> String {
         let optionsWithValues: Set<String> = [
-            "--bootargs",
-            "--disk",
-            "--display-snapshot",
-            "--display-backing-snapshot",
-            "--display-resource-diagnostics",
-            "--display-snapshot-interval-ms",
-            "--dump-generated-dtb",
-            "--dtb",
-            "--initrd",
-            "--init-boot",
-            "--exception-storm-threshold",
-            "--breakpoint",
-            "--breakpoint-skip",
-            "--chunk-steps",
-            "--max-steps",
-            "--memory-mib",
-            "--memory-trace-depth",
-            "--memory-write-skip",
-            "--mmio-trace-depth",
-            "--preferences",
-            "--progress-steps",
-            "--symbols",
-            "--stop-on-memory-write-physical",
-            "--stop-on-memory-write-virtual",
-            "--sysreg-trace-depth",
-            "--smp-counter-hz",
-            "--timer-scale",
-            "--trace-depth",
-            "--total-wall-clock-budget-ms",
-            "--uart-no-progress-timeout-ms",
-            "--uart-progress-marker",
-            "--vcpus",
-            "--writeback-disk"
+            "--bootargs", "--breakpoint", "--breakpoint-skip", "--chunk-steps",
+            "--disk", "--display-backing-snapshot", "--display-flush-skip",
+            "--display-resource-diagnostics", "--display-snapshot",
+            "--display-snapshot-interval-ms", "--dtb", "--dump-generated-dtb",
+            "--el0-fault-skip", "--exception-storm-threshold", "--initrd",
+            "--max-steps", "--memory-mib", "--memory-trace-depth", "--memory-write-skip",
+            "--mmio-trace-depth", "--progress-steps", "--secondary-disk",
+            "--single-vcpu-counter-hz", "--smp-counter-hz", "--stop-on-memory-write-physical",
+            "--stop-on-memory-write-virtual", "--stop-on-uart-output", "--symbols",
+            "--sysreg-trace-depth", "--timer-scale", "--total-wall-clock-budget-ms",
+            "--trace-depth", "--uart-input", "--uart-input-after-output", "--uart-input-line",
+            "--uart-no-progress-timeout-ms", "--uart-progress-marker", "--vcpus",
+            "--wall-clock-budget-ms", "--writeback-disk"
         ]
-        while index < arguments.endIndex {
-            let value = arguments[index]
-            if optionsWithValues.contains(value) {
-                index = arguments.index(index, offsetBy: 2, limitedBy: arguments.endIndex) ?? arguments.endIndex
-                continue
+        let flags: Set<String> = [
+            "--debug-chunks", "--memory-trace-el0-only",
+            "--minimal-devices", "--stop-on-display",
+            "--stop-on-el0", "--stop-on-el0-fault", "--stop-on-uart", "--stream-uart"
+        ]
+        var path: String?
+        var iterator = arguments.dropFirst().makeIterator()
+        while let arg = iterator.next() {
+            if optionsWithValues.contains(arg) {
+                guard iterator.next() != nil else {
+                    throw VMError.deviceError("missing value after \(arg)")
+                }
+            } else if arg.hasPrefix("--") {
+                guard flags.contains(arg) else {
+                    throw VMError.deviceError("unknown Linux option \(arg)")
+                }
+            } else if path == nil {
+                path = arg
+            } else {
+                throw VMError.deviceError("unexpected Linux argument \(arg)")
             }
-            if value.hasPrefix("--") {
-                index = arguments.index(after: index)
-                continue
-            }
-            result.append(value)
-            index = arguments.index(after: index)
         }
-        return result
-    }
-
-    private static func requiredPositionalPath(_ arguments: [String]) throws -> String {
-        guard let path = positionalArguments(in: arguments).first else {
-            throw VMError.deviceError("missing path")
+        guard let path else {
+            throw VMError.deviceError("missing Linux ARM64 Image path")
         }
         return path
     }
@@ -2291,8 +2230,6 @@ private struct LinuxTraceSummary: Encodable {
     let secondaryExecutedSteps: UInt64
     let secondaryNativeSteps: UInt64
     let secondaryFallbackSteps: UInt64
-    let primaryAssemblyStatistics: [String: UInt64]
-    let secondaryAssemblyStatistics: [String: [String: UInt64]]
     let entryPoint: String
     let fdtAddress: String
     let fdtByteCount: Int
@@ -2327,6 +2264,7 @@ private struct LinuxTraceSummary: Encodable {
     let observedMemoryWriteWatchCount: Int
     let sysregTraceDepth: Int
     let timerScale: UInt64
+    let hostCounterTicksPerSecond: UInt32?
     let waitForInterruptCount: UInt64
     let waitForEventCount: UInt64
     let timerFastForwardCount: UInt64
@@ -2348,6 +2286,7 @@ private struct LinuxTraceSummary: Encodable {
     let translationCacheHits: Int
     let translationCacheMisses: Int
     let backendPerformance: ARM64BackendPerformanceSnapshot?
+    let secondaryACEStatistics: [Int: ARM64BackendPerformanceSnapshot.ACE]?
     let primaryHotPCs: [NativeHotPCSummary]
     let secondaryHotPCs: [[String: String]]
     let symbolMap: SymbolMapSummary?

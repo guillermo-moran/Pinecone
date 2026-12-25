@@ -2,15 +2,13 @@ diff --git a/render/allocator/allocator.c b/render/allocator/allocator.c
 index b7dbf3d..b4255a4 100644
 --- a/render/allocator/allocator.c
 +++ b/render/allocator/allocator.c
-@@ -128,7 +128,12 @@ struct wlr_allocator *wlr_allocator_autocreate(struct wlr_backend *backend,
+@@ -128,7 +128,10 @@ struct wlr_allocator *wlr_allocator_autocreate(struct wlr_backend *backend,
  	}
  
-+	bool pinecone_prefer_dmabuf =
-+		getenv("PINECONE_WLROOTS_DMABUF") != NULL;
  	uint32_t shm_caps = WLR_BUFFER_CAP_SHM | WLR_BUFFER_CAP_DATA_PTR;
 -	if ((backend_caps & shm_caps) && (renderer_caps & shm_caps)) {
 +	if ((backend_caps & shm_caps) && (renderer_caps & shm_caps)
-+			&& !(pinecone_prefer_dmabuf && drm_fd >= 0 &&
++			&& !(drm_fd >= 0 &&
 +				(backend_caps & WLR_BUFFER_CAP_DMABUF) &&
 +				(renderer_caps & WLR_BUFFER_CAP_DMABUF))) {
  		wlr_log(WLR_DEBUG, "Trying to create shm allocator");

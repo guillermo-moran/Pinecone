@@ -1,4 +1,4 @@
-import ARM64VizNative
+import ARM64VizDevices
 import Foundation
 
 struct VirGLCapset: Equatable {
@@ -38,10 +38,11 @@ final class NativeVirGLRenderer: VirGLRenderer {
     let capsets: [VirGLCapset]
     private var loggedErrors = 0
 
-    static func requested() -> NativeVirGLRenderer? {
-        guard ProcessInfo.processInfo.environment["PINECONE_VIRGL"] == "1" else { return nil }
-        let path = ProcessInfo.processInfo.environment["PINECONE_VIRGL_LIBRARY_DIRECTORY"]
-            ?? Bundle.main.privateFrameworksPath ?? ""
+    static func discover(in directory: String? = Bundle.main.privateFrameworksPath) -> NativeVirGLRenderer? {
+        guard let path = directory,
+              ["GLESv2", "EGL", "epoxy.0", "virglrenderer.1"].allSatisfy({
+                  FileManager.default.fileExists(atPath: "\(path)/\($0).framework/\($0)")
+              }) else { return nil }
         do {
             let renderer = try NativeVirGLRenderer(frameworkDirectory: path)
             fputs("Pinecone VirGL renderer: \(renderer.name)\n", stderr)

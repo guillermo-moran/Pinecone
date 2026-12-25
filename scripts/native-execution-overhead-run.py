@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compare with an exact pre-edit native-source directory, never git HEAD.
 
-All dependencies come from that snapshot so concurrent cache/memory changes do
-not confound the executor comparison. No Swift, guest image, or UI builds.
+Keep cache and memory sources fixed. Each executor needs its matching ACE
+implementation and public statistics layout. No Swift, guest image, or UI builds.
 """
 import argparse
 import hashlib
@@ -35,9 +35,17 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     work = work.resolve()
     print(f"artifacts={work}")
-    # Preserve the tested executor/harness; includes and linkage use frozen dependencies.
+    # Freeze the executor and its private headers together.
     candidate = work / "candidate.c"
     shutil.copy2(root / "Sources/ARM64VizNative/ARM64VizNative.c", candidate)
+    candidate_private = work / "candidate-private"
+    candidate_private.mkdir(exist_ok=True)
+    native = root / "Sources/ARM64VizNative"
+    shutil.copytree(native / "include", candidate_private / "include", dirs_exist_ok=True)
+    shutil.copytree(native / "ace", candidate_private / "ace", dirs_exist_ok=True)
+    for source in [*native.glob("ARM64VizCompact*.h"),
+                   *native.glob("ARM64VizSparseRAM.*")]:
+        shutil.copy2(source, candidate_private / source.name)
     harness = work / "native-execution-overhead-harness.c"
     shutil.copy2(root / "scripts/native-execution-overhead-harness.c", harness)
     shutil.copy2(Path(__file__), work / "native-execution-overhead-run.py")
@@ -47,10 +55,13 @@ def main():
         print(f"{label}_sha256={hashlib.sha256(source.read_bytes()).hexdigest()}")
         output = work / label
         flags = ["-O1", "-g", "-fsanitize=undefined", "-fno-sanitize-recover=all"] if args.ubsan else ["-O3"]
-        command = ["clang", "-std=c11", *flags, "-I", baseline / "include", "-I", baseline,
+        private = baseline if label == "baseline" else candidate_private
+        sparse = private / "ARM64VizSparseRAM.c"
+        command = ["clang", "-std=c11", *flags, "-I", private / "include", "-I", private, "-I", baseline,
                    f'-DAVZ_OVERHEAD_NATIVE_SOURCE="{source}"',
                    harness,
                    baseline / "ARM64VizBlockCache.c", baseline / "ARM64VizGuestMemory.c",
+                   *([sparse] if sparse.exists() else []),
                    "-lm", "-o", output]
         print(run(command), end="")
         binaries[label] = output

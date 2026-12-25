@@ -1,5 +1,5 @@
 # Pinecone's reproducible Phosh build. It follows Alpine edge's 0.57.0-r1
-# package with opt-in Pinecone startup, launch tracking, and launcher integration.
+# package with Pinecone startup, launch tracking, and launcher integration.
 maintainer="team/phosh <newbyte@postmarketos.org>"
 pkgname=phosh
 pkgver=0.57.0
@@ -143,5 +143,5 @@ be2c41e9f0105aefbabeb888676f80acf6bfb2fd3438be3b93c3315064c272643b13d895a1a70c95
 bedcbfe4a335e01947e9e574dbc397c9a72a3a9cbd436a863a72a222c0e1caa520b031a714f304a2fa9fee89e29961d256b69aa12a26d7167507c2703ece786c  phosh-pinecone-light-lockscreen.patch
 4308c94c51c48f424219b29eab4f099b9d4c1a8ac894c20484b9029ac711f80ec8074ef2ee9f77a067dea139f8bb5ade7fc71a79392d053c279c1847f5382fa2  phosh-pinecone-window-lifecycle.patch
 c40eee6f73c2c5871ea91dd71ca6d63987fe63f05b9808a0177c38bfde021e174dfc107494d81adebfa91c39082734bfea4e2626defe76d4e08774b1205f4082  phosh-pinecone-tracker-ownership.patch
-034adfe5928128df266033689e8ddcc3b52b9e4628062ee67ccff2d94ea02c1528c9f6d057938b7e21bb66b85384c2eb914edab04aa36ad1a507391dc92a5604  pinecone-launcher.css
+4c93b0fd462b2c087f067bfcac306577a3f434ed0fab70d4133871bb89147a32ad06e55e8783a523dbb84c546ef6d7a40702f95d7f10090686bcc83c71d655d6  pinecone-launcher.css
 "

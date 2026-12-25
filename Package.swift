@@ -8,35 +8,28 @@ let package = Package(
         .iOS(.v17)
     ],
     products: [
+        .library(name: "ARM64Interpreter", targets: ["ARM64Interpreter"]),
         .library(name: "ARM64VizCore", targets: ["ARM64VizCore"]),
+        .library(name: "PineconeNativeKernel", targets: ["PineconeNativeKernel"]),
         .executable(name: "arm64viz", targets: ["arm64viz"])
     ],
     targets: [
+        .target(name: "PineconeUMLBridge"),
         .target(
-            name: "ARM64VizNative",
-            cSettings: [
-                .define("AVZ_THREADED_PROTOTYPE_ENABLE", to: "1"),
-                .define("AVZ_ASSEMBLY_EXECUTOR_ENABLE", to: "1"),
-                .define("AG_ENABLE", to: "1"),
-                .define("AG_SERVICE_CHAIN_ENABLE", to: "1"),
-                .unsafeFlags(["-O3"], .when(configuration: .debug)),
-                .unsafeFlags(["-O3"], .when(configuration: .release))
-            ]
+            name: "PineconeNativeKernel",
+            dependencies: ["PineconeUMLBridge"]
         ),
+        .testTarget(
+            name: "PineconeNativeKernelTests",
+            dependencies: ["PineconeNativeKernel", "PineconeUMLBridge"]
+        ),
+        .target(name: "ARM64VizNative"),
+        .target(name: "ARM64Interpreter", dependencies: ["ARM64VizNative"]),
+        .testTarget(name: "ARM64InterpreterTests", dependencies: ["ARM64Interpreter"]),
+        .target(name: "ARM64VizDevices"),
         .target(
             name: "ARM64VizCore",
-            dependencies: ["ARM64VizNative"],
-            swiftSettings: [
-                .unsafeFlags([
-                    "-O",
-                    "-whole-module-optimization",
-                    "-enforce-exclusivity=unchecked"
-                ], .when(configuration: .release)),
-                .unsafeFlags([
-                    "-O",
-                    "-enforce-exclusivity=unchecked"
-                ], .when(configuration: .debug))
-            ]
+            dependencies: ["ARM64Interpreter", "ARM64VizNative", "ARM64VizDevices"]
         ),
         .executableTarget(
             name: "arm64viz",
@@ -44,7 +37,7 @@ let package = Package(
         ),
         .testTarget(
             name: "ARM64VizCoreTests",
-            dependencies: ["ARM64VizCore", "ARM64VizNative"]
+            dependencies: ["ARM64VizCore", "ARM64VizNative", "ARM64VizDevices"]
         )
     ]
 )

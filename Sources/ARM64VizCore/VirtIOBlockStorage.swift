@@ -1,4 +1,4 @@
-import ARM64VizNative
+import ARM64VizDevices
 import Foundation
 
 #if canImport(Darwin)

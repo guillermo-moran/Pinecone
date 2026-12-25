@@ -1,0 +1,199 @@
+--- a/darwin/include/uml_darwin_static_mmu.h
++++ b/darwin/include/uml_darwin_static_mmu.h
+@@ -176,6 +176,16 @@
+  * to tell whether guest code changed since its translations were validated. */
+ const uint64_t *darwin_uml_static_vm_execution_context_code_sequence(
+ 	void *context);
++/* Process-wide publication stamp, read with the atomic-token ABI above.
++ * A zero active count marks an idle stamp. Equality between two acquire
++ * loads of the same idle stamp means no publication began between them.
++ * Apply that check around proof admission, then compare at each transfer.
++ * This does not pin mappings or observe caller-owned request/stop tokens.
++ * The unbound idle epoch is reserved. UINT64_MAX disables the optimization. */
++#define DARWIN_UML_STATIC_HAS_EXECUTION_REVOCATION 1
++#define DARWIN_UML_STATIC_EXECUTION_REVOCATION_ACTIVE_MASK UINT64_C(0xffff)
++#define DARWIN_UML_STATIC_EXECUTION_REVOCATION_UNBOUND UINT64_C(0xffffffffffff0000)
++const uint64_t *darwin_uml_static_vm_execution_revocation_token(void);
+ /* Copies the guest ranges whose code changed after `sequence` and returns
+  * their count.  A negative result means the caller must retire every
+  * translation it holds for the address space; a range of length zero names
+--- a/darwin/memory/mmu/address_space.cpp
++++ b/darwin/memory/mmu/address_space.cpp
+@@ -278,6 +278,10 @@
+ 			rollback_history();
+ 			throw;
+ 		}
++		/* From here the caller can publish fill words, even for a batch
++		 * that only adds pages and therefore never quiesces execution. */
++		if (added_ != 0)
++			publication_.emplace();
+ 	}
+ 
+ 	~PendingMappingChanges()
+@@ -302,6 +306,7 @@
+ 		while (state_.mapping_history.size() > maximum_mapping_history)
+ 			state_.mapping_history.pop_front();
+ 		committed_ = true;
++		publication_.reset();
+ 	}
+ 
+ private:
+@@ -314,6 +319,7 @@
+ 	}
+ 
+ 	GenerationState &state_;
++	std::optional<ExecutionRevocationPublication> publication_;
+ 	/* One batch rarely changes code in more than a few of its ranges; a wider
+ 	 * one is published without a history rather than allocating here, where a
+ 	 * throw would have to unwind a partly recorded mapping change. */
+--- a/darwin/memory/mmu/address_space_types.hpp
++++ b/darwin/memory/mmu/address_space_types.hpp
+@@ -3,6 +3,7 @@
+ 
+ #include "backing_slots.hpp"
+ #include "../domain_heap.hpp"
++#include "execution_revocation.hpp"
+ #include "fill_index.hpp"
+ #include "frame_accounting.hpp"
+ #include "mapped_backing.hpp"
+@@ -128,6 +129,7 @@
+ {
+ 	if (ranges.empty())
+ 		return;
++	ExecutionRevocationPublication publication;
+ 	const auto first = state.code_changes.fetch_add(
+ 		ranges.size(), std::memory_order_acq_rel) + 1;
+ 	for (std::size_t index = 0; index < ranges.size(); ++index) {
+@@ -153,8 +155,10 @@
+ inline void publish_untracked_code_changes(
+ 	GenerationState &state, std::size_t count) noexcept
+ {
+-	if (count != 0)
++	if (count != 0) {
++		ExecutionRevocationPublication publication;
+ 		state.code_changes.fetch_add(count, std::memory_order_release);
++	}
+ }
+ 
+ /* The ranges changed after `sequence`, or -1 when the ring no longer describes
+--- a/darwin/memory/mmu/execution_gate.cpp
++++ b/darwin/memory/mmu/execution_gate.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "execution_gate.hpp"
++#include "execution_revocation.hpp"
+ 
+ #include <atomic>
+ #include <utility>
+@@ -86,13 +87,16 @@
+ 			value = state_->execution_gate.load(std::memory_order_acquire);
+ 			continue;
+ 		}
++		ExecutionRevocationPublication publication;
+ 		if (state_->execution_gate.compare_exchange_weak(
+ 				value, value | execution_gate_closed,
+ 				std::memory_order_acq_rel,
+-				std::memory_order_relaxed))
++				std::memory_order_relaxed)) {
++			state_->execution_interrupts.fetch_add(1, std::memory_order_release);
+ 			break;
++		}
+ 	}
+-	state_->execution_interrupts.fetch_add(1, std::memory_order_release);
++	/* The release above must be visible while we wait for readers to leave. */
+ 	value = state_->execution_gate.load(std::memory_order_acquire);
+ 	while ((value & execution_reader_mask) != 0) {
+ 		state_->execution_gate.wait(value, std::memory_order_relaxed);
+@@ -107,3 +111,12 @@
+ }
+ 
+ } // namespace uml::memory
++
++extern "C" const uint64_t *darwin_uml_static_vm_execution_revocation_token(void)
++{
++	static_assert(sizeof(std::atomic_uint64_t) == sizeof(std::uint64_t) &&
++		alignof(std::atomic_uint64_t) == alignof(std::uint64_t) &&
++		std::atomic_uint64_t::is_always_lock_free,
++		"native revocation requires the established lock-free token ABI");
++	return reinterpret_cast<const uint64_t *>(&uml::memory::execution_revocation.stamp);
++}
+--- /dev/null
++++ b/darwin/memory/mmu/execution_revocation.hpp
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include "uml_darwin_static_mmu.h"
++
++#include <atomic>
++#include <cstdint>
++
++namespace uml::memory {
++
++/* Isolate the word polled by translated execution from other hot counters. */
++struct alignas(128) ExecutionRevocationState final {
++	std::atomic_uint64_t stamp{};
++};
++inline constinit ExecutionRevocationState execution_revocation;
++
++/* Low bits count concurrently active publishers. Each begin also advances
++ * the epoch, so no completed publication can restore an old idle stamp.
++ * Neither exhaustion case may wrap or restore an earlier epoch. The poison
++ * is sticky, including when publishers admitted earlier subsequently end. */
++class ExecutionRevocationPublication final {
++public:
++	ExecutionRevocationPublication() noexcept
++	{
++		auto &stamp = execution_revocation.stamp;
++		auto old = stamp.load(std::memory_order_relaxed);
++		while (old != disabled) {
++			const auto next = (old & active_mask) == active_mask ||
++				(old & ~active_mask) >= DARWIN_UML_STATIC_EXECUTION_REVOCATION_UNBOUND - epoch_step ?
++				disabled : old + epoch_step + 1;
++			if (stamp.compare_exchange_weak(old, next,
++					std::memory_order_acq_rel,
++					std::memory_order_relaxed))
++				return;
++		}
++	}
++	~ExecutionRevocationPublication()
++	{
++		auto &stamp = execution_revocation.stamp;
++		auto old = stamp.load(std::memory_order_relaxed);
++		while (old != disabled && !stamp.compare_exchange_weak(old, old - 1,
++				std::memory_order_acq_rel, std::memory_order_relaxed)) {
++		}
++	}
++
++	ExecutionRevocationPublication(const ExecutionRevocationPublication &) = delete;
++	ExecutionRevocationPublication &operator=(const ExecutionRevocationPublication &) = delete;
++
++private:
++	static constexpr auto active_mask = DARWIN_UML_STATIC_EXECUTION_REVOCATION_ACTIVE_MASK;
++	static constexpr auto epoch_step = active_mask + 1;
++	static constexpr auto disabled = UINT64_MAX;
++};
++
++} // namespace uml::memory
+--- a/darwin/memory/mmu/mapped_backing.cpp
++++ b/darwin/memory/mmu/mapped_backing.cpp
+@@ -2,6 +2,7 @@
+ #include "mapped_backing.hpp"
+ 
+ #include "allocation_fault.hpp"
++#include "execution_revocation.hpp"
+ #include "../shared_backing.hpp"
+ 
+ #include "uml_darwin_guest.h"
+@@ -227,8 +228,10 @@
+ void MappedBacking::invalidate_code_page(void *handle) noexcept
+ {
+ 	auto *page = static_cast<CodePage *>(handle);
+-	if (page != nullptr)
++	if (page != nullptr) {
++		ExecutionRevocationPublication publication;
+ 		page->version.fetch_add(1, std::memory_order_release);
++	}
+ }
+ 
+ void MappedBacking::retire_code_page(std::uint64_t offset) noexcept

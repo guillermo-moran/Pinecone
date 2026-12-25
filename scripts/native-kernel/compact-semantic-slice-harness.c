@@ -1,0 +1,30 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef MAPPED_CORE_SOURCE
+#define MAPPED_CORE_SOURCE "../../Sources/ARM64VizNative/ARM64VizNative.c"
+#endif
+#include MAPPED_CORE_SOURCE
+#define main retained_core_main
+#include "compact-core-harness.c"
+#undef main
+static uint32_t branch(uint64_t from,uint64_t to){return 0x14000000U|((uint32_t)((to-from)/4)&0x3ffffff);}
+static int mapped_read(void*opaque,uint32_t raw,uint64_t pc,uint64_t flags,uint64_t sp,uint64_t*value){Fixture*f=owner(opaque);int ok=read_system(opaque,raw,pc,flags,sp,value);if(f->mutation_mode==42)avz_native_block_cache_clear(f->cache);return ok;}
+static AVZNativeBlockResult mapped(Fixture*f,AVZNativeInstruction*instructions,AVZNativeCompactOp*ops,uint64_t*pcs,uint16_t*offsets,unsigned blocks,unsigned index,unsigned count,unsigned budget,int admit,const uint8_t*semantic){f->cpu->checkpoint_backedges=admit;return avz_native_run_threaded_decoded_block_cpu_mapped_span(instructions,count,pcs[0],budget,&f->cpu->cpu,avz_native_sparse_ram_read,avz_native_sparse_ram_write,can_access,NULL,mapped_read,NULL,NULL,NULL,synchronous,NULL,&f->ram,NULL,semantic,pcs,offsets,index/4,index,blocks,f->cache,avz_native_block_cache_code_mutation_epoch(f->cache),avz_native_block_cache_shared_code_mutation_epoch(f->cache),0,NULL,ops,f->cpu);}
+static void equal_state(const State*a,const State*b){CHECK(!memcmp(a->x,b->x,sizeof a->x));CHECK(!memcmp(a->low,b->low,sizeof a->low)&&!memcmp(a->high,b->high,sizeof a->high));CHECK(a->sp==b->sp&&a->pc==b->pc&&a->pstate==b->pstate&&a->fpcr==b->fpcr&&a->fpsr==b->fpsr&&a->halted==b->halted);}
+
+#include <time.h>
+static int benchmark(unsigned loops){for(unsigned variant=0;variant<3;variant++){
+ Fixture f;init(&f);State seed=initial(BASE);seed.x[0]=0;seed.x[1]=DATA;load(&f,&seed,1);memset(f.page,0x88,4096);uint64_t v;CHECK(avz_native_sparse_ram_read64(&f.ram,DATA,&v));AVZNativeInstruction instructions[20];AVZNativeCompactOp ops[20];uint64_t pcs[20];uint16_t offsets[]={0,16,20};uint8_t semantic[20]={0};semantic[16]=255;
+ for(unsigned i=0;i<20;i++){uint32_t word=i>=16?0xd503201f:variant==0?0x91000400:variant==1?0xb1000400:i%4==0?0xb1000400:i%4==1?0x10000005:i%4==2?0xf9400023:0x91001c00;CHECK(avz_native_decode_instruction(word,&instructions[i]));ops[i]=compact_prepare(&instructions[i]);pcs[i]=BASE+i*4;}ops[0].opcode|=128;uint64_t fingerprint=0,generic=0;struct timespec start,end;clock_gettime(CLOCK_MONOTONIC,&start);
+ for(unsigned n=0;n<loops;n++){f.cpu->cpu.pc=seed.pc;f.cpu->cpu.x[0]=0;f.cpu->cpu.pstate=seed.pstate;AVZNativeBlockResult r=mapped(&f,instructions,ops,pcs,offsets,1,0,16,16,1,semantic);CHECK(r.steps==16&&r.mapped_blocks==1&&f.cpu->cpu.pc==BASE+64&&f.cpu->cpu.x[0]==(variant==2?32:16));fingerprint+=f.cpu->cpu.pc+f.cpu->cpu.x[0]+f.cpu->cpu.pstate;generic+=r.generic_dispatches;}
+ clock_gettime(CLOCK_MONOTONIC,&end);double seconds=(end.tv_sec-start.tv_sec)+(end.tv_nsec-start.tv_nsec)/1e9;printf("{\"variant\":%u,\"instructions\":%llu,\"seconds\":%.9f,\"fingerprint\":%llu,\"generic\":%llu}\n",variant,(unsigned long long)loops*16,seconds,(unsigned long long)fingerprint,(unsigned long long)generic);destroy(&f);
+ }return 0;}
+int main(int argc,char**argv){if(argc>1)return benchmark((unsigned)strtoul(argv[1],NULL,10));CHECK(avz_native_execution_context_semantic_slice_bypasses(NULL)==0);unsigned cases=0;Fixture a,b;init(&a);init(&b);for(unsigned bits=0;bits<2;bits++)for(unsigned flags=0;flags<4;flags++)for(unsigned imm=0;imm<4;imm++)for(unsigned rnslot=0;rnslot<3;rnslot++)for(unsigned rdslot=0;rdslot<3;rdslot++)for(unsigned budget=1;budget<=6;budget++){
+ unsigned rn=rnslot==2?31:rnslot,rd=rdslot==2?31:rdslot;uint32_t word=0x11000000U|(bits<<31)|((flags&1)<<30)|((flags>>1)<<29)|((imm==3?1U:0U)<<22)|((imm==0?0U:imm==1?1U:0xfffU)<<10)|(rn<<5)|rd;
+ uint64_t pcs[8]={BASE,BASE+4,BASE+8,BASE+12,BASE+0x100,BASE+0x104,BASE+0x108,BASE+0x10c};uint16_t offsets[]={0,4,8};uint32_t words[]={word,0x10000005,0x91001c84,branch(pcs[3],BASE+0x800),0xf0000030,0xf9400611,0x91002210,0xd61f0220};AVZNativeInstruction instructions[8];AVZNativeCompactOp clean[8],marked[8];uint8_t sem[8]={0};sem[4]=255;
+ for(unsigned i=0;i<8;i++){CHECK(avz_native_decode_instruction(words[i],&instructions[i]));clean[i]=compact_prepare(&instructions[i]);}memcpy(marked,clean,sizeof clean);marked[0].opcode|=128;
+ State seed=initial(BASE);load(&a,&seed,1);load(&b,&seed,1);AVZNativeBlockResult ra=mapped(&a,instructions,clean,pcs,offsets,1,0,4,budget,1,sem),rb=mapped(&b,instructions,marked,pcs,offsets,1,0,4,budget,1,sem);State sa=store(&a),sb=store(&b);CHECK(ra.steps==rb.steps&&ra.status==rb.status&&ra.mapped_blocks==rb.mapped_blocks);equal_state(&sa,&sb);CHECK(rb.generic_dispatches==1);CHECK(avz_native_execution_context_semantic_slice_bypasses(a.cpu)==0);CHECK(avz_native_execution_context_semantic_slice_bypasses(b.cpu)==cases+1);cases++;
+ }
+ destroy(&a);destroy(&b);
+ Fixture f;init(&f);f.words[0]=0xf0000030;f.words[1]=0xf9400611;f.words[2]=0x91002210;f.words[3]=0xd61f0220;uint64_t target=BASE+0x100;memcpy(f.page+8,&target,8);State seed=initial(BASE);load(&f,&seed,1);AVZNativeBlockKey key={.pc=BASE};uint32_t status=0,raw=0;const AVZNativeDecodedBlock*block=avz_native_block_cache_get_or_decode(f.cache,&key,fetch,&f,&status,&raw);CHECK(block);const uint8_t*sem=avz_native_decoded_block_semantic_candidates(block);CHECK(sem&&sem[0]);AVZNativeInstruction instructions[4];AVZNativeCompactOp ops[4];uint64_t pcs[4]={BASE,BASE+4,BASE+8,BASE+12};uint16_t offsets[]={0,4};for(unsigned i=0;i<4;i++){CHECK(avz_native_decode_instruction(f.words[i],&instructions[i]));ops[i]=compact_prepare(&instructions[i]);}ops[0].opcode|=128;
+ AVZNativeBlockResult r=mapped(&f,instructions,ops,pcs,offsets,1,0,4,4,1,sem);State out=store(&f);CHECK(r.steps==4&&r.fast_path_hits>=1&&out.pc==target&&out.x[16]==DATA+8&&out.x[17]==target);CHECK(avz_native_execution_context_semantic_slice_bypasses(f.cpu)==0);destroy(&f);cases++;
+ printf("PASS semantic slice cases=%u (outside-prefix marker, first32/64SP/ZR/flags cold decode, preserved actualPLThelper)\n",cases);return 0;}

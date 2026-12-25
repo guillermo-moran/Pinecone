@@ -359,9 +359,6 @@ static int pinecone_register_thread(void) {
     return 1;
 }
 static int pinecone_owned_graphics_fd = -1;
-static int pinecone_packed_a8_enabled = 1;
-static int pinecone_cpu_foreign_fill = 1;
-static int pinecone_cpu_small_composite = 1;
 static uint64_t pinecone_composite_count;
 static uint64_t pinecone_accelerated_count;
 static uint64_t pinecone_accelerated_pixels;
@@ -407,7 +404,6 @@ static uint64_t pinecone_batch_rejection_scope_count;
 static uint64_t pinecone_render_pass_count;
 static uint64_t pinecone_operator_counts[PINECONE_OPERATOR_COUNT];
 static uint64_t pinecone_accelerated_operator_counts[PINECONE_OPERATOR_COUNT];
-static uint64_t pinecone_enabled_operator_mask = UINT64_C(0x100f);
 enum pinecone_geometry_diagnostic {
     PINECONE_GEOMETRY_IDENTITY,
     PINECONE_GEOMETRY_SCALED_NEAREST,
@@ -1090,9 +1086,8 @@ static void pinecone_record_composite(
         __atomic_add_fetch(
             &pinecone_fallback_counts[fallback_reason], 1u, __ATOMIC_RELAXED);
     }
-    const char *diagnostics = getenv("PINECONE_PIXMAN_DIAGNOSTICS");
-    if (diagnostics == NULL || strcmp(diagnostics, "1") != 0 ||
-        (total & (total - 1u)) != 0)
+    /* Emit totals at powers of two to bound diagnostic traffic. */
+    if ((total & (total - 1u)) != 0)
         return;
 
     char line[640];
@@ -1343,14 +1338,6 @@ static void pinecone_record_composite(
 
 static void pinecone_resolve_symbols(void) {
     real_composite32 = dlsym(RTLD_NEXT, "pixman_image_composite32");
-    const char *packed_a8 = getenv("PINECONE_PIXMAN_PACKED_A8");
-    pinecone_packed_a8_enabled = packed_a8 == NULL ||
-        strcmp(packed_a8, "0") != 0;
-    const char *cpu_foreign_fill = getenv("PINECONE_PIXMAN_CPU_FOREIGN_FILL");
-    pinecone_cpu_foreign_fill = cpu_foreign_fill == NULL ||
-        strcmp(cpu_foreign_fill, "0") != 0;
-    const char *cpu_small = getenv("PINECONE_PIXMAN_CPU_SMALL_COMPOSITE");
-    pinecone_cpu_small_composite = cpu_small == NULL || strcmp(cpu_small, "0") != 0;
     real_get_data = dlsym(RTLD_NEXT, "pixman_image_get_data");
     real_get_stride = dlsym(RTLD_NEXT, "pixman_image_get_stride");
     real_get_width = dlsym(RTLD_NEXT, "pixman_image_get_width");
@@ -1377,15 +1364,6 @@ static void pinecone_resolve_symbols(void) {
     real_region32_contains_rectangle = dlsym(
         RTLD_NEXT, "pixman_region32_contains_rectangle");
     real_fill = dlsym(RTLD_NEXT, "pixman_fill");
-    const char *operator_mask = getenv("PINECONE_PIXMAN_OPERATOR_MASK");
-    if (operator_mask != NULL && *operator_mask != '\0') {
-        char *end = NULL;
-        errno = 0;
-        unsigned long long parsed = strtoull(operator_mask, &end, 0);
-        if (errno == 0 && end != operator_mask && *end == '\0')
-            pinecone_enabled_operator_mask =
-                (uint64_t)parsed & UINT64_C(0x3fff);
-    }
 }
 
 static void pinecone_resolve(void) {
@@ -1708,9 +1686,6 @@ static void pinecone_log_image_state_rejection_locked(
     const struct pinecone_image_state *source,
     const struct pinecone_image_state *destination
 ) {
-    const char *diagnostics = getenv("PINECONE_PIXMAN_DIAGNOSTICS");
-    if (diagnostics == NULL || strcmp(diagnostics, "1") != 0)
-        return;
     if (__atomic_exchange_n(
             &pinecone_image_state_diagnostic_written, 1, __ATOMIC_RELAXED)) {
         return;
@@ -2338,7 +2313,7 @@ static int pinecone_prefer_cpu_composite_locked(
     /* Guest measurements favor CPU for these tiny standalone draws. Do not
      * split a compositor pass or a batch already amortizing GPU submission.
      * The normal CPU-return path still fences and invalidates every image. */
-    return pinecone_cpu_small_composite && !pinecone_render_pass_depth &&
+    return !pinecone_render_pass_depth &&
         !pinecone_thread_batch.command_count && op == PINECONE_PIXMAN_OP_OVER &&
         width && height && (uint64_t)width * height <= 256 &&
         destination_format == PINECONE_FORMAT_A8R8G8B8 &&
@@ -2356,9 +2331,6 @@ static int pinecone_try_composite(
 ) {
     *fallback_reason = PINECONE_FALLBACK_OPERATION;
     if ((unsigned int)op > PINECONE_PIXMAN_OP_SATURATE)
-        return 0;
-    if ((pinecone_enabled_operator_mask &
-         (UINT64_C(1) << (unsigned int)op)) == 0)
         return 0;
     int source_required = op != PINECONE_PIXMAN_OP_CLEAR &&
         op != PINECONE_PIXMAN_OP_DST;
@@ -2547,12 +2519,6 @@ static int pinecone_try_composite(
             *fallback_reason = PINECONE_FALLBACK_SOURCE;
             return 0;
         }
-        if (!pinecone_packed_a8_enabled &&
-            source_format == PINECONE_FORMAT_A8) {
-            pthread_mutex_unlock(&pinecone_lock);
-            *fallback_reason = PINECONE_FALLBACK_SOURCE;
-            return 0;
-        }
         const size_t source_bytes_per_pixel =
             source_format == PINECONE_FORMAT_A8 ? 1u : 4u;
         if (source_format == PINECONE_FORMAT_A8 &&
@@ -2708,12 +2674,6 @@ static int pinecone_try_composite(
             int mask_width = real_get_width(mask);
             int mask_height = real_get_height(mask);
             pixman_format_code_t mask_format = real_get_format(mask);
-            if (!pinecone_packed_a8_enabled &&
-                mask_format == PINECONE_FORMAT_A8) {
-                pthread_mutex_unlock(&pinecone_lock);
-                *fallback_reason = PINECONE_FALLBACK_MASK;
-                return 0;
-            }
             if (mask_format == PINECONE_FORMAT_A8) {
                 __atomic_add_fetch(
                     &pinecone_mask_counts[PINECONE_MASK_A8],
@@ -3277,7 +3237,7 @@ void pinecone_pixman_end_render_pass(void) {
      * still force an earlier flush for a genuine hazard. */
 }
 
-/* These hooks are consumed by the optional Pinecone wlroots patch. They keep
+/* These hooks are consumed by the Pinecone wlroots patch. They keep
  * synchronization at wlroots' real buffer and output boundaries instead of
  * making the Pixman interposer guess when a frame is complete. */
 void pinecone_pixman_begin_cpu_access_flags(uint32_t flags) {
@@ -3541,55 +3501,6 @@ pixman_bool_t pixman_fill(
         }
         if (!accelerated && pinecone_flush_and_wait_locked() != 0)
             abort(); /* No safe CPU fallback after an unsuccessful fence. */
-    } else if (bpp == 32 && !pinecone_cpu_foreign_fill && (filler >> 24u) == 0xffu) {
-        int graphics_fd = pinecone_graphics_fd_locked();
-        struct pinecone_upload_surface *upload =
-            &pinecone_uploads[PINECONE_UPLOAD_DESTINATION];
-        if (graphics_fd >= 0 &&
-            pinecone_flush_batch_locked() == 0 &&
-            pinecone_ensure_upload_locked(
-                upload, graphics_fd, (uint32_t)width, (uint32_t)height)) {
-            struct pinecone_2d_payload payload = {
-                .magic = PINECONE_MAGIC,
-                .version = PINECONE_EXACT_COMPOSITE_VERSION,
-                .operation = PINECONE_PIXMAN_OP_SRC,
-                .flags = PINECONE_SOURCE_IS_SOLID,
-                .source_resource_id = 0,
-                .destination_resource_id = upload->handle,
-                .source_x = 0,
-                .source_y = 0,
-                .destination_x = 0,
-                .destination_y = 0,
-                .width = (uint32_t)width,
-                .height = (uint32_t)height,
-                .color = filler,
-                .source_width = 0,
-                .source_height = 0,
-                .mask_resource_id = 0,
-                .mask_alpha = 0
-            };
-            uint32_t handle = upload->handle;
-            if (pinecone_submit_locked(
-                    graphics_fd, &payload, sizeof(payload),
-                    &handle, 1u, 0) == 0) {
-                const size_t row_bytes = (size_t)width * 4u;
-                for (int row = 0; row < height; row++) {
-                    memcpy(
-                        (uint8_t *)bits +
-                            ((size_t)y + (size_t)row) * row_stride +
-                            (size_t)x * 4u,
-                        (const uint8_t *)upload->address +
-                            (size_t)row * upload->pitch,
-                        row_bytes
-                    );
-                }
-                __atomic_add_fetch(&pinecone_copyback_bytes,
-                    (uint64_t)row_bytes * (uint32_t)height, __ATOMIC_RELAXED);
-                accelerated = 1;
-            }
-        }
-        if (!accelerated && pinecone_flush_and_wait_locked() != 0)
-            abort();
     } else {
         /* Ordinary CPU buffers have no host resource to fill directly. Avoid
          * a GPU scratch fill followed by an interpreted memcpy back to RAM.

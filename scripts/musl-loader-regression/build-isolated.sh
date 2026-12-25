@@ -6,10 +6,6 @@ ARCHIVE="${1:?usage: build-isolated.sh musl-1.2.6.tar.gz alpine-patch-dir new-wo
 ALPINE_PATCHES="${2:?missing Alpine patch directory}"
 WORK="${3:?missing new work directory}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-STATS="${PINECONE_MUSL_STARTUP_STATS_BUILD:-0}"
-IDENTITY="${PINECONE_MUSL_SYMBOL_IDENTITY:-0}"
-case "$STATS" in 0|1) ;; *) echo "stats build must be 0 or 1" >&2; exit 2 ;; esac
-case "$IDENTITY" in 0|1) ;; *) echo "symbol identity must be 0 or 1" >&2; exit 2 ;; esac
 [[ "$(uname -s)" == Linux && "$(uname -m)" == aarch64 ]] || {
   echo "Requires native Linux/aarch64" >&2; exit 2;
 }
@@ -28,14 +24,10 @@ for name in handle-aux-at_base.patch \
 done
 patch --fuzz=0 -p1 < "$ROOT/patches/musl-pinecone-startup-symbol-cache.patch"
 patch --fuzz=0 -p1 < "$ROOT/patches/musl-pinecone-gnu-hash-reuse.patch"
-if [[ "$IDENTITY" == 1 ]]; then
-  patch --fuzz=0 -p1 < "$ROOT/patches/musl-pinecone-symbol-identity.patch"
-fi
+patch --fuzz=0 -p1 < "$ROOT/patches/musl-pinecone-symbol-identity.patch"
 cd "$WORK/build"
-flags="-O2"
-[[ "$STATS" == 0 ]] || flags="$flags -DPINECONE_MUSL_STARTUP_STATS=1"
 ../source/configure --disable-static --enable-debug --prefix=/usr \
-  CFLAGS="$flags" LDFLAGS="-Wl,-soname,libc.musl-aarch64.so.1" > configure.log
+  CFLAGS="-O2" LDFLAGS="-Wl,-soname,libc.musl-aarch64.so.1" > configure.log
 make -j"${JOBS:-2}" > build.log 2>&1
 cp lib/libc.so "$WORK/ld-musl-aarch64.so.1"
 printf 'Isolated loader: %s/ld-musl-aarch64.so.1\n' "$WORK"

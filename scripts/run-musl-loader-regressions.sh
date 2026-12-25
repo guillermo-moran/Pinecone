@@ -14,9 +14,7 @@ run_check() {
     return 1
   fi
   cat "$WORK/stderr" >&2
-  case "${PINECONE_MUSL_EXPECT_STATS:-}" in
-    1)
-      python3 - "$ROOT/musl-loader-regression" "$WORK/stderr" <<'PY'
+  python3 - "$ROOT/musl-loader-regression" "$WORK/stderr" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -24,11 +22,6 @@ sys.dont_write_bytecode = True
 from measure import parse_stats
 parse_stats(Path(sys.argv[2]).read_text())
 PY
-      ;;
-    0) ! grep -q '^pinecone-musl-startup ' "$WORK/stderr" ;;
-    "") ;;
-    *) echo "PINECONE_MUSL_EXPECT_STATS must be 0 or 1" >&2; return 2 ;;
-  esac
 }
 
 for hash in gnu sysv both; do

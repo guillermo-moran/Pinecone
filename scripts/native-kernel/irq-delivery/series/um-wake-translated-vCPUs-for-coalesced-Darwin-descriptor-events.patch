@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenAI Codex <codex@openai.com>
+Date: Fri, 25 Dec 2026 01:12:46 -0600
+Subject: [PATCH] um: wake translated vCPUs for coalesced Darwin descriptor
+ events
+
+---
+ arch/um/os-Darwin/internal.h     |  2 ++
+ arch/um/os-Darwin/irq.c          | 53 +++++++++++++++++++++++++++-----
+ arch/um/os-Darwin/irq.h          | 10 +++---
+ arch/um/os-Darwin/skas/process.c |  9 +++++-
+ arch/um/os-Darwin/smp.c          |  9 ++++++
+ arch/um/os-Darwin/time.c         | 13 +++++---
+ 6 files changed, 80 insertions(+), 16 deletions(-)
+
+diff --git a/arch/um/os-Darwin/internal.h b/arch/um/os-Darwin/internal.h
+index f8fd72858927cfb1baac0872a7787984f1b414fc..b95f082e0c3c37855702e106ffb1898fbd3100ae 100644
+--- a/arch/um/os-Darwin/internal.h
++++ b/arch/um/os-Darwin/internal.h
+@@ -78,6 +78,7 @@ void darwin_ipi_idle_end(void);
+ void darwin_ipi_idle_drain(void);
+ void darwin_ipi_idle_consume(long bytes);
+ int darwin_wake_idle_secondary(void);
++void darwin_irq_kick_guest(int cpu);
+ unsigned int darwin_ipi_guest_snapshot(const unsigned int **sequence);
+ void darwin_ipi_guest_begin(void);
+ void darwin_ipi_guest_end(void);
+@@ -118,6 +119,7 @@ static inline void darwin_ipi_idle_end(void) { }
+ static inline void darwin_ipi_idle_drain(void) { }
+ static inline void darwin_ipi_idle_consume(long bytes) { (void)bytes; }
+ static inline int darwin_wake_idle_secondary(void) { return -1; }
++static inline void darwin_irq_kick_guest(int cpu) { (void)cpu; }
+ static inline unsigned int darwin_ipi_guest_snapshot(
+ 	const unsigned int **sequence)
+ {
+diff --git a/arch/um/os-Darwin/irq.c b/arch/um/os-Darwin/irq.c
+index aba6c41cc4f6b3adf45f4dd616877bf0effd6b2b..1de1700bf34ca4738e1bb644970b8defbbb5585b 100644
+--- a/arch/um/os-Darwin/irq.c
++++ b/arch/um/os-Darwin/irq.c
+@@ -93,6 +93,30 @@ static int notification_parked;
+  */
+ static int dispatch_owner = -1;
+ static int dispatch_missed;
++
++/* Advisory only. The dispatch kqueue owns the actual edges. Keep the
++ * idle handshake independent, since suspend does not drain that queue.
++ * One pending batch costs at most one translated exit per target. */
++enum { IRQ_QUIET, IRQ_PRIMARY, IRQ_TAKEOVER };
++static int descriptor_hint;
++
++int darwin_irq_pending(int cpu)
++{
++	int hint = __atomic_load_n(&descriptor_hint, __ATOMIC_ACQUIRE);
++
++	return cpu == 0 ? hint != IRQ_QUIET : hint == IRQ_TAKEOVER;
++}
++
++static void request_dispatch(int takeover)
++{
++	int expected = takeover ? IRQ_PRIMARY : IRQ_QUIET;
++	int next = takeover ? IRQ_TAKEOVER : IRQ_PRIMARY;
++
++	if (__atomic_compare_exchange_n(&descriptor_hint, &expected, next, 0,
++					__ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++		darwin_irq_kick_guest(takeover ? 1 : 0);
++}
++
+ static unsigned long long last_dispatch_ns;
+ /*
+  * Set by the poll of the dispatch queue when it returns an edge, and read and
+@@ -177,6 +201,9 @@ int darwin_irq_dispatch(int cpu, unsigned long long now,
+ 	if ((long long)(now - last_dispatch_ns) > 0)
+ 		__atomic_store_n(&last_dispatch_ns, now, __ATOMIC_RELAXED);
+ 	do {
++		/* Only the owner acknowledges, before polling. A racing
++		 * notification can then request another boundary. */
++		__atomic_exchange_n(&descriptor_hint, IRQ_QUIET, __ATOMIC_ACQ_REL);
+ 		__atomic_store_n(&dispatch_collected, 0, __ATOMIC_RELAXED);
+ 		sigio_handler(SIGIO, NULL, registers, NULL);
+ 		if (__atomic_load_n(&dispatch_collected, __ATOMIC_RELAXED))
+@@ -208,14 +235,16 @@ static struct timespec relative_time(unsigned long long target,
+  * - a CPU0 in its idle wait is woken, which ends the wait, and one that is
+  *   not idle is woken at its next idle entry (idle_wake_pending; a system
+  *   suspend drains nothing before it sleeps, so it relies on this); and
++ * - if no dispatch has begun after DARWIN_IRQ_PRIMARY_GRACE_NS, ask
++ *   CPU0 to return from translated code at a cooperative boundary;
+  * - an edge that no dispatch has begun after for DARWIN_IRQ_TAKEOVER_NS means
+  *   CPU0 is late, busy or idle, so an idle secondary is woken to dispatch it,
+  *   and again after each interval until a dispatch begins.  A secondary that
+- *   is busy needs no wake: its own tick takes over.
++ *   is busy can also collect at a cooperative boundary before its tick.
+  *
+  * The thread never waits for CPU0, so it reads the next edge while CPU0 is
+  * held.  While CPU0 is not idle it stops reading edges, though, because a
+- * busy CPU0 collects them at its tick and each further edge would only wake
++ * busy CPU0 now collects at its next cooperative boundary and would wake
+  * the thread to do nothing.  It leaves idle_wake_pending set and waits on
+  * park_kqueue, which holds the stop event and the event that CPU0's next idle
+  * entry triggers, for as long as the takeover deadline allows.  The edges
+@@ -242,6 +271,7 @@ static void *notification_thread(void *unused)
+ 	unsigned long long read_at = 0;
+ 	unsigned long long retry = DARWIN_IRQ_TAKEOVER_CHECK_NS;
+ 	int unserved = 0;
++	int primary_requested = 0;
+ 	int parked = 0;
+ 	int waited;
+ 	int delayed = 0;
+@@ -319,7 +349,8 @@ static void *notification_thread(void *unused)
+ 			}
+ 			unserved = 1;
+ 			seen = now;
+-			late_at = since + DARWIN_IRQ_TAKEOVER_NS;
++			primary_requested = 0;
++			late_at = since + DARWIN_IRQ_PRIMARY_GRACE_NS;
+ 			retry = DARWIN_IRQ_TAKEOVER_CHECK_NS;
+ 			/* One that has begun since is after the read. */
+ 			if (dispatched_since(seen))
+@@ -329,6 +360,14 @@ static void *notification_thread(void *unused)
+ 			delayed = 0;
+ 			read_at = now;
+ 		}
++		/* Give idle exits and ordinary clock dispatches first chance.
++		 * Use the original deadline for both escalations so a delayed
++		 * notifier does not make an already late edge wait twice. */
++		if (unserved && !primary_requested && now >= late_at) {
++			primary_requested = 1;
++			request_dispatch(0);
++			late_at += DARWIN_IRQ_TAKEOVER_NS - DARWIN_IRQ_PRIMARY_GRACE_NS;
++		}
+ 		if (unserved && now >= late_at) {
+ 			int woke = darwin_wake_idle_secondary();
+ 
+@@ -338,10 +377,9 @@ static void *notification_thread(void *unused)
+ 			} else if (woke) {
+ 				late_at = now + DARWIN_IRQ_TAKEOVER_NS;
+ 			} else {
+-				/* None is idle.  A busy one takes over at its
+-				 * own tick, an idle one may be about to wait:
+-				 * look again soon, then less often.
+-				 */
++				/* No idle secondary. Nudge one translated run and
++				 * keep the timed retry for transitions to idle. */
++				request_dispatch(1);
+ 				late_at = now + retry;
+ 				retry = retry * 2 < DARWIN_IRQ_TAKEOVER_NS ?
+ 					retry * 2 : DARWIN_IRQ_TAKEOVER_NS;
+@@ -654,6 +692,7 @@ int os_setup_epoll(void)
+ 	__atomic_store_n(&dispatch_owner, -1, __ATOMIC_SEQ_CST);
+ 	__atomic_store_n(&dispatch_missed, 0, __ATOMIC_SEQ_CST);
+ 	__atomic_store_n(&last_dispatch_ns, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&descriptor_hint, IRQ_QUIET, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&idle_waiter_valid, 0, __ATOMIC_SEQ_CST);
+ 	__atomic_store_n(&idle_wake_pending, 0, __ATOMIC_SEQ_CST);
+ 	__atomic_store_n(&notification_parked, 0, __ATOMIC_SEQ_CST);
+diff --git a/arch/um/os-Darwin/irq.h b/arch/um/os-Darwin/irq.h
+index c99fc7d6d0f1b109b6c163ebfef55aa99599cca7..30b3c3cb4ce84cb86901416d02043d6d6e6f3749 100644
+--- a/arch/um/os-Darwin/irq.h
++++ b/arch/um/os-Darwin/irq.h
+@@ -6,11 +6,12 @@ struct uml_pt_regs;
+ 
+ /*
+  * How long no CPU may have begun a dispatch of host descriptor events before
+- * a CPU other than CPU0 does (two clock ticks), and how long the notification
+- * thread then waits to see whether the woken CPU did.
++ * a CPU other than CPU0 does (also bounds notifier parking), and how long
++ * the notification thread then waits to see whether the woken CPU did.
+  */
+-#define DARWIN_IRQ_TAKEOVER_NS 20000000ULL
+-#define DARWIN_IRQ_TAKEOVER_CHECK_NS 2000000ULL
++#define DARWIN_IRQ_PRIMARY_GRACE_NS 3000000ULL
++#define DARWIN_IRQ_TAKEOVER_NS 10000000ULL
++#define DARWIN_IRQ_TAKEOVER_CHECK_NS 1000000ULL
+ 
+ /* What darwin_irq_dispatch() returns when it ran the handlers of an edge. */
+ #define DARWIN_IRQ_HANDLED 2
+@@ -21,6 +22,7 @@ struct uml_pt_regs;
+  */
+ #define DARWIN_IRQ_IDLE_WAKE_IDENT 1
+ 
++int darwin_irq_pending(int cpu);
+ int darwin_irq_idle_begin(int queue);
+ void darwin_irq_idle_end(void);
+ int darwin_irq_dispatch(int cpu, unsigned long long now,
+diff --git a/arch/um/os-Darwin/skas/process.c b/arch/um/os-Darwin/skas/process.c
+index 07c0695ddf9a836c63f53646bf2a2417fe96a240..3401fa2f0edfc998c265a81b1f1042938d4cdc28 100644
+--- a/arch/um/os-Darwin/skas/process.c
++++ b/arch/um/os-Darwin/skas/process.c
+@@ -18,6 +18,7 @@
+ #include <sysdep/sme.h>
+ #include "../bridge.h"
+ #include "../internal.h"
++#include "../irq.h"
+ 
+ /* The native entrypoint receives the fixed prefix of uml_pt_regs directly.
+  * These checks make an ABI drift fail at the kernel compiler rather than at a
+@@ -409,7 +410,13 @@ void userspace(struct uml_pt_regs *registers)
+ 
+ 			guest_ipi_snapshot = darwin_ipi_guest_snapshot(
+ 				&guest_ipi_sequence);
+-			darwin_ipi_poll();
++			/* A descriptor kick before the snapshot is already
++			 * included in it. Poll its hint here, just as for IPIs.
++			 * A later kick changes the sequence under the guest. */
++			if (darwin_irq_pending(snapshot_cpu))
++				darwin_timer_poll(registers);
++			else
++				darwin_ipi_poll();
+ 			if (snapshot_cpu == uml_curr_cpu())
+ 				break;
+ 		} while (1);
+diff --git a/arch/um/os-Darwin/smp.c b/arch/um/os-Darwin/smp.c
+index 1ce68154da03765b0a2ca1c3e732f9ce7db5b035..ff08ef8597ed5d4fc91ce92832e0a06ba3a6b616 100644
+--- a/arch/um/os-Darwin/smp.c
++++ b/arch/um/os-Darwin/smp.c
+@@ -451,6 +451,15 @@ int darwin_wake_idle_secondary(void)
+ 	return 0;
+ }
+ 
++/* Break a translated run at its next block boundary. Descriptor readiness
++ * is not a Linux IPI: do not raise a vector or signal a kernel carrier.
++ * An idle carrier uses the existing kqueue or pipe handshake instead. */
++void darwin_irq_kick_guest(int cpu)
++{
++	if ((unsigned int)cpu < CONFIG_NR_CPUS)
++		__atomic_fetch_add(&guest_ipi_sequences[cpu], 1, __ATOMIC_RELEASE);
++}
++
+ unsigned int darwin_ipi_guest_snapshot(const unsigned int **sequence)
+ {
+ 	int cpu = uml_curr_cpu();
+diff --git a/arch/um/os-Darwin/time.c b/arch/um/os-Darwin/time.c
+index ce12545935cc9f7e3f6bb4914afe97c30f229b67..2653e0e058d7c8d8f950febab096c7fd656885c8 100644
+--- a/arch/um/os-Darwin/time.c
++++ b/arch/um/os-Darwin/time.c
+@@ -167,16 +167,20 @@ void darwin_timer_poll(struct uml_pt_regs *registers)
+ {
+ 	struct darwin_cpu_timer *state;
+ 	unsigned long long now;
+-	int cpu;
++	int cpu, pending, expired;
+ 
+ 	darwin_ipi_poll();
+ 	/* IPI completion may schedule this task on another virtual CPU. */
+ 	cpu = uml_curr_cpu();
+ 	state = timer_for_cpu(cpu);
+-	if (!darwin_timers_cooperative() || !state->active)
++	if (!darwin_timers_cooperative())
++		return;
++	pending = darwin_irq_pending(cpu);
++	if (!state->active && !pending)
+ 		return;
+ 	now = (unsigned long long)os_nsecs();
+-	if (consume_expired_timer(state, now)) {
++	expired = consume_expired_timer(state, now);
++	if (expired || pending) {
+ 		int previous = darwin_mask_irqs_trace();
+ 
+ 		/*
+@@ -190,7 +194,8 @@ void darwin_timer_poll(struct uml_pt_regs *registers)
+ 		 * for much longer than a tick; see darwin_irq_dispatch().
+ 		 */
+ 		darwin_irq_dispatch(cpu, now, registers);
+-		timer_handler(SIGALRM, NULL, registers);
++		if (expired)
++			timer_handler(SIGALRM, NULL, registers);
+ 		darwin_restore_irqs_trace(previous);
+ 	}
+ }

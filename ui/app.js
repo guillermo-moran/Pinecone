@@ -22,36 +22,12 @@ const adapters = [
     next: ["Add load address metadata.", "Map RAM and UART."]
   },
   {
-    id: "rtos-direct",
-    name: "RTOS / Microkernel",
-    status: "planned",
-    required: ["arm64KernelImage"],
-    optional: ["deviceTreeBlob", "rawARM64Binary"],
-    next: ["Define entry point.", "Add timer and UART expectations."]
-  },
-  {
     id: "linux-direct",
-    name: "Linux Direct Boot",
+    name: "Alpine Linux Direct Boot",
     status: "loadable",
     required: ["arm64KernelImage"],
     optional: ["initrd", "deviceTreeBlob", "diskImage", "rootFilesystem"],
-    next: ["Handoff loads kernel/initrd/FDT.", "Execution now reaches exception/fault routing before shell."]
-  },
-  {
-    id: "aosp",
-    name: "AOSP Android",
-    status: "planned",
-    required: ["arm64KernelImage", "initrd"],
-    optional: ["androidSystemImage", "androidVendorImage", "androidProductImage", "androidSuperImage", "diskImage"],
-    next: ["Boot open Linux first.", "Model Android storage and virtio devices."]
-  },
-  {
-    id: "bsd-direct",
-    name: "BSD ARM64",
-    status: "planned",
-    required: ["arm64KernelImage"],
-    optional: ["diskImage", "deviceTreeBlob"],
-    next: ["Confirm boot ABI.", "Generate platform description."]
+    next: ["Use prepare-linux to check the kernel, initramfs and disk handoff.", "Use run-linux-trace to observe the Alpine shell on the serial console."]
   },
   {
     id: "proprietary-boundary",
@@ -73,8 +49,7 @@ const alpineCanary = {
   memory: "512 MiB",
   entry: "0x40080000",
   bootArgs: "console=ttyAMA0 earlycon=pl011,mmio32,0x9000000 rdinit=/init loglevel=7",
-  blocker: "ttyAMA0 shell reached through the custom /init path; command injection can run foreground shell commands.",
-  next: "Add raw terminal key events, persistent block storage, and framebuffer display after console bring-up."
+  next: "For persistent storage, use the minimal initramfs and a writable copy of rootfs.ext4."
 };
 
 const dropZone = document.getElementById("dropZone");
@@ -135,10 +110,7 @@ function classify(name) {
   if (lower.endsWith(".dtb") || lower.endsWith(".dtbo")) return "deviceTreeBlob";
   if (lower.includes("initrd") || lower.includes("ramdisk") || lower.endsWith(".cpio") || lower.endsWith(".cpio.gz")) return "initrd";
   if (lower === "image" || lower.includes("vmlinuz") || lower.includes("kernel") || lower.endsWith(".elf")) return "arm64KernelImage";
-  if (lower === "system.img") return "androidSystemImage";
-  if (lower === "vendor.img") return "androidVendorImage";
-  if (lower === "product.img") return "androidProductImage";
-  if (lower === "super.img") return "androidSuperImage";
+  if (lower.endsWith(".ext4")) return "rootFilesystem";
   if (lower.endsWith(".json")) return "metadataManifest";
   if (lower.endsWith(".bin")) return "rawARM64Binary";
   if (lower.endsWith(".img") || lower.endsWith(".raw") || lower.endsWith(".qcow2")) return "diskImage";
@@ -253,7 +225,7 @@ function renderBootSession() {
   `).join("");
 
   terminalOutput.textContent = [
-    "arm64viz boot-lab",
+    "Alpine Linux shell example",
     "$ swift run arm64viz prepare-linux artifacts/linux-shell/out/Image --initrd artifacts/linux-shell/out/initramfs-virt-ttyinit.cpio --memory-mib 512 --minimal-devices --bootargs \"console=ttyAMA0 earlycon=pl011,mmio32,0x9000000 rdinit=/init loglevel=7\"",
     "handoff: ok",
     `entry: ${alpineCanary.entry}`,
@@ -261,7 +233,6 @@ function renderBootSession() {
     "initrd: staged in guest RAM",
     "",
     "$ swift run -c release arm64viz run-linux-trace artifacts/linux-shell/out/Image --initrd artifacts/linux-shell/out/initramfs-virt-ttyinit.cpio --memory-mib 512 --minimal-devices --max-steps 400000000 --trace-depth 256 --bootargs \"console=ttyAMA0 earlycon=pl011,mmio32,0x9000000 rdinit=/init loglevel=7\" --uart-input-after-output \"arm64viz init: ttyAMA0 console ready\" --uart-input-line \"echo TTYINIT_OK\"",
-    `trace: ${alpineCanary.blocker}`,
     "",
     "ttyAMA0: /init launched a controlling-terminal shell.",
     `next: ${alpineCanary.next}`
@@ -272,7 +243,7 @@ function bootSummary() {
   if (state.artifacts.some(artifact => artifactFindings(artifact).length > 0)) {
     return { status: "policy blocked", statusClass: "deny-text" };
   }
-  return { status: "fault blocked", statusClass: "warn-text" };
+  return { status: "example", statusClass: "" };
 }
 
 function drawMachine() {
@@ -283,7 +254,7 @@ function drawMachine() {
   ctx.fillRect(0, 0, width, height);
 
   const hasRestricted = state.artifacts.some(artifact => artifactFindings(artifact).length > 0);
-  machineStatus.textContent = hasRestricted ? "blocked" : "fault blocked";
+  machineStatus.textContent = hasRestricted ? "blocked" : "boot plan";
 
   const lanes = [
     { label: "CPU", x: 42, y: 58, w: 140, h: 58, color: "#73d6c9" },
@@ -313,10 +284,10 @@ function drawMachine() {
   ctx.font = "650 15px system-ui, sans-serif";
   const summary = state.artifacts.length
     ? `${state.artifacts.length} artifact${state.artifacts.length === 1 ? "" : "s"} staged`
-    : "Alpine aarch64 canary staged in artifacts/";
+    : "Alpine Linux on ARM64";
   ctx.fillText(summary, 42, 296);
   ctx.font = "520 15px system-ui, sans-serif";
-  ctx.fillText(hasRestricted ? "Policy blocks restricted packages before boot planning." : "Linux handoff is prepared; execution stops before /bin/sh at exception vector translation.", 42, 322);
+  ctx.fillText(hasRestricted ? "Policy blocks restricted packages before boot planning." : "The ARM64 kernel uses the generated device tree to find the serial console.", 42, 322);
 }
 
 function drawLine(x1, y1, x2, y2) {

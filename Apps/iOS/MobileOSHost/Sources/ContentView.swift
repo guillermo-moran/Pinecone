@@ -6,179 +6,120 @@ import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var model: MobileOSHostModel
-
-    var body: some View {
-        Group {
-            if model.selectedBootTarget == nil {
-                GuestBootPicker()
-            } else {
-                LinuxConsoleView()
-            }
-        }
-        .animation(.easeInOut(duration: 0.2), value: model.selectedBootTarget)
-    }
-}
-
-private struct GuestBootPicker: View {
-    @EnvironmentObject private var model: MobileOSHostModel
-
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color(red: 0.02, green: 0.04, blue: 0.07), .black],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("Pinecone")
-                            .font(.system(size: 38, weight: .bold, design: .rounded))
-                        Text("Choose a guest to boot")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    VStack(spacing: 14) {
-                        bootCard(
-                            target: .alpine,
-                            icon: "terminal.fill",
-                            detail: "Bundled Alpine environment with the persistent Pinecone desktop and shell.",
-                            footnote: "Ready to boot"
-                        )
-                        bootCard(
-                            target: .android,
-                            icon: "apps.iphone",
-                            detail: "Direct-boot the LineageOS virtio_arm64only guest with Pinecone's virtual devices.",
-                            footnote: "Experimental · reads boot and disk images from Files › Pinecone › LineageOS"
-                        )
-                    }
-
-                    Text("Android support is an early bring-up path. Use a virtio_arm64only build; phone OTA and recovery images are not compatible.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: 680, alignment: .leading)
-                .padding(32)
-                .frame(maxWidth: .infinity)
-            }
-        }
-        .foregroundStyle(.white)
-        .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
-        .task {
-            model.prepareLineageOSImportFolder()
-        }
-    }
-
-    private func bootCard(
-        target: GuestBootTarget,
-        icon: String,
-        detail: String,
-        footnote: String
-    ) -> some View {
-        Button {
-            Task { await model.boot(target) }
-        } label: {
-            HStack(spacing: 18) {
-                Image(systemName: icon)
-                    .font(.system(size: 28, weight: .semibold))
-                    .frame(width: 54, height: 54)
-                    .background(Color.white.opacity(0.09))
-                    .clipShape(RoundedRectangle(cornerRadius: 13))
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(target.displayName)
-                        .font(.title3.weight(.semibold))
-                    Text(detail)
-                        .font(.subheadline)
-                        .foregroundStyle(Color.white.opacity(0.72))
-                    Text(footnote)
-                        .font(.caption)
-                        .foregroundStyle(Color.white.opacity(0.48))
-                }
-                Spacer(minLength: 10)
-                Image(systemName: "chevron.right")
-                    .foregroundStyle(Color.white.opacity(0.5))
-            }
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.white.opacity(0.06))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18)
-                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 18))
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct LinuxConsoleView: View {
-    @EnvironmentObject private var model: MobileOSHostModel
     @State private var terminalFocused = false
     @State private var displayFocused = false
     @State private var controlsPresented = false
-    @State private var selectedView: GuestViewMode = .simulatorInitialView
+    @State private var selectedView: GuestViewMode = .display
 
     var body: some View {
-        ZStack(alignment: .trailing) {
-            guestView
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        GeometryReader { safe in
+            // The cover has a wide inset on the camera side. Let the guest
+            // use the entire panel, but leave the keyboard's inset intact.
+            let insets = safe.safeAreaInsets
+            let cover = abs(insets.trailing - insets.leading) >= 44
+            GeometryReader { screen in
+                let chrome = cover ? EdgeInsets(
+                    top: insets.top, leading: insets.leading,
+                    bottom: max(0, screen.size.height - safe.size.height - insets.top),
+                    trailing: insets.trailing
+                ) : EdgeInsets()
+                content(viewport: screen.size, chrome: chrome)
+            }
+            .ignoresSafeArea(.container, edges: cover ? .all : [])
+        }
+        .background(Color.black.ignoresSafeArea())
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+    }
 
-            GuestControlDrawer(
-                isPresented: $controlsPresented,
-                selectedView: selectedView,
-                keyboardVisible: activeKeyboardFocused,
-                status: model.status,
-                performanceFeed: model.performanceFeed,
-                selectView: selectView,
-                toggleKeyboard: toggleKeyboard,
-                wake: { model.sendGuestKey(code: 143) },
-                reset: {
-                    dismissKeyboard()
-                    Task { await model.restartSelectedGuest() }
-                },
-                reboot: {
-                    model.sendTerminalBytes(Array("reboot\n".utf8))
-                },
-                stop: {
-                    dismissKeyboard()
-                    model.stop()
-                },
-                bootOptions: {
-                    dismissKeyboard()
-                    model.returnToBootOptions()
+    private func content(viewport: CGSize, chrome: EdgeInsets) -> some View {
+        ZStack(alignment: .trailing) {
+            ZStack {
+                if let display = model.nativeKernelDisplay {
+                    NativeKernelDisplaySurface(view: display)
+                        .frame(width: viewport.width, height: viewport.height)
+                        .opacity(selectedView == .display ? 1 : 0)
+                        .allowsHitTesting(selectedView == .display)
                 }
-            )
-            .padding(.trailing, 8)
+                guestView
+                    .padding(selectedView == .terminal ? chrome : EdgeInsets())
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if model.nativeKernelDisplay != nil && selectedView == .display && !controlsPresented {
+                // Use the free end of the Phosh status bar. The keyboard,
+                // window buttons and rightmost keys stay fully tappable.
+                Button {
+                    withAnimation(.snappy(duration: 0.22)) { controlsPresented = true }
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open controls")
+                .padding(.leading, 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                GuestControlDrawer(
+                    isPresented: $controlsPresented,
+                    selectedView: selectedView,
+                    keyboardVisible: activeKeyboardFocused,
+                    status: model.status,
+                    performanceFeed: model.performanceFeed,
+                    showsExecutionCounters: model.nativeKernelDisplay == nil,
+                    selectView: selectView,
+                    toggleKeyboard: toggleKeyboard,
+                    wake: { model.sendGuestKey(code: 143) },
+                    reset: {
+                        dismissKeyboard()
+                        Task { await model.bootAlpine(viewport: viewport) }
+                    },
+                    reboot: {
+                        model.sendTerminalBytes(Array("reboot\n".utf8))
+                    },
+                    stop: {
+                        dismissKeyboard()
+                        model.stop()
+                    }
+                )
+                .padding(controlsPresented ? chrome : EdgeInsets())
+                .padding(.trailing, controlsPresented ? 8 : 0)
+            }
 
             if model.status == .failed, let error = model.lastError {
                 BootFailurePanel(
-                    targetName: model.selectedBootTarget?.displayName ?? "Guest",
                     error: error,
-                    retry: { Task { await model.restartSelectedGuest() } },
-                    bootOptions: model.returnToBootOptions
+                    retry: { Task { await model.bootAlpine(viewport: viewport) } }
                 )
                 .padding(24)
+                .padding(chrome)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.black.opacity(0.72))
                 .transition(.opacity)
             }
         }
-        .padding(.bottom, 8)
-        .background(Color.black.ignoresSafeArea())
-        .ignoresSafeArea(.keyboard, edges: .bottom)
-        .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
-        .onAppear {
-            if model.selectedBootTarget == .android {
-                selectedView = .display
+        .frame(width: viewport.width, height: viewport.height)
+        .overlay(alignment: .top) {
+            if let notice = model.nativeLifecycleNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.white)
+                    .padding(12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .padding()
+                    .padding(chrome)
+            }
+        }
+        .task {
+            if model.status == .idle {
+                await model.bootAlpine(viewport: viewport)
             }
         }
         .onChange(of: selectedView) { _, _ in
+            model.nativeKernelDisplay?.cancelActiveContacts()
             dismissKeyboard()
         }
         .onChange(of: model.isPhoshReady) { _, isReady in
@@ -198,7 +139,7 @@ private struct LinuxConsoleView: View {
         switch selectedView {
         case .terminal:
             ZStack(alignment: .topLeading) {
-                TerminalConsole(text: model.terminalText)
+                TerminalConsole(feed: model.terminal)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         terminalFocused = true
@@ -213,15 +154,23 @@ private struct LinuxConsoleView: View {
                 .opacity(0.01)
             }
         case .display:
-            GuestFramebufferView(
-                feed: model.displayFeed,
-                focused: $displayFocused,
-                onTouch: model.sendTouch,
-                copyFrame: model.displayFrameLease,
-                onPresented: model.recordDisplayPresented,
-                sendText: model.sendGuestKeyboardText,
-                sendKey: model.sendGuestKey
-            )
+            if model.nativeKernelDisplay != nil {
+                DisplayKeyboardBridge(focused: $displayFocused,
+                                      sendText: model.sendGuestKeyboardText,
+                                      sendKey: model.sendGuestKey)
+                    .frame(width: 1, height: 1)
+                    .opacity(0.01)
+            } else {
+                GuestFramebufferView(
+                    feed: model.displayFeed,
+                    focused: $displayFocused,
+                    onTouch: model.sendTouch,
+                    copyFrame: model.displayFrameLease,
+                    onPresented: model.recordDisplayPresented,
+                    sendText: model.sendGuestKeyboardText,
+                    sendKey: model.sendGuestKey
+                )
+            }
         }
     }
 
@@ -273,17 +222,19 @@ private struct GuestControlDrawer: View {
     let keyboardVisible: Bool
     let status: MobileOSHostModel.HostStatus
     @ObservedObject var performanceFeed: HostPerformanceFeed
+    let showsExecutionCounters: Bool
     let selectView: (GuestViewMode) -> Void
     let toggleKeyboard: () -> Void
     let wake: () -> Void
     let reset: () -> Void
     let reboot: () -> Void
     let stop: () -> Void
-    let bootOptions: () -> Void
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
-            ExecutionCounterBadge(feed: performanceFeed)
+            if showsExecutionCounters {
+                ExecutionCounterBadge(feed: performanceFeed)
+            }
 
             HStack(spacing: 6) {
                 Button {
@@ -293,77 +244,18 @@ private struct GuestControlDrawer: View {
                 } label: {
                     Image(systemName: isPresented ? "chevron.right" : "chevron.left")
                         .font(.system(size: 13, weight: .bold))
-                        .frame(width: 28, height: 46)
+                        .frame(width: isPresented ? 44 : 24, height: 48)
                 }
                 .buttonStyle(PineconeDrawerButtonStyle())
                 .accessibilityLabel(isPresented ? "Close controls" : "Open controls")
 
                 if isPresented {
-                    VStack(spacing: 6) {
-                        drawerButton(
-                            image: "terminal",
-                            label: "Show terminal",
-                            selected: selectedView == .terminal
-                        ) {
-                            selectView(.terminal)
-                        }
-                        drawerButton(
-                            image: "display",
-                            label: "Show guest display",
-                            selected: selectedView == .display
-                        ) {
-                            selectView(.display)
-                        }
-
-                        Divider()
-                            .overlay(Color.white.opacity(0.18))
-                            .frame(width: 28)
-                            .padding(.vertical, 2)
-
-                        drawerButton(
-                            image: keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard",
-                            label: keyboardVisible ? "Hide keyboard" : "Show keyboard",
-                            disabled: status != .running
-                        ) {
-                            toggleKeyboard()
-                        }
-                        drawerButton(
-                            image: "sun.max",
-                            label: "Wake guest",
-                            disabled: status != .running
-                        ) {
-                            wake()
-                        }
-                        drawerButton(
-                            image: "arrow.counterclockwise",
-                            label: "Reset VM",
-                            disabled: status == .booting
-                        ) {
-                            reset()
-                        }
-                        drawerButton(
-                            image: "power",
-                            label: "Reboot guest",
-                            disabled: status != .running
-                        ) {
-                            reboot()
-                        }
-                        drawerButton(
-                            image: "stop.fill",
-                            label: "Stop VM",
-                            disabled: status != .running && status != .booting,
-                            role: .destructive
-                        ) {
-                            stop()
-                        }
-                        drawerButton(
-                            image: "square.grid.2x2",
-                            label: "Boot options"
-                        ) {
-                            bootOptions()
-                        }
+                    ViewThatFits(in: .vertical) {
+                        VStack(spacing: 4) { actions }
+                        LazyVGrid(columns: Array(repeating: GridItem(.fixed(44), spacing: 4), count: 2),
+                                  spacing: 4) { actions }
+                            .frame(width: 92)
                     }
-                    .frame(width: 46)
                     .padding(6)
                     .background(.ultraThinMaterial)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -372,6 +264,61 @@ private struct GuestControlDrawer: View {
             }
         }
         .animation(.snappy(duration: 0.22), value: isPresented)
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        drawerButton(
+            image: "terminal",
+            label: "Show terminal",
+            selected: selectedView == .terminal
+        ) {
+            selectView(.terminal)
+        }
+        drawerButton(
+            image: "display",
+            label: "Show guest display",
+            selected: selectedView == .display
+        ) {
+            selectView(.display)
+        }
+
+        drawerButton(
+            image: keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard",
+            label: keyboardVisible ? "Hide keyboard" : "Show keyboard",
+            disabled: status != .running
+        ) {
+            toggleKeyboard()
+        }
+        drawerButton(
+            image: "sun.max",
+            label: "Wake guest",
+            disabled: status != .running
+        ) {
+            wake()
+        }
+        drawerButton(
+            image: "arrow.counterclockwise",
+            label: "Reset VM",
+            disabled: status == .booting
+        ) {
+            reset()
+        }
+        drawerButton(
+            image: "power",
+            label: "Reboot guest",
+            disabled: status != .running
+        ) {
+            reboot()
+        }
+        drawerButton(
+            image: "stop.fill",
+            label: "Stop VM",
+            disabled: status != .running && status != .booting,
+            role: .destructive
+        ) {
+            stop()
+        }
     }
 
     private func drawerButton(
@@ -385,7 +332,7 @@ private struct GuestControlDrawer: View {
         Button(role: role, action: action) {
             Image(systemName: image)
                 .font(.system(size: 15, weight: .semibold))
-                .frame(width: 34, height: 34)
+                .frame(width: 44, height: 44)
                 .foregroundStyle(selected ? Color.black : Color.primary)
                 .background(selected ? Color.white : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -398,14 +345,12 @@ private struct GuestControlDrawer: View {
 }
 
 private struct BootFailurePanel: View {
-    let targetName: String
     let error: String
     let retry: () -> Void
-    let bootOptions: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("\(targetName) could not boot", systemImage: "exclamationmark.triangle.fill")
+            Label("Alpine Linux could not boot", systemImage: "exclamationmark.triangle.fill")
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(.orange)
             Text(error)
@@ -413,12 +358,8 @@ private struct BootFailurePanel: View {
                 .foregroundStyle(Color.white.opacity(0.8))
                 .textSelection(.enabled)
 
-            HStack {
-                Button("Boot Options", action: bootOptions)
-                    .buttonStyle(.bordered)
-                Button("Try Again", action: retry)
-                    .buttonStyle(.borderedProminent)
-            }
+            Button("Try Again", action: retry)
+                .buttonStyle(.borderedProminent)
         }
         .padding(22)
         .frame(maxWidth: 620, alignment: .leading)
@@ -433,7 +374,7 @@ private struct ExecutionCounterBadge: View {
     var body: some View {
         let snapshot = feed.snapshot
         VStack(alignment: .leading, spacing: 1) {
-            counterRow(label: "native", value: snapshot.nativeSteps)
+            counterRow(label: "C interp", value: snapshot.nativeSteps)
             counterRow(label: "fallback", value: snapshot.fallbackSteps)
         }
         .font(.system(size: 9, weight: .medium, design: .monospaced))
@@ -444,7 +385,7 @@ private struct ExecutionCounterBadge: View {
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
-            "Native instructions \(snapshot.nativeSteps), fallback instructions \(snapshot.fallbackSteps)"
+            "C interpreter instructions \(snapshot.nativeSteps), fallback instructions \(snapshot.fallbackSteps)"
         )
     }
 
@@ -485,15 +426,6 @@ private struct PineconeDrawerButtonStyle: ButtonStyle {
 private enum GuestViewMode: Hashable {
     case terminal
     case display
-
-    static var simulatorInitialView: Self {
-#if targetEnvironment(simulator)
-        if ProcessInfo.processInfo.environment["PINECONE_SIMULATOR_SHOW_DISPLAY"] == "1" {
-            return .display
-        }
-#endif
-        return .terminal
-    }
 }
 
 private struct GuestFramebufferView: View {
@@ -720,12 +652,12 @@ private final class GuestTouchCaptureUIView: UIView {
 }
 
 private struct TerminalConsole: View {
-    let text: String
+    @ObservedObject var feed: HostTerminalFeed
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                Text(TerminalTextRenderer.render(text))
+                Text(TerminalTextRenderer.render(feed.text))
                     .font(.system(size: 12, weight: .regular, design: .monospaced))
                     .foregroundStyle(Color(red: 0.72, green: 0.96, blue: 0.82))
                     .textSelection(.enabled)
@@ -736,7 +668,7 @@ private struct TerminalConsole: View {
                     .id("terminal-bottom")
             }
             .background(Color.black)
-            .onChange(of: text) { _, _ in
+            .onChange(of: feed.text) { _, _ in
                 proxy.scrollTo("terminal-bottom", anchor: .bottom)
             }
         }
@@ -908,7 +840,7 @@ private final class DisplayKeyboardInputView: UIView, UIKeyInput {
 private enum TerminalTextRenderer {
     // Keep more UART history in the model for boot-state detection, but only
     // shape the recent tail for the visible terminal. Rendering the full
-    // 64,000-character buffer on every verbose printk update throttles Android.
+    // 64,000-character buffer on every verbose printk update slows the guest.
     private static let visibleCharacterLimit = 16_000
 
     static func render(_ raw: String) -> String {

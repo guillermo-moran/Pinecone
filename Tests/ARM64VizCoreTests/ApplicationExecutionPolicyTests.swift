@@ -47,18 +47,24 @@ final class ApplicationExecutionPolicyTests: XCTestCase {
         return Array("\u{1e}PINECONE_APP_LIFECYCLE ".utf8) + Array(try JSONEncoder().encode(event)) + [10]
     }
 
-    func testPrimaryAndSecondaryPacingHaveIndependentBoundedWindows() {
+    func testLaunchPacingAndQuantumBoostHaveIndependentBoundedWindows() {
         var policy = ApplicationExecutionPolicy(watchdogNanoseconds: 100,
                                                 lifecycleRetentionNanoseconds: 1_000)
-        XCTAssertEqual(policy.pacingSuppression(at: 0), .init(primary: false, secondary: false))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 0), false)
+        XCTAssertEqual(policy.isLatencySensitive(at: 0), false)
         policy.handle(event(), at: 10)
-        XCTAssertEqual(policy.pacingSuppression(at: 109), .init(primary: true, secondary: true))
-        XCTAssertEqual(policy.pacingSuppression(at: 110), .init(primary: true, secondary: false))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 109), true)
+        XCTAssertEqual(policy.isLatencySensitive(at: 109), true)
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 110), true)
+        XCTAssertEqual(policy.isLatencySensitive(at: 110), false)
         policy.handle(event(.launched), at: 900)
-        XCTAssertEqual(policy.pacingSuppression(at: 1_009), .init(primary: true, secondary: false))
-        XCTAssertEqual(policy.pacingSuppression(at: 1_010), .init(primary: false, secondary: false))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 1_009), true)
+        XCTAssertEqual(policy.isLatencySensitive(at: 1_009), false)
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 1_010), false)
+        XCTAssertEqual(policy.isLatencySensitive(at: 1_010), false)
         policy.handle(event(), at: 1_011)
-        XCTAssertEqual(policy.pacingSuppression(at: 1_011), .init(primary: false, secondary: false))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 1_011), false)
+        XCTAssertEqual(policy.isLatencySensitive(at: 1_011), false)
     }
 
     func testOverlappingPresentationsConsumeDistinctPendingLaunches() {
@@ -69,7 +75,8 @@ final class ApplicationExecutionPolicyTests: XCTestCase {
         policy.handle(event(.launched, "second"), at: 40)
         XCTAssertEqual(policy.handle(.applicationPresented("editor-window"), at: 50), .presented)
         XCTAssertEqual(policy.pendingCount, 1)
-        XCTAssertEqual(policy.pacingSuppression(at: 50), .init(primary: false, secondary: false))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 50), false)
+        XCTAssertEqual(policy.isLatencySensitive(at: 50), false)
         XCTAssertEqual(policy.handle(event(.launched), at: 60), .presented)
         XCTAssertEqual(policy.pendingCount, 0)
     }
@@ -79,11 +86,14 @@ final class ApplicationExecutionPolicyTests: XCTestCase {
                                                 lifecycleRetentionNanoseconds: 1_000)
         policy.handle(event(), at: 10)
         policy.handle(event(.requested, "second"), at: 950)
-        XCTAssertEqual(policy.pacingSuppression(at: 1_010), .init(primary: true, secondary: true))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 1_010), true)
+        XCTAssertEqual(policy.isLatencySensitive(at: 1_010), true)
         XCTAssertEqual(policy.pendingCount, 1)
-        XCTAssertEqual(policy.pacingSuppression(at: 1_050), .init(primary: true, secondary: false))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 1_050), true)
+        XCTAssertEqual(policy.isLatencySensitive(at: 1_050), false)
         policy.handle(event(.cancelled, "second"), at: 1_051)
-        XCTAssertEqual(policy.pacingSuppression(at: 1_051), .init(primary: false, secondary: false))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 1_051), false)
+        XCTAssertEqual(policy.isLatencySensitive(at: 1_051), false)
     }
 
     func testPrimarySuppressionEndsOnAllTerminalPathsAfterShortBoost() {
@@ -91,18 +101,23 @@ final class ApplicationExecutionPolicyTests: XCTestCase {
             var policy = ApplicationExecutionPolicy(watchdogNanoseconds: 100)
             policy.handle(event(), at: 10)
             policy.handle(event(.launched), at: 20)
-            XCTAssertEqual(policy.pacingSuppression(at: 110), .init(primary: true, secondary: false))
+            XCTAssertEqual(policy.isAwaitingPresentation(at: 110), true)
+            XCTAssertEqual(policy.isLatencySensitive(at: 110), false)
             policy.handle(terminal, at: 120)
-            XCTAssertEqual(policy.pacingSuppression(at: 120), .init(primary: false, secondary: false))
+            XCTAssertEqual(policy.isAwaitingPresentation(at: 120), false)
+            XCTAssertEqual(policy.isLatencySensitive(at: 120), false)
         }
         var policy = ApplicationExecutionPolicy(watchdogNanoseconds: 100)
         policy.handle(event(), at: 10)
         policy.cancelAll()
-        XCTAssertEqual(policy.pacingSuppression(at: 110), .init(primary: false, secondary: false))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 110), false)
+        XCTAssertEqual(policy.isLatencySensitive(at: 110), false)
         policy.handle(event(.launched), at: 111)
-        XCTAssertEqual(policy.pacingSuppression(at: 111), .init(primary: false, secondary: false))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 111), false)
+        XCTAssertEqual(policy.isLatencySensitive(at: 111), false)
         policy.handle(event(.requested, "second"), at: 200)
-        XCTAssertEqual(policy.pacingSuppression(at: 199), .init(primary: false, secondary: false))
+        XCTAssertEqual(policy.isAwaitingPresentation(at: 199), false)
+        XCTAssertEqual(policy.isLatencySensitive(at: 199), false)
     }
 
     func testAliasesAndUnrelatedPresentations() {

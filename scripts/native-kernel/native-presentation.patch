@@ -1,0 +1,376 @@
+--- /dev/null
++++ b/darwin/device/gpu/scanout_upload.hpp
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include "scanout_framebuffer.hpp"
++
++#include <algorithm>
++#include <cstring>
++#include <vector>
++
++namespace uml::gpu {
++
++/* The producer publishes clipped rectangles. An empty publication (clear,
++ * self-test, mode change) invalidates the whole backing texture. */
++inline void accumulateDamage(ScanoutRectangle& pending, ScanoutRectangle update,
++                             std::uint32_t width, std::uint32_t height) noexcept
++{
++    if (!update.width || !update.height || update.x >= width || update.y >= height ||
++        update.width > width - update.x || update.height > height - update.y) {
++        pending = {0, 0, width, height};
++    } else if (!pending.width) {
++        pending = update;
++    } else {
++        const auto right = std::max(pending.x + pending.width, update.x + update.width);
++        const auto bottom = std::max(pending.y + pending.height, update.y + update.height);
++        pending.x = std::min(pending.x, update.x);
++        pending.y = std::min(pending.y, update.y);
++        pending.width = right - pending.x;
++        pending.height = bottom - pending.y;
++    }
++}
++
++/* Single consumer. Snapshot the changed rows under the framebuffer lock,
++ * then release the producer before allocating or writing a Metal texture. */
++struct ScanoutUpload {
++    ScanoutRectangle region {};
++    std::vector<std::uint8_t> bytes;
++
++    void captureLocked(const ScanoutFramebuffer& fb, ScanoutRectangle rect)
++    {
++        region = rect;
++        if (!rect.width)
++            return;
++        const auto stride = fb.rowBytes();
++        const auto row = std::size_t(rect.width) * 4;
++        const auto size = row * rect.height;
++        if (bytes.size() < size)
++            bytes.resize(size);
++        const auto* src = fb.pixels().data() + stride * rect.y + std::size_t(rect.x) * 4;
++        if (row == stride) {
++            std::memcpy(bytes.data(), src, size);
++        } else {
++            for (std::size_t y = 0; y < rect.height; ++y)
++                std::memcpy(bytes.data() + y * row, src + y * stride, row);
++        }
++    }
++};
++
++} // namespace uml::gpu
+--- a/darwin/device/gpu/metal_presentation.hpp
++++ b/darwin/device/gpu/metal_presentation.hpp
+@@ -39,7 +39,7 @@
+      * This is independent of the guest frame timeline and therefore must not
+      * make a later guest frame look superseded. */
+     void drawableSizeChanged() noexcept;
+-    void publishCpuFrame() noexcept;
++    void publishCpuFrame(ScanoutRectangle damage = {}) noexcept;
+     [[nodiscard]] PresentOutcome present(
+         const MetalScanout& scanout) noexcept;
+     void draw(void* nativeView) noexcept;
+--- a/darwin/device/gpu/native_display_common.cpp
++++ b/darwin/device/gpu/native_display_common.cpp
+@@ -142,7 +142,7 @@
+         width,
+         height);
+     if (rectangle.width != 0 && rectangle.height != 0)
+-        state_->presentation.publishCpuFrame();
++        state_->presentation.publishCpuFrame(rectangle);
+ }
+ 
+ void NativeDisplay::fillSelfTestPattern()
+--- a/darwin/device/gpu/metal_presentation.mm
++++ b/darwin/device/gpu/metal_presentation.mm
+@@ -8,6 +8,7 @@
+ #include "frame_tap_registry.hpp"
+ #endif
+ #include "metal_scanout_shader.hpp"
++#include "scanout_upload.hpp"
+ 
+ #import <CoreVideo/CoreVideo.h>
+ #import <Metal/Metal.h>
+@@ -119,19 +120,13 @@
+         }
+     }
+ 
+-    void publishCpuFrame() noexcept
+-    {
++    void publishCpuFrame(ScanoutRectangle damage) noexcept
++    {
++        bool schedule;
+         {
+             std::lock_guard lock(presentationMutex);
+-            if (fallbackTexture != nil) {
+-                std::lock_guard framebufferLock(framebuffer);
+-                if (!framebuffer.hasStorage()) {
+-                    // A clear may be superseded by a native frame before
+-                    // draw() sees it. Its obsolete texture goes now; Metal
+-                    // retains any resource an in-flight draw still uses.
+-                    fallbackTexture = nil;
+-                }
+-            }
++            schedule = !presentationInFlight;
++            accumulateDamage(pendingDamage, damage, contentWidth, contentHeight);
+             latestTexture = nil;
+             latestIsCpu = true;
+             ++latestContentGeneration;
+@@ -140,7 +135,9 @@
+ #ifndef UML_APP_STORE_RUNTIME
+         markTapDirty();
+ #endif
+-        requestRedraw();
++        // The completion handler schedules any newer generation.
++        if (schedule)
++            requestRedraw();
+     }
+ 
+ #ifndef UML_APP_STORE_RUNTIME
+@@ -280,6 +277,9 @@
+                 std::optional<ScanoutSampling> sampling;
+                 id<MTLTexture> source;
+                 DisplaySize content {};
++                // A tap may overlap the view's in-flight draw. Give its GPU
++                // command a private texture and leave view damage intact.
++                ScanoutUpload mirror;
+                 DisplayRotation rotation = DisplayRotation::upright;
+                 {
+                     std::lock_guard lock(presentationMutex);
+@@ -287,7 +287,10 @@
+                     if (latestIsCpu) {
+                         sampling = framebufferSampling(
+                             contentWidth, contentHeight);
+-                        source = uploadFallbackLocked();
++                        std::lock_guard framebufferLock(framebuffer);
++                        source = nil;
++                        if (framebuffer.hasStorage())
++                            mirror.captureLocked(framebuffer, {0, 0, contentWidth, contentHeight});
+                     } else {
+                         sampling = latestSampling;
+                         source = latestTexture;
+@@ -300,6 +303,8 @@
+                             DisplaySize {contentWidth, contentHeight},
+                         rotation);
+                 }
++                if (mirror.region.width)
++                    source = uploadSnapshot(mirror, nil, mirror.region.width, mirror.region.height);
+                 if (content.width == 0 || content.height == 0)
+                     return;
+                 /* Even dimensions: a video consumer rejects odd ones. */
+@@ -429,13 +434,9 @@
+                     return false;
+                 }
+                 {
+-                    /* A CPU draw makes, verifies and uploads its fallback
+-                     * texture under this same lock, so framebuffer storage
+-                     * and the matching Metal allocation change as one
+-                     * snapshot. A new mode has neither until the CPU path
+-                     * writes to it. */
+                     std::lock_guard lock(presentationMutex);
+                     framebuffer.resize(width, height);
++                    pendingDamage = {};
+                     fallbackTexture = nil;
+                     contentWidth = width;
+                     contentHeight = height;
+@@ -507,10 +508,8 @@
+                 latestTexture = texture;
+                 latestSampling = *sampling;
+                 latestIsCpu = false;
+-                /* A display-sized copy of pixels nothing shows any more,
+-                 * typically the console the guest drew before its GPU
+-                 * scanout. The framebuffer keeps them, and every CPU draw
+-                 * uploads all of it, so the next one makes a new texture. */
++                // The next CPU frame must restore the full image.
++                pendingDamage = {};
+                 fallbackTexture = nil;
+                 ++latestContentGeneration;
+                 ++latestPresentationGeneration;
+@@ -553,45 +552,25 @@
+             requestRedraw();
+     }
+ 
+-    /* The texture showing the framebuffer, freshly uploaded, or nil when
+-     * there is nothing to upload. Called with presentationMutex held, which
+-     * keeps the framebuffer at contentWidth by contentHeight. */
+-    [[nodiscard]] id<MTLTexture> uploadFallbackLocked() noexcept
+-    {
+-        std::lock_guard framebufferLock(framebuffer);
+-        if (!framebuffer.hasStorage()) {
+-            /* Cleared: the pass's clear is the whole picture. The texture
+-             * goes with the storage, and the first draw after the next
+-             * write makes another. */
+-            fallbackTexture = nil;
++    [[nodiscard]] id<MTLTexture> uploadSnapshot(
++        const ScanoutUpload& snapshot, id<MTLTexture> texture,
++        std::uint32_t width, std::uint32_t height) noexcept
++    {
++        const auto& r = snapshot.region;
++        if (!r.width)
++            return texture;
++        if (texture == nil)
++            texture = makeFallbackTexture(width, height);
++        if (texture == nil) {
++            if (!fallbackFailureReported.exchange(true, std::memory_order_relaxed))
++                std::fputs("Native Metal display could not allocate its CPU fallback texture\n", stderr);
+             return nil;
+         }
+-        if (fallbackTexture == nil ||
+-            fallbackTexture.width != framebuffer.width() ||
+-            fallbackTexture.height != framebuffer.height()) {
+-            /* Made here, under the same locks as the upload, so that the
+-             * framebuffer and its texture stay one snapshot. Creating it
+-             * costs far less than the upload this thread makes anyway. */
+-            fallbackTexture = makeFallbackTexture(
+-                framebuffer.width(), framebuffer.height());
+-            if (fallbackTexture == nil) {
+-                if (!fallbackFailureReported.exchange(
+-                        true, std::memory_order_relaxed)) {
+-                    std::fputs(
+-                        "Native Metal display could not allocate its CPU "
+-                        "fallback texture\n",
+-                        stderr);
+-                }
+-                return nil;
+-            }
+-        }
+-        [fallbackTexture
+-            replaceRegion:MTLRegionMake2D(
+-                0, 0, framebuffer.width(), framebuffer.height())
++        [texture replaceRegion:MTLRegionMake2D(r.x, r.y, r.width, r.height)
+             mipmapLevel:0
+-            withBytes:framebuffer.pixels().data()
+-            bytesPerRow:framebuffer.rowBytes()];
+-        return fallbackTexture;
++            withBytes:snapshot.bytes.data()
++            bytesPerRow:std::size_t(r.width) * 4];
++        return texture;
+     }
+ 
+     /* Draws the newest frame into the next drawable of a view, or, with no
+@@ -617,20 +596,7 @@
+                             presentedPresentationGeneration) {
+                         return;
+                     }
+-                    contentGeneration = latestContentGeneration;
+                     presentationGeneration = latestPresentationGeneration;
+-                    activeRotation = displayRotation;
+-                    useCpu = latestIsCpu;
+-                    cpuWidth = contentWidth;
+-                    cpuHeight = contentHeight;
+-                    activeSampling = useCpu ?
+-                        framebufferSampling(cpuWidth, cpuHeight) :
+-                        std::optional<ScanoutSampling> {latestSampling};
+-                    /* A CPU frame finds its texture below, once the
+-                     * framebuffer is locked; it may have none. */
+-                    sourceTexture = useCpu ? nil : latestTexture;
+-                    if (!activeSampling || (!useCpu && sourceTexture == nil))
+-                        return;
+                     presentationInFlight = true;
+                 }
+                 /* Acquiring a drawable can block until the display releases
+@@ -654,28 +620,61 @@
+                     }
+                 }
+                 if (pass == nil || drawable == nil) {
+-                    /* Release the claim without retiring the generation: the
+-                     * frame was not shown, and the next guest frame asks for
+-                     * this one again. */
++                    // One retry per generation. New content published while
++                    // waiting must get a redraw even if this claim failed.
++                    bool retry;
++                    {
++                        std::lock_guard lock(presentationMutex);
++                        presentationInFlight = false;
++                        retry = latestPresentationGeneration != presentationGeneration ||
++                            lastRetryGeneration != presentationGeneration;
++                        lastRetryGeneration = presentationGeneration;
++                    }
++                    if (retry)
++                        requestRedraw();
++                    return;
++                }
++                // Drawable acquisition can span several guest commits. Latch
++                // the newest generation, mode and pixels together afterwards.
++                {
+                     std::lock_guard lock(presentationMutex);
+-                    presentationInFlight = false;
+-                    return;
+-                }
+-                if (useCpu) {
+-                    bool current = false;
+-                    {
+-                        std::lock_guard presentationLock(presentationMutex);
+-                        /* A resize since the claim is shown by its own
+-                         * generation. */
+-                        current = contentWidth == cpuWidth &&
+-                            contentHeight == cpuHeight;
+-                        if (current)
+-                            sourceTexture = uploadFallbackLocked();
++                    contentGeneration = latestContentGeneration;
++                    presentationGeneration = latestPresentationGeneration;
++                    activeRotation = displayRotation;
++                    useCpu = latestIsCpu;
++                    cpuWidth = contentWidth;
++                    cpuHeight = contentHeight;
++                    activeSampling = useCpu ?
++                        framebufferSampling(cpuWidth, cpuHeight) :
++                        std::optional<ScanoutSampling> {latestSampling};
++                    if (!activeSampling || (!useCpu && latestTexture == nil)) {
++                        presentationInFlight = false;
++                        return;
+                     }
+-                    if (!current) {
+-                        finishPresentation(
+-                            contentGeneration, presentationGeneration);
+-                        return;
++                    if (useCpu) {
++                        std::lock_guard framebufferLock(framebuffer);
++                        if (!framebuffer.hasStorage()) {
++                            fallbackTexture = nil;
++                            upload.region = {};
++                        } else {
++                            const ScanoutRectangle full {0, 0, cpuWidth, cpuHeight};
++                            upload.captureLocked(framebuffer, fallbackTexture ? pendingDamage : full);
++                        }
++                        pendingDamage = {};
++                        sourceTexture = fallbackTexture;
++                    } else {
++                        sourceTexture = latestTexture;
++                    }
++                }
++                if (useCpu && upload.region.width) {
++                    const bool allocating = sourceTexture == nil;
++                    sourceTexture = uploadSnapshot(upload, sourceTexture, cpuWidth, cpuHeight);
++                    if (allocating && sourceTexture != nil) {
++                        std::lock_guard lock(presentationMutex);
++                        // A resize or switch to native scanout invalidates
++                        // this texture, even if the size changed back.
++                        if (latestIsCpu && latestContentGeneration == contentGeneration)
++                            fallbackTexture = sourceTexture;
+                     }
+                 }
+                 /* A CPU frame with no pixels, the first after a resize or a
+@@ -842,6 +841,9 @@
+     std::uint32_t tapPoolHeight {};
+     std::uint64_t tapFrames {};
+ #endif
++    ScanoutUpload upload; // Exclusively owned by the in-flight draw.
++    ScanoutRectangle pendingDamage {};
++    std::uint64_t lastRetryGeneration {};
+     id<MTLTexture> fallbackTexture;
+     id<MTLTexture> latestTexture;
+     ScanoutSampling latestSampling;
+@@ -931,9 +933,9 @@
+     state_->drawableSizeChanged();
+ }
+ 
+-void MetalPresentation::publishCpuFrame() noexcept
+-{
+-    state_->publishCpuFrame();
++void MetalPresentation::publishCpuFrame(ScanoutRectangle damage) noexcept
++{
++    state_->publishCpuFrame(damage);
+ }
+ 
+ PresentOutcome MetalPresentation::present(

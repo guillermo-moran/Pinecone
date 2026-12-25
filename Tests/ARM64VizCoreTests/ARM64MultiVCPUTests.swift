@@ -2,9 +2,16 @@ import XCTest
 @testable import ARM64VizCore
 
 final class ARM64MultiVCPUTests: XCTestCase {
+    // Architecture tests inspect a single instruction boundary at a time,
+    // before a worker could advance the secondary CPU. Booted machines use
+    // the real parallel cluster, covered separately by the worker tests.
+    private func makeSteppedVM(backend: VirtualMachineBackend = SoftwareARM64Backend()) -> VirtualMachine {
+        VirtualMachine(memory: PhysicalMemory(base: ARM64VizMachineLayout.ramBase, size: 4 * 1024 * 1024),
+                       backend: backend, virtualCPUCount: 2)
+    }
+
     func testSecondaryFailureWakesHostAndIsReported() throws {
-        let machine = try MachineFactory.makeResearchMachine(
-            virtualCPUCount: 2, parallelVCPUExecution: true)
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
         let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
         defer { cluster.stop() }
         let entry = ARM64VizMachineLayout.toyEntryPoint
@@ -96,6 +103,118 @@ final class ARM64MultiVCPUTests: XCTestCase {
             controller.complete(line: 5, targetVCPU: targeted ? 1 : 0)
             controller.setWakeHandler(nil)
         }
+    }
+
+    func testInterruptWakesOnlyNewlyEligibleTargets() {
+        let controller = SimpleInterruptController()
+        var masks = [UInt8]()
+        controller.setTargetedWakeHandler { masks.append($0) }
+        controller.setTargetMask(line: 40, mask: 0b0011)
+        controller.raise(line: 40)
+        XCTAssertTrue(masks.isEmpty)
+        controller.setEnabled(line: 40, enabled: true)
+        controller.setEnabled(line: 40, enabled: true)
+        controller.raise(line: 40)
+        controller.setTargetMask(line: 40, mask: 0b0110)
+        controller.setTargetMask(line: 40, mask: 0b0010)
+        XCTAssertEqual(masks, [0b0011, 0b0100])
+        XCTAssertEqual(controller.acknowledge(targetVCPU: 1), 40)
+
+        // An active shared IRQ can be retargeted and raised again. Only
+        // completing it makes the new target eligible for the next delivery.
+        controller.raise(line: 40)
+        controller.setTargetMask(line: 40, mask: 0b1000)
+        XCTAssertEqual(masks.count, 2)
+        controller.complete(line: 40, targetVCPU: 1)
+        XCTAssertEqual(masks, [0b0011, 0b0100, 0b1000])
+        XCTAssertEqual(controller.peekPending(targetVCPU: 3), 40)
+        XCTAssertNil(controller.peekPending(targetVCPU: 1))
+    }
+
+    func testPrivateTimerCoalescesWakeupsAndPreservesReassertions() {
+        let controller = SimpleInterruptController()
+        var masks = [UInt8]()
+        controller.setTargetedWakeHandler { masks.append($0) }
+        controller.raise(line: 27, targetVCPU: 1)
+        controller.raise(line: 27, targetVCPU: 7)
+        controller.setEnabled(line: 27, enabled: true, targetVCPU: 1)
+        controller.setEnabled(line: 27, enabled: true)
+        controller.raise(line: 27, targetVCPU: 7)
+        XCTAssertEqual(masks, [2, 128])
+        XCTAssertEqual(controller.acknowledge(targetVCPU: 7), 27)
+        controller.raise(line: 27, targetVCPU: 7)
+        controller.raise(line: 27, targetVCPU: 7)
+        XCTAssertNil(controller.peekPending(targetVCPU: 7))
+        XCTAssertEqual(masks, [2, 128])
+        controller.complete(line: 27, targetVCPU: 7)
+        XCTAssertEqual(masks, [2, 128, 128])
+        XCTAssertEqual(controller.acknowledge(targetVCPU: 7), 27)
+        XCTAssertEqual(controller.diagnostics().raisedCounts, [InterruptLineEventCount(line: 27, count: 5)])
+        XCTAssertEqual(controller.peekPending(targetVCPU: 1), 27)
+        controller.reset()
+        controller.raise(line: 27, targetVCPU: 1)
+        XCTAssertEqual(masks.count, 3)
+    }
+
+    func testSecondaryIRQDoesNotWakePrimaryHostOrUnrelatedSleeper() throws {
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 3)
+        let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
+        defer { cluster.stop() }
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        try machine.vm.loadBinary(littleEndianWords([0xd503_207f, 0xd440_0000]), at: entry)
+        machine.vm.reset(entryPoint: entry)
+        // A masked IRQ wakes WFI without taking an exception.
+        machine.vm.cpu.pstate |= ARM64PState.irqMask
+        let wake = HostWakeSignal()
+        cluster.setHostWakeHandler { wake.signal() }
+        for id in 1...2 {
+            XCTAssertTrue(machine.vm.startVirtualCPU(id: id, entryPoint: entry, context: 0))
+        }
+        XCTAssertEqual(try machine.vm.run(maxSteps: 8).steps, 1)
+        XCTAssertTrue(waitUntil(timeout: 1) { machine.vm.waitingVirtualCPUCount == 3 })
+        XCTAssertFalse(cluster.waitForPrimaryInterrupt(maximumNanoseconds: 0))
+        let generation = wake.currentGeneration
+        machine.vm.interruptController.raise(line: 5, targetVCPU: 2)
+        XCTAssertTrue(waitUntil(timeout: 1) { machine.vm.virtualCPUState(id: 2)?.lifecycle == .halted })
+        XCTAssertEqual(machine.vm.virtualCPUState(id: 1)?.lifecycle, .waitingForInterrupt)
+        XCTAssertFalse(cluster.waitForPrimaryInterrupt(maximumNanoseconds: 0))
+        XCTAssertEqual(wake.currentGeneration, generation)
+        machine.vm.interruptController.raise(line: 5, targetVCPU: 0)
+        XCTAssertNotEqual(wake.currentGeneration, generation)
+        XCTAssertTrue(cluster.waitForPrimaryInterrupt(maximumNanoseconds: 0))
+        XCTAssertEqual(try machine.vm.run(maxSteps: 8).stopReason, .halted)
+        XCTAssertEqual(machine.vm.waitForInterruptCount, 1)
+    }
+
+    func testPrimaryTimerSleepIsInterruptedByIncomingSGI() throws {
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
+        let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
+        defer { cluster.stop() }
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        try machine.vm.loadBinary(littleEndianWords([0xd503_207f, 0xd440_0000]), at: entry)
+        // Unmasked interrupt from EL0. Halt in the EL1 IRQ vector.
+        try machine.vm.memory.write32(0xd440_0000, at: entry + 0x480)
+        machine.vm.reset(entryPoint: entry)
+        machine.vm.writeSystemRegister(ARM64SystemRegister.vbarEL1, value: entry)
+        machine.vm.writeSystemRegister(ARM64SystemRegister.cntvCvalEL0, value: 240_000_000)
+        machine.vm.writeSystemRegister(ARM64SystemRegister.cntvCtlEL0, value: 1)
+        XCTAssertEqual(try machine.vm.run(maxSteps: 8).stopReason, .yielded)
+        let controller = machine.vm.interruptController
+        let start = DispatchTime.now().uptimeNanoseconds
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(10)) {
+            controller.raise(line: 5, targetVCPU: 0)
+        }
+        while controller.peekPending(targetVCPU: 0) == nil {
+            XCTAssertTrue(cluster.waitForPrimaryInterrupt(maximumNanoseconds: 2_000_000_000))
+            if DispatchTime.now().uptimeNanoseconds - start > 1_000_000_000 { break }
+        }
+        XCTAssertLessThan(DispatchTime.now().uptimeNanoseconds - start, 1_000_000_000)
+        XCTAssertEqual(try machine.vm.run(maxSteps: 8).stopReason, .halted)
+        XCTAssertEqual(machine.vm.cpu.pc, entry + 0x484)
+        XCTAssertEqual(machine.vm.systemRegisters.rawValue(for: ARM64SystemRegister.elrEL1), entry + 4)
+        XCTAssertEqual(machine.vm.timerFastForwardCount, 0)
+        cluster.stop()
+        XCTAssertFalse(cluster.waitForPrimaryInterrupt(maximumNanoseconds: 0))
     }
 
     func testGuestTraceDecoderHandlesSplitAndMalformedLines() {
@@ -318,10 +437,7 @@ final class ARM64MultiVCPUTests: XCTestCase {
     }
 
     func testParallelClusterExecutesSecondaryCPUOnPersistentWorker() throws {
-        let machine = try MachineFactory.makeResearchMachine(
-            virtualCPUCount: 2,
-            parallelVCPUExecution: true
-        )
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
         let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
         defer { cluster.stop() }
         let entry = ARM64VizMachineLayout.toyEntryPoint
@@ -355,10 +471,7 @@ final class ARM64MultiVCPUTests: XCTestCase {
     }
 
     func testParallelClusterWakesSecondaryWFIWithTargetedInterrupt() throws {
-        let machine = try MachineFactory.makeResearchMachine(
-            virtualCPUCount: 2,
-            parallelVCPUExecution: true
-        )
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
         let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
         defer { cluster.stop() }
         let entry = ARM64VizMachineLayout.toyEntryPoint
@@ -375,6 +488,8 @@ final class ARM64MultiVCPUTests: XCTestCase {
             machine.vm.virtualCPUState(id: 1)?.lifecycle == .waitingForInterrupt
         })
 
+        cluster.requestSecondaryCacheSave()
+        XCTAssertEqual(machine.vm.virtualCPUState(id: 1)?.lifecycle, .waitingForInterrupt)
         machine.vm.interruptController.setEnabled(line: 5, enabled: true, targetVCPU: 1)
         machine.vm.interruptController.raise(line: 5, targetVCPU: 1)
         XCTAssertTrue(waitUntil(timeout: 1) {
@@ -384,10 +499,7 @@ final class ARM64MultiVCPUTests: XCTestCase {
     }
 
     func testParallelClusterStopQuiescesSecondaryExecution() throws {
-        let machine = try MachineFactory.makeResearchMachine(
-            virtualCPUCount: 2,
-            parallelVCPUExecution: true
-        )
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
         let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let secondaryEntry = entry + 0x100
@@ -411,10 +523,7 @@ final class ARM64MultiVCPUTests: XCTestCase {
     }
 
     func testParallelClusterSerializesKernelStyleExclusiveSpinLock() throws {
-        let machine = try MachineFactory.makeResearchMachine(
-            virtualCPUCount: 2,
-            parallelVCPUExecution: true
-        )
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
         let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
         defer { cluster.stop() }
         let entry = ARM64VizMachineLayout.toyEntryPoint
@@ -472,10 +581,7 @@ final class ARM64MultiVCPUTests: XCTestCase {
     }
 
     func testParallelClusterSerializesQueuedSpinLockPendingPath() throws {
-        let machine = try MachineFactory.makeResearchMachine(
-            virtualCPUCount: 2,
-            parallelVCPUExecution: true
-        )
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
         let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
         defer { cluster.stop() }
         let entry = ARM64VizMachineLayout.toyEntryPoint
@@ -541,8 +647,8 @@ final class ARM64MultiVCPUTests: XCTestCase {
     }
 
     func testCooperativeVCPUsKeepIndependentExclusiveMonitorGenerations() throws {
-        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
-        machine.vm.virtualCPUQuantumSteps = 1
+        let vm = makeSteppedVM()
+        vm.virtualCPUQuantumSteps = 1
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let firstCounter = entry + 0x2_000
         let secondCounter = entry + 0x3_000
@@ -558,29 +664,29 @@ final class ARM64MultiVCPUTests: XCTestCase {
             0x54ff_ff61, // b.ne .-20
             0xd440_0000  // hlt
         ]
-        try machine.vm.loadBinary(littleEndianWords(program), at: entry)
+        try vm.loadBinary(littleEndianWords(program), at: entry)
 
         // Give both locations non-zero monitor generations before execution.
         // Reusing one native context must not replace one vCPU's generation
         // with the other vCPU's reservation state at each one-step quantum.
-        _ = try machine.vm.memory.exclusiveRead(at: firstCounter, width: .word)
-        try machine.vm.memory.write32(0, at: firstCounter)
-        _ = try machine.vm.memory.exclusiveRead(at: secondCounter, width: .word)
-        try machine.vm.memory.write32(0, at: secondCounter)
+        _ = try vm.memory.exclusiveRead(at: firstCounter, width: .word)
+        try vm.memory.write32(0, at: firstCounter)
+        _ = try vm.memory.exclusiveRead(at: secondCounter, width: .word)
+        try vm.memory.write32(0, at: secondCounter)
 
-        machine.vm.reset(entryPoint: entry)
-        machine.vm.cpu.x[0] = firstCounter
-        XCTAssertTrue(machine.vm.startVirtualCPU(
+        vm.reset(entryPoint: entry)
+        vm.cpu.x[0] = firstCounter
+        XCTAssertTrue(vm.startVirtualCPU(
             id: 1,
             entryPoint: entry,
             context: secondCounter
         ))
 
-        let result = try machine.vm.run(maxSteps: 100_000)
+        let result = try vm.run(maxSteps: 100_000)
 
         XCTAssertEqual(result.stopReason, .halted)
-        XCTAssertEqual(try machine.vm.memory.read32(at: firstCounter), iterations)
-        XCTAssertEqual(try machine.vm.memory.read32(at: secondCounter), iterations)
+        XCTAssertEqual(try vm.memory.read32(at: firstCounter), iterations)
+        XCTAssertEqual(try vm.memory.read32(at: secondCounter), iterations)
     }
 
     func testExt4BitmapAllocationLoopSurvivesNativeBlockChaining() throws {
@@ -697,10 +803,7 @@ final class ARM64MultiVCPUTests: XCTestCase {
     }
 
     func testParallelSecondaryVCPUExecutesExt4BitmapAllocationLoop() throws {
-        let machine = try MachineFactory.makeResearchMachine(
-            virtualCPUCount: 2,
-            parallelVCPUExecution: true
-        )
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
         let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
         defer { cluster.stop() }
         let primaryEntry = ARM64VizMachineLayout.toyEntryPoint
@@ -764,10 +867,8 @@ final class ARM64MultiVCPUTests: XCTestCase {
     func testBroadcastTLBIInvalidatesNativeTranslationCacheOnPeerVCPU() throws {
         let primaryBackend = SoftwareARM64Backend()
         primaryBackend.fallbackInterpreterPolicy = .nativeOnly
-        primaryBackend.setNativeDetailedMemoryStatisticsEnabled(true)
         let secondaryBackend = SoftwareARM64Backend()
         secondaryBackend.fallbackInterpreterPolicy = .nativeOnly
-        secondaryBackend.setNativeDetailedMemoryStatisticsEnabled(true)
         let memory = PhysicalMemory(
             base: ARM64VizMachineLayout.ramBase,
             size: 8 * 1024 * 1024
@@ -838,28 +939,25 @@ final class ARM64MultiVCPUTests: XCTestCase {
     func testNativePSCICPUOnStartsSecondaryCPUWithoutInterpreterFallback() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        let machine = try MachineFactory.makeResearchMachine(
-            backend: backend,
-            virtualCPUCount: 2
-        )
+        let vm = makeSteppedVM(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let secondaryEntry = entry + 0x100
         let context: UInt64 = 0x1234_5678_9abc_def0
 
-        try machine.vm.loadBinary(littleEndianWords([0xd400_0002, 0xd440_0000]), at: entry)
-        try machine.vm.loadBinary(littleEndianWords([0xd440_0000]), at: secondaryEntry)
-        machine.vm.reset(entryPoint: entry)
-        machine.vm.cpu.x[0] = 0xc400_0003
-        machine.vm.cpu.x[1] = 1
-        machine.vm.cpu.x[2] = secondaryEntry
-        machine.vm.cpu.x[3] = context
+        try vm.loadBinary(littleEndianWords([0xd400_0002, 0xd440_0000]), at: entry)
+        try vm.loadBinary(littleEndianWords([0xd440_0000]), at: secondaryEntry)
+        vm.reset(entryPoint: entry)
+        vm.cpu.x[0] = 0xc400_0003
+        vm.cpu.x[1] = 1
+        vm.cpu.x[2] = secondaryEntry
+        vm.cpu.x[3] = context
 
-        let result = try backend.run(vm: machine.vm, maxSteps: 1)
-        let secondary = try XCTUnwrap(machine.vm.virtualCPUState(id: 1))
+        let result = try backend.run(vm: vm, maxSteps: 1)
+        let secondary = try XCTUnwrap(vm.virtualCPUState(id: 1))
 
         XCTAssertEqual(result.stopReason, .maxSteps(1))
-        XCTAssertEqual(machine.vm.cpu.x[0], 0)
-        XCTAssertEqual(machine.vm.cpu.pc, entry + 4)
+        XCTAssertEqual(vm.cpu.x[0], 0)
+        XCTAssertEqual(vm.cpu.pc, entry + 4)
         XCTAssertEqual(secondary.lifecycle, .runnable)
         XCTAssertEqual(secondary.cpu.pc, secondaryEntry)
         XCTAssertEqual(secondary.cpu.x[0], context)
@@ -878,20 +976,17 @@ final class ARM64MultiVCPUTests: XCTestCase {
     func testCooperativeSchedulerRunsBothVirtualCPUsToCompletion() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        let machine = try MachineFactory.makeResearchMachine(
-            backend: backend,
-            virtualCPUCount: 2
-        )
+        let vm = makeSteppedVM(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let secondaryEntry = entry + 0x100
 
-        try machine.vm.loadBinary(littleEndianWords([0xd440_0000]), at: entry)
-        try machine.vm.loadBinary(littleEndianWords([0xd440_0000]), at: secondaryEntry)
-        machine.vm.reset(entryPoint: entry)
-        XCTAssertTrue(machine.vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0x55aa))
+        try vm.loadBinary(littleEndianWords([0xd440_0000]), at: entry)
+        try vm.loadBinary(littleEndianWords([0xd440_0000]), at: secondaryEntry)
+        vm.reset(entryPoint: entry)
+        XCTAssertTrue(vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0x55aa))
 
-        let result = try machine.vm.run(maxSteps: 8)
-        let states = machine.vm.virtualCPUStates
+        let result = try vm.run(maxSteps: 8)
+        let states = vm.virtualCPUStates
 
         XCTAssertEqual(result.stopReason, .halted)
         XCTAssertEqual(result.steps, 2)
@@ -903,84 +998,78 @@ final class ARM64MultiVCPUTests: XCTestCase {
     }
 
     func testPendingInterruptCannotStarveAnotherRunnableVirtualCPU() throws {
-        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
+        let vm = makeSteppedVM()
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let secondaryEntry = entry + 0x100
-        try machine.vm.loadBinary(littleEndianWords([0xd440_0000]), at: entry)
-        try machine.vm.loadBinary(littleEndianWords([0x1400_0000]), at: secondaryEntry)
-        machine.vm.reset(entryPoint: entry)
-        machine.vm.virtualCPUQuantumSteps = 1
-        XCTAssertTrue(machine.vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0))
-        machine.vm.interruptController.setEnabled(line: 5, enabled: true, targetVCPU: 1)
-        machine.vm.interruptController.raise(line: 5, targetVCPU: 1)
+        try vm.loadBinary(littleEndianWords([0xd440_0000]), at: entry)
+        try vm.loadBinary(littleEndianWords([0x1400_0000]), at: secondaryEntry)
+        vm.reset(entryPoint: entry)
+        vm.virtualCPUQuantumSteps = 1
+        XCTAssertTrue(vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0))
+        vm.interruptController.setEnabled(line: 5, enabled: true, targetVCPU: 1)
+        vm.interruptController.raise(line: 5, targetVCPU: 1)
 
-        let result = try machine.vm.run(maxSteps: 4)
+        let result = try vm.run(maxSteps: 4)
 
         XCTAssertEqual(result.stopReason, .maxSteps(4))
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 0)?.lifecycle, .halted)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 1)?.lifecycle, .runnable)
+        XCTAssertEqual(vm.virtualCPUState(id: 0)?.lifecycle, .halted)
+        XCTAssertEqual(vm.virtualCPUState(id: 1)?.lifecycle, .runnable)
     }
 
     func testContextSwitchInvalidatesCrossVCPUExclusiveReservation() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        let machine = try MachineFactory.makeResearchMachine(
-            backend: backend,
-            virtualCPUCount: 2
-        )
+        let vm = makeSteppedVM(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let secondaryEntry = entry + 0x100
         let dataAddress = entry + 0x200
-        try machine.vm.loadBinary(littleEndianWords([
+        try vm.loadBinary(littleEndianWords([
             0xc85f_7c20, // ldxr x0, [x1]
             0xc802_7c23, // stxr w2, x3, [x1]
             0xd440_0000
         ]), at: entry)
-        try machine.vm.loadBinary(littleEndianWords([
+        try vm.loadBinary(littleEndianWords([
             0xf900_001f, // str xzr, [x0]
             0xd440_0000
         ]), at: secondaryEntry)
-        try machine.vm.memory.write64(0x1111_2222_3333_4444, at: dataAddress)
-        machine.vm.reset(entryPoint: entry)
-        machine.vm.virtualCPUQuantumSteps = 1
-        machine.vm.cpu.x[1] = dataAddress
-        machine.vm.cpu.x[3] = 0xaaaa_bbbb_cccc_dddd
+        try vm.memory.write64(0x1111_2222_3333_4444, at: dataAddress)
+        vm.reset(entryPoint: entry)
+        vm.virtualCPUQuantumSteps = 1
+        vm.cpu.x[1] = dataAddress
+        vm.cpu.x[3] = 0xaaaa_bbbb_cccc_dddd
         XCTAssertTrue(
-            machine.vm.startVirtualCPU(
+            vm.startVirtualCPU(
                 id: 1,
                 entryPoint: secondaryEntry,
                 context: dataAddress
             )
         )
 
-        let result = try machine.vm.run(maxSteps: 8)
+        let result = try vm.run(maxSteps: 8)
 
         XCTAssertEqual(result.stopReason, .halted)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 0)?.cpu.x[2], 1)
-        XCTAssertEqual(try machine.vm.memory.read64(at: dataAddress), 0)
+        XCTAssertEqual(vm.virtualCPUState(id: 0)?.cpu.x[2], 1)
+        XCTAssertEqual(try vm.memory.read64(at: dataAddress), 0)
         XCTAssertEqual(backend.swiftFallbackSingleInstructionSteps, 0)
         XCTAssertTrue(backend.unsupportedInstructionCounts.isEmpty)
     }
 
     func testContextSwitchPreservesContextTaggedTranslationCaches() throws {
         let backend = TranslationInvalidationCountingBackend()
-        let machine = try MachineFactory.makeResearchMachine(
-            backend: backend,
-            virtualCPUCount: 2
-        )
+        let vm = makeSteppedVM(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let secondaryEntry = entry + 0x100
-        machine.vm.reset(entryPoint: entry)
-        machine.vm.virtualCPUQuantumSteps = 1
-        XCTAssertTrue(machine.vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0))
+        vm.reset(entryPoint: entry)
+        vm.virtualCPUQuantumSteps = 1
+        XCTAssertTrue(vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0))
         let invalidationsBeforeRun = backend.translationInvalidationCount
 
-        let result = try machine.vm.run(maxSteps: 4)
+        let result = try vm.run(maxSteps: 4)
 
         XCTAssertEqual(result.stopReason, .maxSteps(4))
         XCTAssertEqual(backend.translationInvalidationCount, invalidationsBeforeRun)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 0)?.cpu.pc, entry + 8)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 1)?.cpu.pc, secondaryEntry + 8)
+        XCTAssertEqual(vm.virtualCPUState(id: 0)?.cpu.pc, entry + 8)
+        XCTAssertEqual(vm.virtualCPUState(id: 1)?.cpu.pc, secondaryEntry + 8)
     }
 
     func testDataCacheMaintenanceDoesNotInvalidateTranslationCaches() throws {
@@ -1106,18 +1195,18 @@ final class ARM64MultiVCPUTests: XCTestCase {
     }
 
     func testSnapshotRestoresSecondaryCPUState() throws {
-        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
+        let vm = makeSteppedVM()
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let secondaryEntry = entry + 0x100
-        machine.vm.reset(entryPoint: entry)
-        XCTAssertTrue(machine.vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0xcafe))
-        let snapshot = machine.vm.makeSnapshot()
+        vm.reset(entryPoint: entry)
+        XCTAssertTrue(vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0xcafe))
+        let snapshot = vm.makeSnapshot()
 
-        machine.vm.reset(entryPoint: entry)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 1)?.lifecycle, .offline)
-        try machine.vm.restoreSnapshot(snapshot)
+        vm.reset(entryPoint: entry)
+        XCTAssertEqual(vm.virtualCPUState(id: 1)?.lifecycle, .offline)
+        try vm.restoreSnapshot(snapshot)
 
-        let secondary = try XCTUnwrap(machine.vm.virtualCPUState(id: 1))
+        let secondary = try XCTUnwrap(vm.virtualCPUState(id: 1))
         XCTAssertEqual(secondary.lifecycle, .runnable)
         XCTAssertEqual(secondary.cpu.pc, secondaryEntry)
         XCTAssertEqual(secondary.cpu.x[0], 0xcafe)
@@ -1125,53 +1214,50 @@ final class ARM64MultiVCPUTests: XCTestCase {
     }
 
     func testWaitForInterruptDoesNotFastForwardWhileAnotherSMPCPUIsRunnable() throws {
-        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 2)
+        let vm = makeSteppedVM()
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let secondaryEntry = entry + 0x100
-        try machine.vm.loadBinary(littleEndianWords([0xd503_207f, 0xd440_0000]), at: entry)
-        try machine.vm.loadBinary(littleEndianWords([0x1400_0000]), at: secondaryEntry)
-        machine.vm.reset(entryPoint: entry)
-        XCTAssertTrue(machine.vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0))
-        machine.vm.writeSystemRegister(ARM64SystemRegister.cntvTvalEL0, value: 1_000)
-        machine.vm.writeSystemRegister(ARM64SystemRegister.cntvCtlEL0, value: 1)
+        try vm.loadBinary(littleEndianWords([0xd503_207f, 0xd440_0000]), at: entry)
+        try vm.loadBinary(littleEndianWords([0x1400_0000]), at: secondaryEntry)
+        vm.reset(entryPoint: entry)
+        XCTAssertTrue(vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0))
+        vm.writeSystemRegister(ARM64SystemRegister.cntvTvalEL0, value: 1_000)
+        vm.writeSystemRegister(ARM64SystemRegister.cntvCtlEL0, value: 1)
 
-        let result = try machine.vm.run(maxSteps: 4)
+        let result = try vm.run(maxSteps: 4)
 
         XCTAssertEqual(result.stopReason, .maxSteps(4))
-        XCTAssertEqual(machine.vm.timerFastForwardCount, 0)
-        XCTAssertEqual(machine.vm.timerFastForwardCycles, 0)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 0)?.lifecycle, .waitingForInterrupt)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 1)?.lifecycle, .runnable)
+        XCTAssertEqual(vm.timerFastForwardCount, 0)
+        XCTAssertEqual(vm.timerFastForwardCycles, 0)
+        XCTAssertEqual(vm.virtualCPUState(id: 0)?.lifecycle, .waitingForInterrupt)
+        XCTAssertEqual(vm.virtualCPUState(id: 1)?.lifecycle, .runnable)
     }
 
     func testSMPWaitForInterruptYieldsUntilTargetedInterruptArrives() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        let machine = try MachineFactory.makeResearchMachine(
-            backend: backend,
-            virtualCPUCount: 2
-        )
+        let vm = makeSteppedVM(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let secondaryEntry = entry + 0x100
-        try machine.vm.loadBinary(littleEndianWords([0xd503_207f, 0xd440_0000]), at: entry)
-        try machine.vm.loadBinary(littleEndianWords([0xd440_0000]), at: secondaryEntry)
-        machine.vm.reset(entryPoint: entry)
-        machine.vm.cpu.pstate |= ARM64PState.irqMask
-        XCTAssertTrue(machine.vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0))
+        try vm.loadBinary(littleEndianWords([0xd503_207f, 0xd440_0000]), at: entry)
+        try vm.loadBinary(littleEndianWords([0xd440_0000]), at: secondaryEntry)
+        vm.reset(entryPoint: entry)
+        vm.cpu.pstate |= ARM64PState.irqMask
+        XCTAssertTrue(vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0))
 
-        let sleeping = try machine.vm.run(maxSteps: 8)
+        let sleeping = try vm.run(maxSteps: 8)
 
         XCTAssertEqual(sleeping.stopReason, .maxSteps(8))
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 0)?.lifecycle, .waitingForInterrupt)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 1)?.lifecycle, .halted)
-        XCTAssertEqual(machine.vm.waitingVirtualCPUCount, 1)
+        XCTAssertEqual(vm.virtualCPUState(id: 0)?.lifecycle, .waitingForInterrupt)
+        XCTAssertEqual(vm.virtualCPUState(id: 1)?.lifecycle, .halted)
+        XCTAssertEqual(vm.waitingVirtualCPUCount, 1)
 
-        machine.vm.interruptController.raise(line: 5, targetVCPU: 0)
-        let awakened = try machine.vm.run(maxSteps: 8)
+        vm.interruptController.raise(line: 5, targetVCPU: 0)
+        let awakened = try vm.run(maxSteps: 8)
 
         XCTAssertEqual(awakened.stopReason, .halted)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 0)?.lifecycle, .halted)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 0)?.cpu.pc, entry + 8)
+        XCTAssertEqual(vm.virtualCPUState(id: 0)?.lifecycle, .halted)
+        XCTAssertEqual(vm.virtualCPUState(id: 0)?.cpu.pc, entry + 8)
         XCTAssertEqual(backend.swiftFallbackSingleInstructionSteps, 0)
         XCTAssertTrue(backend.unsupportedInstructionCounts.isEmpty)
     }
@@ -1179,32 +1265,29 @@ final class ARM64MultiVCPUTests: XCTestCase {
     func testAllWaitingSMPVirtualCPUsFastForwardToEarliestTimer() throws {
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
-        let machine = try MachineFactory.makeResearchMachine(
-            backend: backend,
-            virtualCPUCount: 2
-        )
+        let vm = makeSteppedVM(backend: backend)
         let entry = ARM64VizMachineLayout.toyEntryPoint
         let secondaryEntry = entry + 0x100
-        try machine.vm.loadBinary(littleEndianWords([0xd503_207f, 0xd440_0000]), at: entry)
-        try machine.vm.loadBinary(littleEndianWords([0xd503_207f]), at: secondaryEntry)
-        machine.vm.reset(entryPoint: entry)
-        machine.vm.cpu.pstate |= ARM64PState.irqMask
-        XCTAssertTrue(machine.vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0))
-        machine.vm.interruptController.setEnabled(
+        try vm.loadBinary(littleEndianWords([0xd503_207f, 0xd440_0000]), at: entry)
+        try vm.loadBinary(littleEndianWords([0xd503_207f]), at: secondaryEntry)
+        vm.reset(entryPoint: entry)
+        vm.cpu.pstate |= ARM64PState.irqMask
+        XCTAssertTrue(vm.startVirtualCPU(id: 1, entryPoint: secondaryEntry, context: 0))
+        vm.interruptController.setEnabled(
             line: VirtualMachine.virtualTimerIRQ,
             enabled: true,
             targetVCPU: 0
         )
-        machine.vm.writeSystemRegister(ARM64SystemRegister.cntvTvalEL0, value: 100)
-        machine.vm.writeSystemRegister(ARM64SystemRegister.cntvCtlEL0, value: 1)
+        vm.writeSystemRegister(ARM64SystemRegister.cntvTvalEL0, value: 100)
+        vm.writeSystemRegister(ARM64SystemRegister.cntvCtlEL0, value: 1)
 
-        let result = try machine.vm.run(maxSteps: 8)
+        let result = try vm.run(maxSteps: 8)
 
         XCTAssertEqual(result.stopReason, .maxSteps(8))
-        XCTAssertEqual(machine.vm.timerFastForwardCount, 1)
-        XCTAssertGreaterThanOrEqual(machine.vm.timerFastForwardCycles, 98)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 0)?.lifecycle, .halted)
-        XCTAssertEqual(machine.vm.virtualCPUState(id: 1)?.lifecycle, .waitingForInterrupt)
+        XCTAssertEqual(vm.timerFastForwardCount, 1)
+        XCTAssertGreaterThanOrEqual(vm.timerFastForwardCycles, 98)
+        XCTAssertEqual(vm.virtualCPUState(id: 0)?.lifecycle, .halted)
+        XCTAssertEqual(vm.virtualCPUState(id: 1)?.lifecycle, .waitingForInterrupt)
         XCTAssertEqual(backend.swiftFallbackSingleInstructionSteps, 0)
         XCTAssertTrue(backend.unsupportedInstructionCounts.isEmpty)
     }

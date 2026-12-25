@@ -3023,8 +3023,8 @@ final class ARM64NativeThreadedInterpreterTests: XCTestCase {
 
     func testFullRegisterRunnerExecutesScalarFPPrecisionConversions() {
         let program: [UInt32] = [
-            0x1ee2_4021, // fcvt s1, h1 (live Android framework instruction family)
-            0x1e23_c0e5, // fcvt h5, s7 (live Android bootanim instruction)
+            0x1ee2_4021, // fcvt s1, h1
+            0x1e23_c0e5, // fcvt h5, s7
             0x1e62_43ff, // fcvt s31, d31
             0x1e22_c3e0, // fcvt d0, s31
             0xd440_0000  // hlt #0
@@ -3194,7 +3194,7 @@ final class ARM64NativeThreadedInterpreterTests: XCTestCase {
 
     func testFullRegisterRunnerExecutesSIMDAbsoluteDifferenceLongFamily() {
         let program: [UInt32] = [
-            0x2e30_7073, // uabdl v19.8h, v3.8b, v16.8b (live bootanim instruction)
+            0x2e30_7073, // uabdl v19.8h, v3.8b, v16.8b
             0x4eab_7149, // sabdl2 v9.2d, v10.4s, v11.4s
             0x2e2e_51ac, // uabal v12.8h, v13.8b, v14.8b
             0xd440_0000  // hlt #0
@@ -7969,10 +7969,10 @@ final class ARM64NativeThreadedInterpreterTests: XCTestCase {
         XCTAssertEqual(vectorHighs[20], 0)
     }
 
-    func testFullRegisterRunnerExecutesLiveAndroidFixedPointFCVTZS() {
+    func testFullRegisterRunnerExecutesFixedPointFCVTZS() {
         let program: [UInt32] = [
-            0x0f3a_fc21, // fcvtzs v1.2s, v1.2s, #6 (live Android instruction)
-            0x0f38_fc04, // fcvtzs v4.2s, v0.2s, #8 (live Android vCPU 2 failure)
+            0x0f3a_fc21, // fcvtzs v1.2s, v1.2s, #6
+            0x0f38_fc04, // fcvtzs v4.2s, v0.2s, #8
             0x6f3f_fc46, // fcvtzu v6.4s, v2.4s, #1
             0x4f40_fc67, // fcvtzs v7.2d, v3.2d, #64
             0xd440_0000  // hlt #0
@@ -11870,7 +11870,7 @@ final class ARM64NativeThreadedInterpreterTests: XCTestCase {
 
     func testFullRegisterRunnerExecutesScalarByElementFusedMultiplyAdd() {
         let program: [UInt32] = [
-            0x5fc4_1844, // fmla d4, d2, v4.d[1] (live Android UI instruction)
+            0x5fc4_1844, // fmla d4, d2, v4.d[1]
             0xd440_0000  // hlt #0
         ]
         var decoded = decode(program)
@@ -14820,9 +14820,9 @@ final class ARM64NativeThreadedInterpreterTests: XCTestCase {
         XCTAssertEqual(vectorLows[31], UInt64.max)
     }
 
-    func testScalarIntegerRegisterCompareFamilyIncludesLiveAndroidCMGT() {
+    func testScalarIntegerRegisterCompareFamilyIncludesCMGT() {
         let program: [UInt32] = [
-            0x5ee0_3490, // cmgt d16, d4, d0 (live Android service opcode)
+            0x5ee0_3490, // cmgt d16, d4, d0
             0x5ee0_3c91, // cmge d17, d4, d0
             0x7ee0_3492, // cmhi d18, d4, d0
             0x7ee0_3c93, // cmhs d19, d4, d0

@@ -1,5 +1,7 @@
 # Fixed-Invocation Cost Controls
 
+> Archived design/review evidence. The described prototype and its execution tools have been removed; this document is not a current build or execution guide.
+
 Status: authored for independent review; not approved or executed. Author did
 not compile, import/run the preparer, execute tests, or run timings. Hypatia
 (`01a185f4-4dd4-7153-b210-947abfde98e8`) alone owns compilation and execution.

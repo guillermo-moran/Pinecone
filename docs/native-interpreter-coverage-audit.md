@@ -77,7 +77,7 @@ cover them in the fast threaded path.
 ## Broader Missing Instruction Families
 
 These are not all required for the current Alpine shell, but they are expected
-in a robust ARM64 interpreter for Linux, Android-class userlands, and modern
+in a robust ARM64 interpreter for Linux and modern
 toolchains.
 
 - Scalar integer: CRC32/CRC32C, full data-processing one/two-source variants,

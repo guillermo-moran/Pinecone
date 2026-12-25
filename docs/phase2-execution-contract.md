@@ -123,7 +123,7 @@ release its pin. Faults use explicit result channels, not host exceptions.
 ### Phase 3 Private Gadget ABI
 
 Implementation follow-up: this convention is now exercised in the isolated
-[Phase 3 experiment](phase3-gadget-results.md), not the shipping VM. Its result
+Phase 3 experiment (historical backend removed), not the shipping VM. Its result
 report distinguishes tested caller preservation from remaining integration and
 live-unwind gates.
 

@@ -83,6 +83,25 @@ final class NativeSQRDMULHTests: XCTestCase {
         XCTAssertEqual(machine.vm.systemRegisters.rawValue(for: ARM64SystemRegister.fpsr), 0)
     }
 
+    func testIndexedMultiplySaturatesMinimumHalfwordAndSetsQC() throws {
+        let backend = SoftwareARM64Backend()
+        backend.fallbackInterpreterPolicy = .nativeOnly
+        let machine = try MachineFactory.makeResearchMachine(backend: backend)
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        let words: [UInt32] = [0x4f67_d2f4, 0xd440_0000] // SQRDMULH v20.8h,v23.8h,v7.h[2]
+        try machine.vm.loadBinary(words.flatMap { word in
+            withUnsafeBytes(of: word.littleEndian) { Array($0) }
+        }, at: entry)
+        machine.vm.reset(entryPoint: entry)
+        machine.vm.cpu.v[23] = ARM64VectorRegister(low: 0x8000800080008000, high: 0x8000800080008000)
+        machine.vm.cpu.v[7] = ARM64VectorRegister(low: 0x0000800000000000, high: 0)
+        XCTAssertEqual(try machine.vm.run(maxSteps: 4).stopReason, .halted)
+        XCTAssertEqual(machine.vm.cpu.v[20].low, 0x7fff7fff7fff7fff)
+        XCTAssertEqual(machine.vm.cpu.v[20].high, 0x7fff7fff7fff7fff)
+        XCTAssertEqual(machine.vm.systemRegisters.rawValue(for: ARM64SystemRegister.fpsr), UInt64(1) << 27)
+        XCTAssertEqual(backend.swiftFallbackSingleInstructionSteps, 0)
+    }
+
     func testReservedLaneWidthsAreRejected() {
         for word: UInt32 in [0x2e22_b420, 0x6ee2_b420] {
             var decoded = AVZNativeInstruction()

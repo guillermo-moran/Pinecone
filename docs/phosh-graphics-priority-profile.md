@@ -309,11 +309,9 @@ booted, unlocked, and rendered Settings without fallbacks, but did not beat the
 guest execution/synchronization work; it does not prove a particular contention
 mechanism. This is not an accepted speedup.
 
-`PINECONE_EXPERIMENTAL_UNPACED_LAUNCH=1` is required to enable it. Unset or any
-other value retains the original 12-second pacing exemption. The normal release
-keeps both this experiment and r11 disabled; only the UART launch-framing
-correction is promoted. The pending-work API and its tests remain available for
-controlled investigation, not as an assertion of better default performance.
+This experiment originally required an environment switch. Both vCPUs now
+suppress pacing while waiting for the first application frame, subject to the
+launch deadline. The measurements above describe the original experiment.
 
 The normal guest image was rebuilt with r10, correct APK metadata, and the
 updated launcher, and passed `e2fsck -fn`. The local build used
@@ -392,11 +390,9 @@ Method:
 | 0, pacing suppression repeat | 0 | 25.022 s | 1,063,411,973 | 102,241,837 |
 
 All listed runs booted Phosh, unlocked, and rendered Settings with zero Swift
-fallbacks. The 33.170-second control enabled the existing
-`PINECONE_EXPERIMENTAL_UNPACED_LAUNCH=1` option; no interpreter or graphics code
-changed. Its primary instruction count was within 1.4% of both CPU-0 baselines.
+fallbacks. The 33.170-second control changed only launch pacing. Its primary instruction count was within 1.4% of both CPU-0 baselines.
 This is evidence that launch-time pacing contributes to the pinned CPU-0 delay.
-The option changes pacing for **both** vCPUs, so it does not isolate a primary-only
+The control changed pacing for **both** vCPUs. It cannot isolate a primary-only
 policy or establish a speedup for unrestricted launches.
 
 The repeated pacing control reached the first Settings surface in 25.022 seconds,
@@ -449,18 +445,14 @@ must not be presented as a new run for this investigation.
 
 ## Primary Launch Pacing Fix (2026-10-30)
 
-The implementation now computes separate primary and secondary pacing decisions
-from one locked launch-policy snapshot. A pending, not-yet-presented application
-suppresses primary host duty-cycle sleeps until presentation, failure,
-cancellation, or the original 120-second lifecycle deadline. Secondary pacing
-remains eligible after the existing 12-second boost; the high-throughput execution
-profile is not extended. WFI waits, interrupt handling, touch priority, network
-eligibility, idle pacing, and the two-vCPU configuration are unchanged.
+The original fix suppressed primary host duty-cycle sleeps until presentation,
+failure, cancellation, or the 120-second lifecycle deadline. Secondary pacing
+could resume after the 12-second boost.
 
-The secondary setting is still applied at existing runner decision points, not
-by a new strict worker-side deadline. `PINECONE_EXPERIMENTAL_UNPACED_LAUNCH=1`
-remains a diagnostic control that additionally extends secondary suppression;
-it is not needed for the primary fix and is not enabled by default.
+The scheduler now applies the same presentation deadline to both CPUs at the
+runner decision points. The shorter execution boost remains separate. WFI
+waits, interrupt handling, touch priority, network eligibility, idle pacing,
+and the two-vCPU configuration are unchanged.
 
 Presentation matching now skips launches that already observed their surface
 while awaiting a late launch callback. This prevents two overlapping same-app

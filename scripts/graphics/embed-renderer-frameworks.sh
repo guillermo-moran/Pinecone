@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
-test "${PINECONE_EMBED_VIRGL:-0}" = 1 || exit 0
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 runtime="$root/.build/graphics/runtime/${PLATFORM_NAME:?}"
+test -d "$runtime" || exit 0
 destination="${TARGET_BUILD_DIR:?}/${FRAMEWORKS_FOLDER_PATH:?}"
 mkdir -p "$destination"
 for name in GLESv2 EGL epoxy.0 virglrenderer.1; do

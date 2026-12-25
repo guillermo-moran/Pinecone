@@ -98,11 +98,9 @@ public enum MachineFactory {
         secondaryBlockStorage: VirtIOBlockStorage? = nil,
         backend: VirtualMachineBackend = SoftwareARM64Backend(),
         virtualCPUCount: Int = 1,
-        parallelVCPUExecution: Bool = false,
         parallelCounterTicksPerHostSecond: UInt32 = 24_000_000,
         parallelActiveCounterTicksPerHostSecond: UInt32 = 24_000_000,
         virtioTransport: ResearchMachineVirtIOTransport = .mmio,
-        enableVirGL: Bool = false,
         publishedDevices: ResearchMachineDevicePublication = .full
     ) throws -> ResearchMachine {
         let memory = PhysicalMemory(base: ARM64VizMachineLayout.ramBase, size: memorySize)
@@ -163,8 +161,7 @@ public enum MachineFactory {
             interruptController: interruptController,
             memory: memory,
             displayWidth: ARM64VizMachineLayout.framebufferWidth,
-            displayHeight: ARM64VizMachineLayout.framebufferHeight,
-            enableVirGL: enableVirGL
+            displayHeight: ARM64VizMachineLayout.framebufferHeight
         )
         let virtioKeyboard = VirtualVirtIODevice(
             name: "virtio_mmio4",
@@ -422,7 +419,7 @@ public enum MachineFactory {
             vm.bootDevices = requiredLinuxDevices
         }
 
-        let parallelVCPUCluster = parallelVCPUExecution && virtualCPUCount > 1
+        let parallelVCPUCluster = virtualCPUCount > 1
             ? ParallelVCPUCluster(
                 primary: vm,
                 counterTicksPerHostSecond: parallelCounterTicksPerHostSecond,

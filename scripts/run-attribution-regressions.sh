@@ -24,8 +24,35 @@ if [[ "$(uname -s)" == Darwin ]]; then SDK=(-isysroot "$(xcrun --sdk macosx --sh
   -I"$SOURCE/src" $(pkg-config --cflags glib-2.0) \
   "$ROOT/scripts/phoc-attribution-regression.c" $(pkg-config --libs glib-2.0) \
   -o "$WORK/phoc-attribution-regression"
-"$WORK/phoc-attribution-regression" disabled | tee "$WORK/c-disabled.log"
-"$WORK/phoc-attribution-regression" enabled | tee "$WORK/c-enabled.log"
+"$WORK/phoc-attribution-regression" trace-fd-failure | tee "$WORK/c-trace-fd-failure.log"
+"$WORK/phoc-attribution-regression" default | tee "$WORK/c-default.log"
+# Exercise the real GLib source lifecycle with a fake output and clock.
+awk '
+  /^phoc_output_(repaint|handle_frame) \(/ { active = 1; count++; print previous }
+  active { print }
+  /^}/ { active = 0 }
+  { previous = $0 }
+  END { if (count != 2) exit 1 }
+' "$SOURCE/src/output.c" > "$WORK/repaint-under-test.inc"
+"${CC:-cc}" -std=gnu11 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+  ${EXTRA[@]+"${EXTRA[@]}"} ${SDK[@]+"${SDK[@]}"} \
+  -I"$WORK" $(pkg-config --cflags glib-2.0) \
+  "$ROOT/scripts/phoc-scheduling-regression.c" $(pkg-config --libs glib-2.0) \
+  -o "$WORK/phoc-scheduling-regression"
+"$WORK/phoc-scheduling-regression" | tee "$WORK/c-scheduling.log"
+awk '
+  /^wayland_event_source_(prepare|dispatch) \(/ { active = 1; count++; print previous }
+  active { print }
+  /^}/ { active = 0 }
+  { previous = $0 }
+  END { if (count != 2) exit 1 }
+' "$SOURCE/src/server.c" > "$WORK/wayland-under-test.inc"
+"${CC:-cc}" -std=gnu11 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+  ${EXTRA[@]+"${EXTRA[@]}"} ${SDK[@]+"${SDK[@]}"} \
+  -I"$WORK" $(pkg-config --cflags glib-2.0) \
+  "$ROOT/scripts/phoc-wayland-regression.c" $(pkg-config --libs glib-2.0) \
+  -o "$WORK/phoc-wayland-regression"
+"$WORK/phoc-wayland-regression" | tee "$WORK/c-wayland.log"
 for name in TouchPipeline GuestGraphicsTrace VMPerformanceTimeline ApplicationExecutionPolicy; do
   cp "$ROOT/Sources/ARM64VizCore/$name.swift" "$WORK/swift/Sources/ARM64VizCore/"
 done

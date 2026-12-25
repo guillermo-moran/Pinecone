@@ -1,5 +1,7 @@
 # Phase 2 Test Matrix
 
+> Historical performance evidence. Backend names, flags, and source paths in this report describe a removed experimental implementation. Current execution uses the full-system C interpreter or the native-kernel Kernarium interpreter.
+
 Companion to the [execution contract](phase2-execution-contract.md).
 Test names refer to current source, not planned coverage. Tests below exercise
 the current C implementations; they do not establish correctness of an unwritten
@@ -9,7 +11,7 @@ assembly executor or longer production slices.
 
 | Boundary | Executable coverage | Limits |
 | --- | --- | --- |
-| Exact registers/PC/retirement and native side exits | `scripts/threaded-runtime-regression.c`: `compare`, `memory_compare`; standalone prototype differential harness | Current instruction subset, not all ARM64 or Android workloads |
+| Exact registers/PC/retirement and native side exits | `scripts/threaded-runtime-regression.c`: `compare`, `memory_compare`; standalone prototype differential harness | Current ARM64 instruction subset |
 | Widths, SP/XZR, exact budgets and hot RAM writes | `threaded-memory-continuation-regression.c`: `hot_differential` | 384 deterministic cases, selected forms |
 | Null/zero/halted/stale/misaligned/outside entry precedence | `entry_precedence` (new) | 32 state/precedence combinations plus null arguments |
 | Full-helper success/failure, cache clear/eviction and remap | `callbacks` | Includes side-effect-on-failure and one callback, no CPU writeback on failure |
@@ -47,7 +49,7 @@ G2-G7 apply when the corresponding boundary changes; the unchanged authoritative
 path remains in use until each relevant gate passes. G8 is required before a
 default/runtime promotion. These are not checked off by synthetic speed results.
 
-Phase 3 follow-up: the [register-only experiment](phase3-gadget-results.md) now
+Phase 3 follow-up: the register-only experiment (historical backend removed) now
 tests caller ABI preservation, precise subset exits and shared-token rejection.
 It has no C-helper calls or mutable-cache integration; live unwind, arm64e and
 the remaining boundary-specific/full-system gates above are still open.

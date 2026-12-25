@@ -1,5 +1,7 @@
 # Four Native Performance Workstreams
 
+> Historical performance evidence. Backend names, flags, and source paths in this report describe a removed experimental implementation. Current execution uses the full-system C interpreter or the native-kernel Kernarium interpreter.
+
 Status: four workstreams integrated and reviewed; final performance acceptance
 failed. The source is retained for review, not approved as a performance rollout.
 

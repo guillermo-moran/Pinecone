@@ -36,6 +36,11 @@ typedef struct {
     uint64_t physical_page;
     uint8_t *host_page;
     uint16_t contiguous_span;
+    /* Certified by cold translation for this backing and generation. A
+     * non-sentinel index means host_page starts at that aligned RAM page;
+     * contiguous_span proves the remaining valid bytes (including RAM tails).
+     * UINT32_MAX retains the general offset/bounds proof for unaligned RAM. */
+    uint32_t ram_page_index;
     uint64_t context_tag;
     uint64_t generation;
     uint64_t tlbi_epoch;
@@ -155,13 +160,39 @@ struct AVZNativeMemoryFastPath {
     AVZNativeMemoryFastPathStatistics statistics;
     AVZGuestMemory *guest_memory;
     /* Owner-private reuse hint for instruction-hot promotion. Every hit still
-     * proves page/context/generation; append to preserve assembly offsets. */
+     * proves page/context/generation. */
     uint8_t instruction_hot_last_hit;
+    uint8_t flat_ram;
+    uint8_t flat_fault_pending;
+    uint64_t flat_fault_address;
 };
+
+/* Validate a committed flat-memory transfer before splitting it into parts.
+ * VM paths perform their own MMU/device checks. Never latch speculative probes. */
+static inline int avz_flat_check_access(
+    AVZNativeMemoryFastPath *path, uint64_t address, size_t size, size_t alignment
+) {
+    if (!path || !path->flat_ram) return 1;
+    if ((address & (alignment - 1u)) == 0 && address >= path->ram_base &&
+        size <= path->ram_size && address - path->ram_base <= path->ram_size - size)
+        return 1;
+    if (!path->flat_fault_pending) path->flat_fault_address = address;
+    path->flat_fault_pending = 1;
+    return 0;
+}
+
+static inline uint64_t avz_guest_memory_load_code_epoch(const AVZGuestMemory *memory) {
+    return memory == NULL ? 0 : atomic_load_explicit(
+        &memory->code_mutation_epoch, memory_order_acquire);
+}
 
 int avz_native_fast_revalidate_tlb_entry(
     AVZNativeMemoryFastPath *fast_path, AVZNativeFastTLBEntry *entry
 );
+
+int avz_native_fast_write_observed_ram(AVZNativeMemoryFastPath *fast_path,
+    uint8_t *host_address, uint64_t physical_address, uint8_t width,
+    uint64_t value, int pair, uint64_t second);
 
 static inline uint8_t avz_native_stage1_uses_ttbr1(
     const AVZNativeStage1TranslationState *state,
@@ -231,21 +262,20 @@ static inline int avz_native_fast_memory_try_read_hot(
         entry->generation != fast_path->hot_translation_generation ||
         entry->contiguous_span < page_offset + width ||
         entry->virtual_page != virtual_page ||
-        entry->context_tag != context_tag || entry->host_page == NULL ||
-        entry->physical_page < fast_path->ram_base) {
+        entry->context_tag != context_tag || entry->host_page == NULL) {
         return 0;
     }
 
-    const uint64_t ram_page_offset =
-        entry->physical_page - fast_path->ram_base;
-    if (ram_page_offset > fast_path->ram_size ||
-        page_offset > fast_path->ram_size - ram_page_offset ||
-        width > fast_path->ram_size - ram_page_offset - page_offset) {
-        return 0;
+    size_t page = entry->ram_page_index;
+    if (page == UINT32_MAX) {
+        if (entry->physical_page < fast_path->ram_base) return 0;
+        const uint64_t ram_page_offset = entry->physical_page - fast_path->ram_base;
+        if (ram_page_offset > fast_path->ram_size ||
+            page_offset > fast_path->ram_size - ram_page_offset ||
+            width > fast_path->ram_size - ram_page_offset - page_offset) return 0;
+        page = (size_t)(ram_page_offset + page_offset) >> AVZ_FAST_PAGE_SHIFT;
     }
-    const size_t memory_offset = (size_t)(ram_page_offset + page_offset);
     if (memory != NULL && memory->page_observation_flags != NULL) {
-        const size_t page = memory_offset >> AVZ_FAST_PAGE_SHIFT;
         if (page >= memory->page_count ||
             (atomic_load_explicit(
                 &memory->page_observation_flags[page],
@@ -339,17 +369,19 @@ static inline void avz_native_fast_memory_commit_unobserved_write_hot(
     };
 }
 
-/* See avz_native_fast_memory_try_read_hot(). The write variant is limited to
- * naturally aligned RAM with no host, DMA, or exclusive observer. Dirty and
- * executable-page accounting still runs through the shared commit routine. */
+/* See avz_native_fast_memory_try_read_hot(). The C fast path leaves
+ * observed RAM to its ordinary write path. */
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((always_inline))
 #endif
-static inline int avz_native_fast_memory_try_write_hot(
+static inline int avz_native_fast_memory_try_write_hot_impl(
     AVZNativeMemoryFastPath *fast_path,
     uint64_t virtual_address,
     uint8_t width,
-    uint64_t value
+    uint64_t value,
+    int reject_code,
+    int pair,
+    uint64_t second
 ) {
     if (fast_path == NULL || fast_path->ram == NULL ||
         (width != 1 && width != 2 && width != 4 && width != 8)) {
@@ -366,7 +398,8 @@ static inline int avz_native_fast_memory_try_write_hot(
 
     const uint64_t page_offset =
         virtual_address & (AVZ_FAST_PAGE_SIZE - 1u);
-    if (page_offset + width > AVZ_FAST_PAGE_SIZE)
+    const size_t byte_count = pair ? 2u * width : width;
+    if (page_offset + byte_count > AVZ_FAST_PAGE_SIZE)
         return 0;
 
     const uint64_t virtual_page = virtual_address >> AVZ_FAST_PAGE_SHIFT;
@@ -382,34 +415,45 @@ static inline int avz_native_fast_memory_try_write_hot(
     AVZNativeFastTLBEntry *entry = &fast_path->write_hot[hot_index];
     if (!entry->valid ||
         entry->generation != fast_path->hot_translation_generation ||
-        entry->contiguous_span < page_offset + width ||
+        entry->contiguous_span < page_offset + byte_count ||
         entry->virtual_page != virtual_page ||
-        entry->context_tag != context_tag || entry->host_page == NULL ||
-        entry->physical_page < fast_path->ram_base) {
+        entry->context_tag != context_tag || entry->host_page == NULL) {
         return 0;
     }
 
-    const uint64_t ram_page_offset =
-        entry->physical_page - fast_path->ram_base;
-    if (ram_page_offset > fast_path->ram_size ||
-        page_offset > fast_path->ram_size - ram_page_offset ||
-        width > fast_path->ram_size - ram_page_offset - page_offset) {
-        return 0;
+    size_t page = entry->ram_page_index;
+    if (page == UINT32_MAX) {
+        if (entry->physical_page < fast_path->ram_base) return 0;
+        const uint64_t ram_page_offset = entry->physical_page - fast_path->ram_base;
+        if (ram_page_offset > fast_path->ram_size ||
+            page_offset > fast_path->ram_size - ram_page_offset ||
+            byte_count > fast_path->ram_size - ram_page_offset - page_offset) return 0;
+        page = (size_t)(ram_page_offset + page_offset) >> AVZ_FAST_PAGE_SHIFT;
     }
-    const size_t memory_offset = (size_t)(ram_page_offset + page_offset);
-    const size_t page = memory_offset >> AVZ_FAST_PAGE_SHIFT;
+    int observed = 0;
     if (memory != NULL) {
-        if (page >= memory->page_count ||
-            memory->page_observation_flags == NULL ||
-            atomic_load_explicit(
-                &memory->page_observation_flags[page],
-                memory_order_acquire) != 0) {
+        if (page >= memory->page_count || memory->page_observation_flags == NULL) {
             return 0;
         }
+        observed = atomic_load_explicit(
+            &memory->page_observation_flags[page], memory_order_acquire) != 0;
+        if (observed && !reject_code) return 0;
     }
 
+    /* Stores to executable pages require dispatcher revalidation. */
+    if (reject_code && (memory == NULL || memory->code_page_bits == NULL ||
+        (atomic_load_explicit(&memory->code_page_bits[page >> 3],
+            memory_order_relaxed) & (1u << (page & 7u))) != 0))
+        return 0;
+
     uint8_t *host_address = entry->host_page + page_offset;
+    if (observed) {
+        return avz_native_fast_write_observed_ram(fast_path, host_address,
+            entry->physical_page + page_offset, width, value, pair, second);
+    }
     const uintptr_t host_value = (uintptr_t)host_address;
+    /* Same-page pair stores validate both elements before either is written.
+     * Since the first address is aligned, so is the second. */
     switch (width) {
     case 1:
         __atomic_store_n(host_address, (uint8_t)value, __ATOMIC_RELAXED);
@@ -425,12 +469,18 @@ static inline int avz_native_fast_memory_try_write_hot(
             return 0;
         __atomic_store_n(
             (uint32_t *)host_address, (uint32_t)value, __ATOMIC_RELAXED);
+        if (pair)
+            __atomic_store_n((uint32_t *)(host_address + 4),
+                (uint32_t)second, __ATOMIC_RELAXED);
         break;
     case 8:
         if ((host_value & 7u) != 0)
             return 0;
         __atomic_store_n(
             (uint64_t *)host_address, value, __ATOMIC_RELAXED);
+        if (pair)
+            __atomic_store_n((uint64_t *)(host_address + 8),
+                (uint64_t)second, __ATOMIC_RELAXED);
         break;
     default:
         return 0;
@@ -441,13 +491,24 @@ static inline int avz_native_fast_memory_try_write_hot(
         memory,
         page,
         entry->physical_page + page_offset,
-        width
+        byte_count
     );
     if (fast_path->detailed_statistics_enabled) {
         fast_path->statistics.write_tlb_hits++;
-        fast_path->statistics.write_hits++;
+        fast_path->statistics.write_hits += pair ? 2 : 1;
     }
     return 1;
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline int avz_native_fast_memory_try_write_hot(
+    AVZNativeMemoryFastPath *fast_path, uint64_t address, uint8_t width,
+    uint64_t value
+) {
+    return avz_native_fast_memory_try_write_hot_impl(
+        fast_path, address, width, value, 0, 0, 0);
 }
 
 #endif

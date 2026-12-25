@@ -1,0 +1,396 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+diff --git a/darwin/cpu/engine_factory.cpp b/darwin/cpu/engine_factory.cpp
+--- a/darwin/cpu/engine_factory.cpp
++++ b/darwin/cpu/engine_factory.cpp
+@@ -1,15 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ #include "engine_factory.hpp"
+-
+-#include "cpu/arm64/engine_adapters.hpp"
+-#include "cpu/arm64/gadgets/sme_support.hpp"
++#include "c-engine-adapter.hpp"
+ #include "cpu/arm64/fp_environment.hpp"
+-#include "cpu/arm64/sme_profile.hpp"
+-#if UML_ARM64_JIT_ENGINE
+-#include "cpu/arm64/jit/jit_cache_geometry.hpp"
+-#include "cpu/arm64/jit/jit_memory_preparation.hpp"
+-#include "cpu/arm64/jit/jit_sme_support.hpp"
+-#endif
+ 
+ #include <cctype>
+ #include <cstdint>
+@@ -17,57 +9,22 @@
+ 
+ namespace uml::cpu {
+ 
+-/* The guest-SME policy is on by default (platform/apple/host_features.hpp),
+- * so a guest on an SME host is told of every form of the profile but SME2's,
+- * which neither engine may then take as illegal. */
+-static_assert(arm64::gadgets::sme_support >= arm64::SmeSupport::complete);
+-#if UML_ARM64_JIT_ENGINE
+-static_assert(arm64::jit::sme_support >= arm64::SmeSupport::complete);
+-#endif
+-
+-std::unique_ptr<CpuEngine> make_cpu_engine(
+-	EngineKind kind, EngineConfiguration configuration)
++// The upstream ABI names its interpreter slot "gadgets".
++std::unique_ptr<CpuEngine> make_cpu_engine(EngineKind kind, EngineConfiguration)
+ {
+-	switch (kind) {
+-	case EngineKind::gadgets:
+-		return arm64::detail::make_gadget_engine(configuration);
+-	case EngineKind::jit:
+-#if UML_ARM64_JIT_ENGINE
+-		return arm64::detail::make_jit_engine(configuration);
+-#else
++	if (kind != EngineKind::gadgets)
+ 		return nullptr;
+-#endif
+-	}
+-	return nullptr;
++	return ::pinecone::make_c_engine();
+ }
+ 
+ bool cpu_engine_available(EngineKind kind) noexcept
+ {
+-	switch (kind) {
+-	case EngineKind::gadgets:
+-		return true;
+-	case EngineKind::jit:
+-#if UML_ARM64_JIT_ENGINE
+-		return arm64::detail::native_jit_engine_available();
+-#else
+-		return false;
+-#endif
+-	}
+-	return false;
++	return kind == EngineKind::gadgets;
+ }
+ 
+-HostCapabilities engine_host_capabilities(
+-	[[maybe_unused]] EngineKind kind, HostCapabilities host) noexcept
++HostCapabilities engine_host_capabilities(EngineKind, HostCapabilities) noexcept
+ {
+-#if UML_ARM64_JIT_ENGINE
+-	const bool jit = kind == EngineKind::jit;
+-	const auto support = jit ? arm64::jit::sme_support :
+-				   arm64::gadgets::sme_support;
+-#else
+-	const auto support = arm64::gadgets::sme_support;
+-#endif
+-	return ::uml::platform::without_sve(
+-		arm64::sme_host_for_support(std::move(host), support));
++	return baseline_host_capabilities();
+ }
+ 
+ void materialize_architectural_state(arm64::CpuState &cpu) noexcept
+diff --git a/darwin/cpu/CMakeLists.txt b/darwin/cpu/CMakeLists.txt
+--- a/darwin/cpu/CMakeLists.txt
++++ b/darwin/cpu/CMakeLists.txt
+@@ -505,15 +505,32 @@
+         uml_arm64_jit_executor)
+ endif()
+ 
++set(PINECONE_SOURCE_DIR "" CACHE PATH "Pinecone project root")
++if(NOT EXISTS "${PINECONE_SOURCE_DIR}/scripts/native-kernel/c-engine-adapter.cpp")
++    message(FATAL_ERROR "PINECONE_SOURCE_DIR must point to the Pinecone project root")
++endif()
++_uml_add_cpu_objects(pinecone_c_engine gadget
++    "${PINECONE_SOURCE_DIR}/scripts/native-kernel/c-engine-adapter.cpp"
++    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/ARM64VizNative.c"
++    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/ARM64VizBlockCache.c"
++    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/ARM64VizGuestMemory.c"
++    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/ARM64VizSparseRAM.c")
++# Keep the prepared handlers at distinct indirect-branch sites. Scope this
++# to the retained native CPU source, not unrelated C++ or platform code.
++if(CMAKE_C_COMPILER_ID MATCHES "Clang")
++    set_property(SOURCE "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/ARM64VizNative.c"
++        APPEND PROPERTY COMPILE_OPTIONS -mllvm -enable-tail-merge=false)
++endif()
++target_include_directories(pinecone_c_engine PRIVATE
++    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/include"
++    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative"
++    "${PROJECT_SOURCE_DIR}/darwin/include")
++
+ _uml_add_cpu_objects(uml_cpu_engine_factory mixed engine_factory.cpp)
+-target_link_libraries(uml_cpu_engine_factory PUBLIC
+-    uml_arm64_gadget_engine
+-    uml_arm64_execution_helpers)
+-target_compile_definitions(uml_cpu_engine_factory PRIVATE
+-    UML_ARM64_JIT_ENGINE=$<BOOL:${UML_ARM64_JIT_ENGINE}>)
+-if(UML_ARM64_JIT_ENGINE)
+-    target_link_libraries(uml_cpu_engine_factory PUBLIC uml_arm64_jit_engine)
+-endif()
++target_link_libraries(uml_cpu_engine_factory PUBLIC uml_arm64_execution_helpers)
++target_include_directories(uml_cpu_engine_factory PRIVATE
++    "${PINECONE_SOURCE_DIR}/scripts/native-kernel")
++target_compile_definitions(uml_cpu_engine_factory PRIVATE UML_ARM64_JIT_ENGINE=0)
+ 
+ # OBJECT libraries avoid duplicate compilation, but CMake does not propagate
+ # their contents transitively. These link components expose the supported
+@@ -541,16 +558,10 @@
+ add_library(uml_cpu_engine_objects INTERFACE)
+ add_library(UML::CpuEngineObjects ALIAS uml_cpu_engine_objects)
+ uml_declare_architecture_target(uml_cpu_engine_objects cpu mixed)
+-target_link_libraries(uml_cpu_engine_objects INTERFACE
+-    UML::CpuContract
+-    UML::GadgetRegionLayout)
++target_link_libraries(uml_cpu_engine_objects INTERFACE UML::CpuContract)
+ target_sources(uml_cpu_engine_objects INTERFACE
+     $<TARGET_OBJECTS:uml_cpu_engine_factory>
+-    $<TARGET_OBJECTS:uml_arm64_gadget_engine>
+-    $<TARGET_OBJECTS:uml_arm64_gadget_executor>
+-    $<TARGET_OBJECTS:uml_arm64_aarch32_decoder>
+-    $<TARGET_OBJECTS:uml_arm64_aarch32_semantics>
+-    $<TARGET_OBJECTS:uml_arm64_gadgets>
++    $<TARGET_OBJECTS:pinecone_c_engine>
+     $<TARGET_OBJECTS:uml_arm64_execution_helpers>)
+ # The JIT engine's objects, and the executable-memory owner they alone link.
+ if(UML_ARM64_JIT_ENGINE)
+diff --git a/darwin/cpu/arm64/id_registers.hpp b/darwin/cpu/arm64/id_registers.hpp
+--- a/darwin/cpu/arm64/id_registers.hpp
++++ b/darwin/cpu/arm64/id_registers.hpp
+@@ -77,148 +77,14 @@
+ [[nodiscard]] inline std::uint64_t emulated_id_register_value(
+ 	std::uint32_t instruction) noexcept
+ {
+-	const unsigned group = (instruction >> 8) & 15U;
+-	const unsigned selector = (instruction >> 5) & 7U;
+-	const auto &host = ::uml::cpu::host_capabilities();
+-	const auto field = [](std::uint64_t value, unsigned position) noexcept {
+-		return value << position;
+-	};
+-	if (group == 0U) {
+-		if (selector == 0U)
+-			return emulated_midr_el1;
+-		if (selector == 5U)
+-			return emulated_mpidr_el1;
+-		/* REVIDR_EL1 is IMPLEMENTATION DEFINED, and Linux emulates it
+-		 * with zero. */
+-		return 0;
+-	}
+-	if (group == 4U && selector == 0U) {
+-		/* ID_AA64PFR0_EL1. An FP or AdvSIMD field of zero already means
+-		 * "implemented"; one additionally means half precision, whose
+-		 * native scalar and vector paths both engines gate on this
+-		 * probe. SVE stays zero: the virtual CPU has no non-streaming
+-		 * SVE. DIT: PSTATE.DIT is settable and readable. */
+-		std::uint64_t value = 0;
+-		if (host.fp16)
+-			value |= field(1, 16) | field(1, 20);
+-		if (host.has(ArmFeature::dit))
+-			value |= field(1, 48);
+-		return value;
+-	}
+-	if (group == 4U && selector == 1U) {
+-		/* ID_AA64PFR1_EL1.SME, its one field this virtual CPU sets:
+-		 * FEAT_SME, or FEAT_SME2 in the SME2 profile. */
+-		switch (sme_profile(host)) {
+-		case SmeProfile::none:
+-			return 0;
+-		case SmeProfile::sme:
+-			return field(1, 24);
+-		case SmeProfile::sme2:
+-			return field(2, 24);
+-		}
+-		return 0;
+-	}
+-	if (group == 4U && selector == 4U) {
+-		/* ID_AA64ZFR0_EL1 is zero: the virtual CPU has no
+-		 * non-streaming SVE, and Linux reads the register only with
+-		 * it. */
+-		return 0;
+-	}
+-	if (group == 4U && selector == 5U) {
+-		/* ID_AA64SMFR0_EL1, every field arm64 Linux shows EL0, for the
+-		 * profile (sme_profile.hpp): F32F32, B16F32, F16F32, I8I32,
+-		 * F64F64 and I16I64 always; SME2 adds SMEver 1, I16I32 and
+-		 * BI32I32. FA64, B16B16, F16F16, the FP8 fields and LUTv2 stay
+-		 * zero. Nothing here depends on the streaming vector length. */
+-		const auto profile = sme_profile(host);
+-		if (profile == SmeProfile::none)
+-			return 0;
+-		std::uint64_t value = field(1, 32) | field(1, 34) |
+-			field(1, 35) | field(15, 36) | field(1, 48) |
+-			field(15, 52);
+-		if (profile == SmeProfile::sme2)
+-			value |= field(1, 33) | field(5, 44) | field(1, 56);
+-		return value;
+-	}
+-	if (group == 6U && selector == 0U) {
+-		/* ID_AA64ISAR0_EL1. The crypto, CRC32, LSE, RDM, dot-product
+-		 * and FHM families run as the host's own instructions. TS is
+-		 * CFINV, RMIF and SETF, then AXFLAG and XAFLAG. */
+-		std::uint64_t value = 0;
+-		if (host.aes)
+-			value |= field(host.pmull ? 2 : 1, 4);
+-		if (host.sha1)
+-			value |= field(1, 8);
+-		if (host.sha2 || host.sha512)
+-			value |= field(host.sha512 ? 2 : 1, 12);
+-		if (host.crc32)
+-			value |= field(1, 16);
+-		if (host.has(ArmFeature::lse))
+-			value |= field(2, 20);
+-		if (host.has(ArmFeature::rdm))
+-			value |= field(1, 28);
+-		if (host.sha3)
+-			value |= field(1, 32);
+-		if (host.has(ArmFeature::dotprod))
+-			value |= field(1, 44);
+-		if (host.has(ArmFeature::fhm))
+-			value |= field(1, 48);
+-		if (host.has(ArmFeature::flag_m))
+-			value |= field(
+-				host.has(ArmFeature::flag_m2) ? 2 : 1, 52);
+-		return value;
+-	}
+-	if (group == 6U && selector == 1U) {
+-		/* ID_AA64ISAR1_EL1. Both engines correct the Z flag FJCVTZS
+-		 * sets on some cores, such as the M1, for a subnormal FPCR.FZ
+-		 * flushes, so JSCVT follows the host. The gadget bank has a
+-		 * native RCpc load and store for every size. DPB stays zero
+-		 * because no engine implements DC CVAP, and the
+-		 * pointer-authentication fields because the virtual CPU has no
+-		 * FEAT_PAuth. */
+-		std::uint64_t value = 0;
+-		if (host.has(ArmFeature::jscvt))
+-			value |= field(1, 12);
+-		if (host.has(ArmFeature::fcma))
+-			value |= field(1, 16);
+-		if (host.has(ArmFeature::lrcpc))
+-			value |= field(
+-				host.has(ArmFeature::lrcpc2) ? 2 : 1, 20);
+-		if (host.has(ArmFeature::frintts))
+-			value |= field(1, 32);
+-		if (host.has(ArmFeature::sb))
+-			value |= field(1, 36);
+-		if (host.has(ArmFeature::bf16))
+-			value |= field(1, 44);
+-		if (host.has(ArmFeature::i8mm))
+-			value |= field(1, 52);
+-		return value;
+-	}
+-	if (group == 6U && selector == 2U)
+-		/* ID_AA64ISAR2_EL1. Both engines execute FEAT_MOPS, one host
+-		 * memmove or memset per page region, and FEAT_CSSC, natively or
+-		 * as base sequences, on every host; RPRES, the 12-bit estimates
+-		 * under FPCR.AH, follows the host. */
+-		return field(1, 16) | field(1, 52) |
+-			(implements_rpres(host) ? field(1, 4) : 0);
+-	if (group == 7U && selector == 0U)
+-		/* ID_AA64MMFR0_EL1. ECV, the one field Linux shows EL0: both
+-		 * engines read CNTVCTSS_EL0 with the host's instruction. */
+-		return host.has(ArmFeature::ecv) ? field(1, 60) : 0;
+-	if (group == 7U && selector == 1U)
+-		/* ID_AA64MMFR1_EL1. AFP, the one field Linux shows EL0, on the
+-		 * predicate that names the host features exact FIZ, AH and
+-		 * NEP take. */
+-		return implements_afp(host) ? field(1, 44) : 0;
+-	if (group == 7U && selector == 2U)
+-		/* ID_AA64MMFR2_EL1.AT, FEAT_LSE2: an LSE atomic on an address
+-		 * that is not naturally aligned is single-copy atomic rather
+-		 * than a fault. */
+-		return host.has(ArmFeature::lse2) ? field(1, 32) : 0;
+-	/* Every remaining register in the emulated space describes AArch32
+-	 * state or an extension no engine executes, or is state Linux keeps
+-	 * hidden from EL0. */
+-	return 0;
++    /* The retained C engine has a separate baseline ISA contract. The gadget
++     * engine's always-emulated MOPS/CSSC/DIT must not leak into its HWCAPs. */
++    const auto base=instruction&0xffffffe0U;
++    if(base==0xd5380000U)return emulated_midr_el1;
++    if(base==0xd53800a0U)return emulated_mpidr_el1;
++    // CRC32 and the complete SHA256 instruction family are independently tested.
++    if(base==0xd5380600U)return (std::uint64_t{1}<<16)|(std::uint64_t{1}<<12);
++    return 0;
+ }
+ 
+ /* A bit of AT_HWCAP or AT_HWCAP2 and the field it is read from: bit
+diff --git a/darwin/runtime/guest_selector.cpp b/darwin/runtime/guest_selector.cpp
+--- a/darwin/runtime/guest_selector.cpp
++++ b/darwin/runtime/guest_selector.cpp
+@@ -21,14 +21,12 @@
+  * executes AArch32 EL0, and the first word always names the baseline. */
+ extern "C" unsigned long darwin_uml_guest_compat_hwcap(void)
+ {
+-	return ::uml::cpu::arm64::detail::guest_compat_hwcaps(
+-		::uml::runtime::current_guest_host_capabilities())[0];
++	return 0;
+ }
+ 
+ extern "C" unsigned long darwin_uml_guest_compat_hwcap2(void)
+ {
+-	return ::uml::cpu::arm64::detail::guest_compat_hwcaps(
+-		::uml::runtime::current_guest_host_capabilities())[1];
++	return 0;
+ }
+ 
+ /* Whether the run ignores the top byte of a data address, as every run does
+@@ -61,12 +59,7 @@
+ /* Matches the register file every thread's execution state sizes. */
+ extern "C" unsigned long darwin_uml_guest_sme_vector_length(void)
+ {
+-#if DARWIN_UML_X86_64_USERSPACE_ONLY
+ 	return 0;
+-#else
+-	const auto &host = ::uml::platform::apple::probed_host_capabilities();
+-	return ::uml::cpu::arm64::implements_sme(host) ? host.sme_svl_bytes : 0;
+-#endif
+ }
+ 
+ extern "C" int darwin_uml_enter_guest(void *registers, void *fp_registers,
+diff --git a/darwin/cpu/engine.hpp b/darwin/cpu/engine.hpp
+--- a/darwin/cpu/engine.hpp
++++ b/darwin/cpu/engine.hpp
+@@ -24,6 +24,17 @@
+ };
+ 
+ using BoundaryHook = bool (*)(arm64::CpuState &, void *) noexcept;
++/* A false probe promises the boundary hook would neither exit nor modify
++ * architectural state at that PC. Unknown hooks leave this null. */
++using BoundaryProbe = bool (*)(std::uint64_t, void *) noexcept;
++
++/* Explicit pure equality filter for a trusted runtime boundary. Outside
++ * target, neither the hook nor probe may mutate state or request an exit.
++ * Unknown callbacks keep known=false and remain fully observable. */
++struct BoundaryPCPredicate final {
++    bool known{};
++    std::uint64_t target{};
++};
+ 
+ struct ExecutionRequest final {
+ 	arm64::CpuState &cpu;
+@@ -40,6 +51,8 @@
+ 	/* Retire at most one instruction and report single_step when it
+ 	 * completes without another exit, as PSTATE.SS does. */
+ 	bool single_step{};
++	BoundaryProbe boundary_probe{};
++	BoundaryPCPredicate boundary_pc_predicate{};
+ };
+ 
+ struct EngineConfiguration final {
+diff --git a/darwin/runtime/static_guest.cpp b/darwin/runtime/static_guest.cpp
+--- a/darwin/runtime/static_guest.cpp
++++ b/darwin/runtime/static_guest.cpp
+@@ -544,6 +544,11 @@
+ 	return slot.get();
+ }
+ 
++bool signal_return_pending(std::uint64_t pc, void *) noexcept
++{
++    return pc == DARWIN_UML_SIGRETURN_TRAMPOLINE;
++}
++
+ bool signal_return_boundary(arm64::CpuState &cpu, void *) noexcept
+ {
+ 	return prepare_signal_return(cpu);
+@@ -684,6 +689,8 @@
+ 		},
+ 		.boundary = signal_return_boundary,
+ 		.single_step = (mutable_registers.pstate & pstate_ss) != 0,
++        .boundary_probe = signal_return_pending,
++        .boundary_pc_predicate = {.known=true,.target=DARWIN_UML_SIGRETURN_TRAMPOLINE},
+ 	};
+ 	int event = DARWIN_UML_EVENT_FATAL;
+ 	debug_check_host_streaming_state();

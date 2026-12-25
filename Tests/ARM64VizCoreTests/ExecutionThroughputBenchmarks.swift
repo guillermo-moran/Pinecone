@@ -4,9 +4,6 @@ import XCTest
 
 final class ExecutionThroughputBenchmarks: XCTestCase {
     func testCheckpointLoopThroughput() throws {
-        guard ProcessInfo.processInfo.environment["PINECONE_BENCHMARK_CHECKPOINT"] == "1" else {
-            throw XCTSkip("Opt-in release throughput benchmark")
-        }
         let backend = SoftwareARM64Backend()
         backend.fallbackInterpreterPolicy = .nativeOnly
         let machine = try MachineFactory.makeResearchMachine(backend: backend)

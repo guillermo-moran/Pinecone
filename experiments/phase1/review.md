@@ -1,5 +1,7 @@
 # Phase 1 Independent Experimental Review
 
+> Archived design/review evidence. The described prototype and its execution tools have been removed; this document is not a current build or execution guide.
+
 ## Parent Retry Approval: 2026-10-29
 
 The user authorized a fresh timing cohort. Parent ran `fresh_cohort.py` into

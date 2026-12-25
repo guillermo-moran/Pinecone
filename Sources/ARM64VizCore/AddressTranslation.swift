@@ -205,8 +205,7 @@ public enum ARM64Stage1Translator {
     public static func usesTTBR1(virtualAddress: GuestAddress, tcr: UInt64) -> Bool {
         // With Top Byte Ignore enabled, bits 63:56 are a logical tag and bit
         // 55 identifies the lower (TTBR0) or upper (TTBR1) address range.
-        // Android's allocator uses tagged lower-range pointers whose bit 63
-        // may therefore be one.
+        // A tagged lower-range pointer can therefore have bit 63 set.
         let rangeFromBit55 = ((virtualAddress >> 55) & 1) != 0
         let tbiBit: UInt64 = rangeFromBit55 ? 38 : 37
         if ((tcr >> tbiBit) & 1) != 0 {

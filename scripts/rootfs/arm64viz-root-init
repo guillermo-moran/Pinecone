@@ -5,7 +5,13 @@ export PATH
 
 BB=/bin/busybox
 TTY=/dev/ttyAMA0
-
+if [ -b /dev/ubda ] && [ -d /.uml-lower ]; then
+	# Kernarium routes its terminal through UML serial port zero. Keep the
+	# guest compositor and tracing clients on the same console as the shell.
+	TTY=/dev/ttyS0
+	[ -c "$TTY" ] || TTY=/dev/console
+	[ -e /dev/ttyAMA0 ] || "$BB" ln -s "$TTY" /dev/ttyAMA0
+fi
 [ -c "$TTY" ] || TTY=/dev/console
 
 mount_fs() {
@@ -72,6 +78,7 @@ initialize_clock
 echo "arm64viz rootfs: using mounted devtmpfs" >"$TTY"
 "$BB" chmod 1777 /dev/shm /tmp /var/tmp 2>/dev/null || true
 write_network_config
+/usr/local/bin/pinecone-system-services
 configure_network
 
 export HOME=/root
@@ -81,8 +88,15 @@ export TTY
 
 [ -f /etc/profile ] && . /etc/profile
 
-echo "arm64viz rootfs: persistent /dev/vda is mounted as /" >"$TTY"
-echo "arm64viz rootfs: write files under /root and reboot to test persistence" >"$TTY"
+if [ -b /dev/ubda ] && [ -d /.uml-lower ]; then
+	# The native host has no PL011 prompt watcher. Start the session once
+	# here, with the console available even if the compositor exits.
+	echo "Pinecone Alpine: native kernel $("$BB" uname -r), temporary overlay" >"$TTY"
+	/usr/local/bin/start-pinecone-phosh </dev/null >"$TTY" 2>&1 &
+else
+	echo "arm64viz rootfs: persistent /dev/vda is mounted as /" >"$TTY"
+	echo "arm64viz rootfs: write files under /root and reboot to test persistence" >"$TTY"
+fi
 
 while true; do
 	"$BB" setsid /bin/sh -c '

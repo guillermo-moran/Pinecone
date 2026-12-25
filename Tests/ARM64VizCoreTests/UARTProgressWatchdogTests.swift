@@ -51,16 +51,16 @@ final class UARTProgressWatchdogTests: XCTestCase {
     func testLaterMilestoneAdvancesWhenEarlierLogLinesAreAbsent() {
         let watchdog = UARTProgressWatchdog(
             timeoutNanoseconds: 1_000,
-            milestones: ["Booting Linux", "Run /init as init process", "SurfaceFlinger"],
+            milestones: ["Booting Linux", "Run /init as init process", "Phosh"],
             startedAtNanoseconds: 10
         )
 
-        feed("log: SurfaceFlinger starting", to: watchdog, startingAt: 100)
+        feed("log: Phosh starting", to: watchdog, startingAt: 100)
         let snapshot = watchdog.snapshot(atNanoseconds: 200)
 
         XCTAssertEqual(
             snapshot.reachedMilestones,
-            ["Booting Linux", "Run /init as init process", "SurfaceFlinger"]
+            ["Booting Linux", "Run /init as init process", "Phosh"]
         )
         XCTAssertNil(snapshot.nextMilestone)
         XCTAssertFalse(snapshot.timedOut)
@@ -80,31 +80,26 @@ final class UARTProgressWatchdogTests: XCTestCase {
         XCTAssertEqual(watchdog.snapshot(atNanoseconds: 120).nextMilestone, "launcher-ready")
     }
 
-    func testIncidentalAndroidComponentNamesDoNotCompleteBuiltInMilestones() {
-        let watchdog = UARTProgressWatchdog(
-            timeoutNanoseconds: 1_000,
-            startedAtNanoseconds: 0
-        )
-
-        feed(
-            "monitoring for sys.boot_completed=1\n" +
-                "android.permission.RECEIVE_BOOT_COMPLETED\n" +
-                "/product/overlay/SystemUI-overlay.apk\n" +
-                "serviceName: SurfaceFlinger\n",
-            to: watchdog,
-            startingAt: 10
-        )
-
+    func testIncidentalComponentNamesDoNotCompleteAlpineBoot() {
+        let watchdog = UARTProgressWatchdog(timeoutNanoseconds: 1_000, startedAtNanoseconds: 0)
+        feed("loading rootfs.ext4\n/dev/vda ready\nstarting Phosh\n",
+             to: watchdog, startingAt: 10)
         let snapshot = watchdog.snapshot(atNanoseconds: 500)
         XCTAssertFalse(snapshot.completed)
         XCTAssertEqual(snapshot.reachedMilestones, [])
         XCTAssertEqual(snapshot.nextMilestone, "Booting Linux")
     }
 
-    func testActualBootCompletedInitActionCompletesWatchdog() {
+    func testQuietAlpineBootCompletesAtShellPrompt() {
         let watchdog = UARTProgressWatchdog(timeoutNanoseconds: 1_000, startedAtNanoseconds: 0)
-        feed("init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1)\n",
+        feed("arm64viz init: mounting persistent root /dev/vda\r\n" +
+             "arm64viz init: switching to persistent root\r\n" +
+             "arm64viz rootfs: persistent /dev/vda is mounted as /\r\n",
              to: watchdog, startingAt: 10)
+        let snapshot = watchdog.snapshot(atNanoseconds: 200)
+        XCTAssertFalse(snapshot.completed)
+        XCTAssertEqual(snapshot.nextMilestone, "arm64viz-root:~#")
+        feed("arm64viz-root:~# ", to: watchdog, startingAt: 210)
         XCTAssertTrue(watchdog.snapshot(atNanoseconds: 500).completed)
     }
 }

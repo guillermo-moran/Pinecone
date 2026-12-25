@@ -16,6 +16,18 @@ STAGE = ROOT / "scripts/stage-alpine-graphical-rootfs.sh"
 ASSETS = ROOT / "scripts/rootfs"
 
 
+OVERLAYS = {
+    "WLROOTS": ("wlroots0.20", "0.20.2-r7", "pinecone-wlroots"),
+    "DISPLAY_INFO4": ("pinecone-libdisplay-info4", "0.4.0-r0", "pinecone-phoc"),
+    "PHOC": ("phoc", "0.57.0-r13", "pinecone-phoc"),
+    "PHOSH": ("phosh", "0.57.0-r9", "pinecone-phosh"),
+    "SETTINGS": ("gnome-control-center", "50.4-r2", "pinecone-gnome-control-center"),
+    "TEXT_EDITOR": ("gnome-text-editor", "50.1-r1", "pinecone-gnome-text-editor"),
+    "GLIB": ("glib", "2.88.3-r1", "pinecone-glib"),
+    "MUSL": ("musl", "1.2.6-r12", "pinecone-musl"),
+}
+
+
 def write(path, text, mode=0o644):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
@@ -81,8 +93,15 @@ class StagingTests(unittest.TestCase):
         apk(self.cache, "extra-app", "1-r0")
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("ARM64VIZ_", "PINECONE_"))}
-        for name in ("WLROOTS", "PHOC", "PHOSH", "SETTINGS", "TEXT_EDITOR", "GLIB", "MUSL"):
-            self.env[f"PINECONE_USE_PATCHED_{name}"] = "0"
+        self.repo = self.work / "repo"
+        self.stage = self.repo / "scripts" / STAGE.name
+        self.stage.parent.mkdir(parents=True)
+        shutil.copyfile(STAGE, self.stage)
+        (self.stage.parent / "rootfs").symlink_to(ASSETS, target_is_directory=True)
+        for name, version, directory in OVERLAYS.values():
+            path = self.repo / "artifacts/alpine-packages" / directory / "aarch64"
+            path.mkdir(parents=True, exist_ok=True)
+            apk(path, name, version, files={f"overlay/{name}": (version, 0o644)})
         self.env.update(ARM64VIZ_GRAPHICAL_PROFILE="phosh",
                         ARM64VIZ_GRAPHICAL_PACKAGE_CACHE=str(self.cache))
         # Any attempted index refresh or package download is a test failure.
@@ -90,7 +109,7 @@ class StagingTests(unittest.TestCase):
         self.env["PATH"] = str(self.work / "bin") + os.pathsep + os.environ["PATH"]
 
     def run_stage(self, **env):
-        return subprocess.run(["bash", str(STAGE), str(self.dest)],
+        return subprocess.run(["bash", str(self.stage), str(self.dest)],
                               env={**self.env, **env}, capture_output=True, text=True)
 
     def test_adds_browser_and_transitive_dependencies_preserving_pin(self):

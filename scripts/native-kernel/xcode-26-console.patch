@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Derived from Kernarium release1.0b15, preserving CPU semantics.
+diff --git a/cmake/toolchains/Apple.cmake b/cmake/toolchains/Apple.cmake
+index 30644b3..2adcf32 100644
+--- a/cmake/toolchains/Apple.cmake
++++ b/cmake/toolchains/Apple.cmake
+@@ -7,7 +7,7 @@ set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "Apple architectures" FORCE)
+ 
+ # Each platform's SDK and CMake system name. Every Apple product builds at one
+ # deployment target, which its dependency prefixes record as well.
+-set(_uml_apple_deployment_target 27.0)
++set(_uml_apple_deployment_target 26.2)
+ if(UML_APPLE_PLATFORM STREQUAL "macos")
+     set(_uml_apple_platform macosx Darwin)
+ elseif(UML_APPLE_PLATFORM STREQUAL "ios")

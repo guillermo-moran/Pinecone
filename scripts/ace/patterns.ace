@@ -1,0 +1,71 @@
+# Integer fusion vocabulary. IDs are stable for this dictionary version.
+# Profile training snapshots: experiments/graphics-responsiveness/2026-10-29-baseline/
+# {settings-hot,unlock-hot,loader-settings,shadow-settings}-*.json, per-series
+# high water counts, pooled across series. Score = samples * dispatches removed.
+# IDs 39-41 additionally fold constants. IDs 42-46 follow the GTK blur loop
+# reached from the recorded Phosh hot PCs (libgtk-3 offsets 0xb660c..0xb6624).
+# ID 34 is a planner overlap case. See scripts/ace/README.md for reproduction.
+1 ADDI ADDI # sampled score 86059
+2 ADD_LSL ADDI ADD # sampled score 426718
+3 ADD_LSL ADDI # sampled score 213359
+4 MOV MOV # sampled score 116258
+5 SUB ADDI ADD # sampled score 80704
+6 MOV MOVZ # sampled score 57671
+7 SUB ADDI # sampled score 55461
+8 MOV ADD ADD SUB # sampled score 56472
+9 ADDI ADD # sampled score 263222
+10 MOV ADD ADD # sampled score 37648
+11 SUBI ADD # sampled score 9916
+12 ADD ADD SUB # sampled score 37648
+13 ADD ADD # sampled score 27961
+14 ADD SUB # sampled score 18824
+15 MOV ADDI # sampled score 35075
+16 SUB SUB # sampled score 26020
+17 SUB ADDI SMULL # sampled score 30218
+18 MOVZ MOV # sampled score 30012
+19 SUB SUB ASRI # sampled score 28890
+20 ADDI MOV # sampled score 28109
+21 MOV MOVZ SUBI # sampled score 27084
+22 MOVZ ADDI MOVK # sampled score 26144
+23 MOV ADDI MOV # sampled score 26066
+24 MOVZ MOV MOV # sampled score 24028
+25 MOVZ SUBI # sampled score 24013
+26 SUBI MOV MOV ORR # sampled score 21528
+27 ADDI ADDI MOV # sampled score 19346
+28 ADDI MOVZ # sampled score 19101
+29 AND ADDI # sampled score 4186
+30 MOVZ SUBI AND # sampled score 19040
+31 MOV ADD # sampled score 18824
+32 MOV MOV MOV # sampled score 17774
+33 ADDI MOVZ LSRI # sampled score 17064
+34 ADDI ADDI ADDI
+35 ADDI SMULL # sampled score 15109
+36 ADD_LSL ADD # sampled score 14479
+37 SUB ASRI # sampled score 14445
+38 SUBI MOV MOV # sampled score 14352
+39 CONST MOVZ MOVK
+40 CONST MOVZ MOVK MOVK
+41 CONST MOVZ MOVK MOVK MOVK
+42 ADDI SMULL LSRI ADD
+43 SMULL LSRI ADD
+44 LSRI ADD
+45 ASRI SUB_ASR ADD
+46 SUB_ASR ADD
+47 MOV MOV ORR # sampled score 14352
+48 MOV ORR # sampled score 13763
+49 MOVZ ADDI # sampled score 13072
+50 ADDI MOVK # sampled score 13072
+51 ADD MOV # sampled score 12078
+52 SUBI LSRI # sampled score 10846
+53 SUBI AND # sampled score 9520
+54 MOVZ MOVZ # sampled score 8726
+55 MOVZ LSRI # sampled score 8532
+56 ADDI MOV MOVZ # sampled score 8340
+57 SUBI MOV # sampled score 7176
+58 SUB MOV LSRI # sampled score 7174
+59 MOV MOV ADDI ADD # sampled score 3858
+60 SUB MOV # sampled score 3587
+61 ADRP ADDI # address formation with page-relative input
+62 CMPI BCOND # immediate comparison, flags and conditional exit
+63 MOV MOVZ MOV # sampled score 16670
+64 CMPR BCOND # register comparison, flags and conditional exit

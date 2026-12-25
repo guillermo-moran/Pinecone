@@ -23,8 +23,6 @@ if [[ -z "${MKE2FS}" ]]; then
     MKE2FS="$(command -v mke2fs)"
   elif [[ -x "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs" ]]; then
     MKE2FS="/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
-  elif [[ -x "${HOME}/Library/Android/sdk/platform-tools/mke2fs" ]]; then
-    MKE2FS="${HOME}/Library/Android/sdk/platform-tools/mke2fs"
   else
     echo "mke2fs is required to build ${IMAGE}" >&2
     exit 1
@@ -228,6 +226,9 @@ color-shading-type='solid'
 enable-animations=false
 toolkit-accessibility=false
 
+[sm.puri.phoc]
+scale-to-fit=true
+
 [sm.puri.phosh.lockscreen]
 require-unlock=false
 
@@ -318,14 +319,11 @@ EOF
     fi
   fi
 
-  # Alpine's packaged Phoc profile targets an x86 QXL virtual display and
-  # forces Virtual-1 to 720x1440 at scale 2. Pinecone's virtio-gpu advertises
-  # a native 480x1024 panel; using the QXL mode puts Phosh's layer surfaces on
-  # the wrong output geometry and leaves the host scanout black.
+  # Use the preferred virtio mode on both fixed and resizable displays.
+  # The packaged Phoc profile forces a QXL resolution at scale 2.
   mkdir -p "${ROOTFS_DIR}/etc/phosh"
   cat > "${ROOTFS_DIR}/etc/phosh/phoc.ini" <<'EOF'
 [output:Virtual-1]
-mode = 480x1024
 scale = 1
 EOF
 
@@ -346,6 +344,9 @@ gtk-enable-animations=false
 EOF
   cp "${ROOT_DIR}/scripts/rootfs/pinecone-gtk.css" \
     "${ROOTFS_DIR}/root/.config/gtk-3.0/gtk.css"
+  mkdir -p "${ROOTFS_DIR}/root/.config/gtk-4.0"
+  cp "${ROOT_DIR}/scripts/rootfs/pinecone-gtk4.css" \
+    "${ROOTFS_DIR}/root/.config/gtk-4.0/gtk.css"
 fi
 # Alpine packages can replace top-level directory entries while unpacking.
 # Install the boot-critical init and BusyBox links after the package overlay.
@@ -467,6 +468,8 @@ ttyAMA0::respawn:/sbin/getty -L ttyAMA0 115200 dumb
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/bin/umount -a -r
 EOF
+install -m 0755 "${ROOT_DIR}/scripts/rootfs/pinecone-system-services" \
+  "${ROOTFS_DIR}/usr/local/bin/pinecone-system-services"
 cat > "${ROOTFS_DIR}/etc/init.d/rcS" <<'EOF'
 #!/bin/sh
 mkdir -p /run
@@ -475,6 +478,7 @@ if ! grep -qs ' /run ' /proc/mounts; then
 fi
 mkdir -p /run/dbus /run/user/0
 chmod 0700 /run/user/0
+/usr/local/bin/pinecone-system-services
 if [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null 2>&1; then
   dbus-daemon --system --fork --nopidfile
 fi
@@ -515,7 +519,7 @@ chmod 0700 /run/user/0
 export XDG_RUNTIME_DIR=/run/user/0
 export WLR_BACKENDS=drm
 export WLR_RENDERER=pixman
-export WLR_LOG="${PINECONE_WLR_LOG:-0}"
+export WLR_LOG=1
 export XKB_DEFAULT_LAYOUT=us
 ulimit -c unlimited
 if [ -e /proc/sys/kernel/core_pattern ]; then
@@ -549,17 +553,9 @@ export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Phosh:GNOME
 export WLR_BACKENDS=drm
 export WLR_RENDERER=pixman
-export WLR_LOG="${PINECONE_WLR_LOG:-0}"
+export WLR_LOG=1
 export XKB_DEFAULT_LAYOUT=us
 export LIBSEAT_BACKEND=noop
-# GTK otherwise activates org.a11y.Bus on first widget construction. This
-# compact session does not start the AT-SPI bus, and D-Bus waits 120 seconds
-# before failing that activation. Keep accessibility opt-in until Pinecone has
-# a supervised accessibility service stack.
-if [ "${PINECONE_ENABLE_ACCESSIBILITY:-0}" != "1" ]; then
-  export NO_AT_BRIDGE=1
-  export GTK_A11Y=none
-fi
 ulimit -c unlimited
 mkdir -p /var/log
 if [ -e /proc/sys/kernel/core_pattern ]; then
@@ -580,20 +576,6 @@ pinecone_start_system_bus()
   rm -f /run/dbus/system_bus_socket /run/dbus/pid
   mkdir -p /run/dbus
   dbus-daemon --system --fork --nopidfile
-}
-
-pinecone_configure_optional_system_services()
-{
-  active_dir=/usr/share/dbus-1/system-services
-  optional_dir=/usr/share/pinecone/dbus-system-services
-  for service in org.freedesktop.UPower.service; do
-    if [ "${PINECONE_ENABLE_SYSTEM_SERVICES:-0}" = "1" ]; then
-      [ ! -f "$optional_dir/$service" ] || \
-        cp "$optional_dir/$service" "$active_dir/$service"
-    else
-      rm -f "$active_dir/$service"
-    fi
-  done
 }
 
 pinecone_prepare_input()
@@ -627,6 +609,8 @@ pinecone_prepare_input()
 }
 EOF
 chmod 0755 "${ROOTFS_DIR}/usr/local/bin/pinecone-session-env"
+install -m 0755 "${ROOT_DIR}/scripts/rootfs/pinecone-session-command" \
+  "${ROOTFS_DIR}/usr/local/bin/pinecone-session-command"
 cat > "${ROOTFS_DIR}/usr/local/bin/start-pinecone-phoc" <<'EOF'
 #!/bin/sh
 set -eu
@@ -646,7 +630,7 @@ pinecone_prepare_input || echo 'pinecone-phoc: input discovery unavailable' >&2
 
 echo 'pinecone-phoc: starting compositor at 480x1024' >&2
 set +e
-dbus-run-session -- phoc -E foot
+dbus-run-session -- /usr/local/bin/pinecone-session-command phoc -v -E foot
 PHOC_STATUS=$?
 set -e
 printf 'pinecone-phoc: compositor exited with status %s\n' "$PHOC_STATUS" >&2
@@ -667,116 +651,9 @@ if ! command -v weston-simple-shm >/dev/null 2>&1; then
 fi
 
 echo 'pinecone-wayland-test: starting shared-memory client at 480x1024' >&2
-exec dbus-run-session -- phoc -E weston-simple-shm
+exec dbus-run-session -- /usr/local/bin/pinecone-session-command phoc -v -E weston-simple-shm
 EOF
 chmod 0755 "${ROOTFS_DIR}/usr/local/bin/start-pinecone-wayland-test"
-cp "${ROOT_DIR}/scripts/rootfs/pinecone-phosh-client" \
-  "${ROOTFS_DIR}/usr/local/bin/pinecone-phosh-client"
-chmod 0755 "${ROOTFS_DIR}/usr/local/bin/pinecone-phosh-client"
-cat > "${ROOTFS_DIR}/usr/local/bin/start-pinecone-phosh" <<'EOF'
-#!/bin/sh
-set -eu
-. /usr/local/bin/pinecone-session-env
-
-if ! command -v phoc >/dev/null 2>&1 ||
-   ! command -v gnome-session >/dev/null 2>&1 ||
-   [ ! -x /usr/libexec/phosh ]; then
-  echo 'pinecone-phosh: phoc, phosh, or gnome-session is not installed; use the phosh graphical profile' >&2
-  exit 127
-fi
-
-if command -v dbus-uuidgen >/dev/null 2>&1; then
-  dbus-uuidgen --ensure 2>/dev/null || true
-fi
-pinecone_configure_optional_system_services
-pinecone_start_system_bus || echo 'pinecone-phosh: system bus unavailable' >&2
-pinecone_prepare_input || echo 'pinecone-phosh: input discovery unavailable' >&2
-
-CACHE_STAMP=/var/cache/pinecone/graphical-runtime-v5
-if [ ! -e "$CACHE_STAMP" ]; then
-  echo 'pinecone-phosh: preparing required graphical metadata' >&2
-  mkdir -p /var/cache/pinecone
-  # MIME metadata is generated while constructing the image. Fontconfig and
-  # GTK can validate their package-provided caches lazily; forcing complete
-  # rebuilds here delays the first frame by billions of interpreted guest
-  # instructions. Only the loader registry is required synchronously.
-  if command -v gdk-pixbuf-query-loaders >/dev/null 2>&1; then
-    mkdir -p /usr/lib/gdk-pixbuf-2.0/2.10.0
-    gdk-pixbuf-query-loaders > /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache || true
-  fi
-  if command -v gdk-pixbuf-csource >/dev/null 2>&1 &&
-     ! gdk-pixbuf-csource \
-       /usr/share/icons/Adwaita/scalable/status/image-missing.svg \
-       >/dev/null 2>&1; then
-    echo 'pinecone-phosh: SVG image loader preflight failed' >&2
-    exit 1
-  fi
-  touch "$CACHE_STAMP"
-fi
-
-echo 'pinecone-phosh: starting mobile shell at 480x1024' >&2
-if ! grep -q ' /dev/shm tmpfs ' /proc/mounts 2>/dev/null; then
-  echo 'pinecone-phosh: /dev/shm is not backed by tmpfs' >&2
-  exit 1
-fi
-SHM_PROBE="/dev/shm/.pinecone-probe.$$"
-if ! (umask 077; : > "$SHM_PROBE") 2>/dev/null; then
-  echo 'pinecone-phosh: shared-memory allocation is unavailable' >&2
-  exit 1
-fi
-rm -f "$SHM_PROBE"
-if ! find /sys/class/drm -maxdepth 1 -name 'card*' -print -quit 2>/dev/null | grep -q . &&
-   command -v modprobe >/dev/null 2>&1; then
-  modprobe virtio_gpu 2>/dev/null || true
-fi
-if ! find /sys/class/drm -maxdepth 1 -name 'card*' -print -quit 2>/dev/null | grep -q .; then
-  echo 'pinecone-phosh: no DRM scanout device is available' >&2
-  exit 1
-fi
-export WLR_BACKENDS=drm,libinput
-export WLR_LIBINPUT_NO_DEVICES=1
-export WLR_RENDERER=pixman
-export WLR_RENDERER_ALLOW_SOFTWARE=1
-export _GNOME_SESSION_ACCELERATED=1
-export _GNOME_IS_SOFTWARE_RENDERING=1
-export _GNOME_SESSION_RENDERER=pixman
-export GSK_RENDERER=cairo
-export LD_PRELOAD=/usr/lib/libpinecone-pixman.so
-export PINECONE_PIXMAN_DIAGNOSTICS=${PINECONE_PIXMAN_DIAGNOSTICS:-0}
-# virtio-gpu exposes a virtual connector. Phosh must treat that connector as
-# the device's built-in panel so it can select a primary mobile monitor.
-export PHOSH_DEBUG=fake-builtin
-# Pinecone composites each flushed rectangle into a persistent scanout, so
-# Phoc's partial damage is safe across rotating dumb buffers. Keep transitions
-# disabled, but do not turn small touch updates into full-screen Pixman work.
-export PHOC_DEBUG=disable-animations
-set +e
-mkdir -p /var/log/pinecone
-PHOC_INI=/usr/share/phosh/phoc.ini
-if [ -f /etc/phosh/phoc.ini ]; then
-  PHOC_INI=/etc/phosh/phoc.ini
-fi
-# Keep compositor and shell logs separate. Do not request Phoc's opaque startup
-# shield: interpreted guests can take minutes to initialize Phosh, and a shield
-# would replace otherwise valid DRM output with an indistinguishable black VM.
-PHOC_VERBOSE=
-if [ "${PINECONE_PHOC_VERBOSE:-0}" = "1" ]; then
-  PHOC_VERBOSE=-v
-fi
-dbus-run-session -- phoc ${PHOC_VERBOSE} -C "$PHOC_INI" \
-  -E /usr/local/bin/pinecone-phosh-client \
-  > /var/log/pinecone/phoc.log 2>&1
-SESSION_STATUS=$?
-cat /var/log/pinecone/phoc.log
-cat /var/log/pinecone/phosh-session.log 2>/dev/null || true
-set -e
-printf 'pinecone-phosh: session exited with status %s\n' "$SESSION_STATUS" >&2
-for CORE in /var/log/core.phoc.* /var/log/core.phosh.* /var/log/core.gnome-session.*; do
-  [ -e "$CORE" ] && ls -l "$CORE" >&2
-done
-exit "$SESSION_STATUS"
-EOF
-chmod 0755 "${ROOTFS_DIR}/usr/local/bin/start-pinecone-phosh"
 install -m 0755 "${OUT_DIR}/pinecone-session-launcher" \
   "${ROOTFS_DIR}/usr/local/bin/pinecone-session-launcher"
 ln -sf pinecone-session-launcher \

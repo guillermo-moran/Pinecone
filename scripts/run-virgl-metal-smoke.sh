@@ -15,14 +15,14 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/pinecone-virgl-smoke.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 if [ -n "$simulator" ]; then
     xcrun --sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator \
-        -std=c11 $flags -Wall -Wextra -Werror -I "$root/Sources/ARM64VizNative/include" \
-        "$root/scripts/graphics/virgl-metal-smoke.c" "$root/Sources/ARM64VizNative/ARM64VizVirGL.m" \
+        -std=c11 $flags -Wall -Wextra -Werror -I "$root/Sources/ARM64VizDevices/include" \
+        "$root/scripts/graphics/virgl-metal-smoke.c" "$root/Sources/ARM64VizDevices/ARM64VizVirGL.m" \
         -pthread -framework Foundation -Wl,-rpath,"$frameworks" -o "$work/smoke"
     codesign --force --sign - "$work/smoke"
     xcrun simctl spawn "$simulator" "$work/smoke" "$frameworks"
 else
-    clang -std=c11 $flags -Wall -Wextra -Werror -I "$root/Sources/ARM64VizNative/include" \
-        "$root/scripts/graphics/virgl-metal-smoke.c" "$root/Sources/ARM64VizNative/ARM64VizVirGL.m" \
+    clang -std=c11 $flags -Wall -Wextra -Werror -I "$root/Sources/ARM64VizDevices/include" \
+        "$root/scripts/graphics/virgl-metal-smoke.c" "$root/Sources/ARM64VizDevices/ARM64VizVirGL.m" \
         -pthread -framework Foundation -Wl,-rpath,"$frameworks" -o "$work/smoke"
     "$work/smoke" "$frameworks"
 fi
