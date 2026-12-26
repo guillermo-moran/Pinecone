@@ -97,19 +97,19 @@ diff --git a/darwin/cpu/CMakeLists.txt b/darwin/cpu/CMakeLists.txt
 +endif()
 +_uml_add_cpu_objects(pinecone_c_engine gadget
 +    "${PINECONE_SOURCE_DIR}/scripts/native-kernel/c-engine-adapter.cpp"
-+    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/ARM64VizNative.c"
-+    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/ARM64VizBlockCache.c"
-+    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/ARM64VizGuestMemory.c"
-+    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/ARM64VizSparseRAM.c")
++    "${PINECONE_SOURCE_DIR}/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
++    "${PINECONE_SOURCE_DIR}/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizBlockCache.c"
++    "${PINECONE_SOURCE_DIR}/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizGuestMemory.c"
++    "${PINECONE_SOURCE_DIR}/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizSparseRAM.c")
 +# Keep the prepared handlers at distinct indirect-branch sites. Scope this
 +# to the retained native CPU source, not unrelated C++ or platform code.
 +if(CMAKE_C_COMPILER_ID MATCHES "Clang")
-+    set_property(SOURCE "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/ARM64VizNative.c"
++    set_property(SOURCE "${PINECONE_SOURCE_DIR}/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 +        APPEND PROPERTY COMPILE_OPTIONS -mllvm -enable-tail-merge=false)
 +endif()
 +target_include_directories(pinecone_c_engine PRIVATE
-+    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative/include"
-+    "${PINECONE_SOURCE_DIR}/Sources/ARM64VizNative"
++    "${PINECONE_SOURCE_DIR}/Dependencies/Pinecone64/Sources/ARM64VizNative/include"
++    "${PINECONE_SOURCE_DIR}/Dependencies/Pinecone64/Sources/ARM64VizNative"
 +    "${PROJECT_SOURCE_DIR}/darwin/include")
 +
  _uml_add_cpu_objects(uml_cpu_engine_factory mixed engine_factory.cpp)

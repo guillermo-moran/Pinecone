@@ -12,7 +12,7 @@ case "${1:-}" in
 esac
 for version in 0 1; do
     clang -std=c11 $flags -DAVZ_INSTRUCTION_TLB_MRU=$version \
-        -I "$root/Sources/ARM64VizNative/include" \
+        -I "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/include" \
         "$root/scripts/instruction-tlb-mru-regression.c" -pthread -o "$work/$version"
     "$work/$version"
 done

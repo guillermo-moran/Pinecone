@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEST = HERE.parents[1] / 'Sources/ARM64VizNative/ace'
+DEST = HERE.parents[1] / 'Dependencies/Pinecone64/Sources/ARM64VizNative/ace'
 EXPRESSIONS = {
     'ADDI': 'x[o.rn] + ace_immediate(o)',
     'SUBI': 'x[o.rn] - ace_immediate(o)',

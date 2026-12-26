@@ -8,10 +8,12 @@ let package = Package(
         .iOS(.v17)
     ],
     products: [
-        .library(name: "ARM64Interpreter", targets: ["ARM64Interpreter"]),
         .library(name: "ARM64VizCore", targets: ["ARM64VizCore"]),
         .library(name: "PineconeNativeKernel", targets: ["PineconeNativeKernel"]),
         .executable(name: "arm64viz", targets: ["arm64viz"])
+    ],
+    dependencies: [
+        .package(path: "Dependencies/Pinecone64")
     ],
     targets: [
         .target(name: "PineconeUMLBridge"),
@@ -23,13 +25,13 @@ let package = Package(
             name: "PineconeNativeKernelTests",
             dependencies: ["PineconeNativeKernel", "PineconeUMLBridge"]
         ),
-        .target(name: "ARM64VizNative"),
-        .target(name: "ARM64Interpreter", dependencies: ["ARM64VizNative"]),
-        .testTarget(name: "ARM64InterpreterTests", dependencies: ["ARM64Interpreter"]),
         .target(name: "ARM64VizDevices"),
         .target(
             name: "ARM64VizCore",
-            dependencies: ["ARM64Interpreter", "ARM64VizNative", "ARM64VizDevices"]
+            dependencies: [
+                .product(name: "ARM64Interpreter", package: "Pinecone64"),
+                "ARM64VizDevices"
+            ]
         ),
         .executableTarget(
             name: "arm64viz",
@@ -37,7 +39,10 @@ let package = Package(
         ),
         .testTarget(
             name: "ARM64VizCoreTests",
-            dependencies: ["ARM64VizCore", "ARM64VizNative", "ARM64VizDevices"]
+            dependencies: [
+                "ARM64VizCore", "ARM64VizDevices",
+                .product(name: "ARM64Interpreter", package: "Pinecone64")
+            ]
         )
     ]
 )

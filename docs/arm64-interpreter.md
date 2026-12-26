@@ -7,21 +7,24 @@ requires no guest image, operating system, display, or hypervisor.
 
 ## Add the library
 
-In Xcode, add the local package directory and link the **ARM64Interpreter**
-product. In a Swift package, add the package dependency and select that same
-product in the consuming target. For a package directory named
-`ARM64Interpreter`, use the following declarations.
+Pinecone pins [Pinecone64](https://github.com/guillermo-moran/Pinecone64)
+at `Dependencies/Pinecone64`. Run `git submodule update --init --recursive`
+before opening Xcode. Other apps can add the Pinecone64 repository directly
+and link **ARM64Interpreter**. Pinecone uses the following manifest entries.
 
 ```swift
 // Package dependencies
-.package(path: "../ARM64Interpreter")
+.package(path: "Dependencies/Pinecone64")
 
 // Target dependencies
-.product(name: "ARM64Interpreter", package: "ARM64Interpreter")
+.product(name: "ARM64Interpreter", package: "Pinecone64")
 ```
 
-When using the parent repository directly, use its directory name for both
-the path and the package identity. The product and import stay the same.
+The interpreter, tests, benchmark and Xcode project live in Pinecone64.
+Use `swift test --package-path Dependencies/Pinecone64 -c release` from Pinecone to run
+the interpreter tests. The VM uses the same register types and C engine.
+`SystemExecutionContext` in ARM64VizCore connects each vCPU to VM memory,
+system registers and scheduling checkpoints.
 
 ## Run a program
 
@@ -76,5 +79,3 @@ Host mistakes such as an invalid RAM range throw `InterpreterError`. The flat
 CPU executes the native engine's supported instructions. It provides no ELF
 loader, syscall implementation, MMU setup, virtual devices, or Swift VM fallback.
 Treat it as research software and run trusted programs.
-
-Run `swift test -c release --filter InterpreterTests` to verify the library.

@@ -7,7 +7,7 @@
 
 /* Same standalone adapter as existing native regression scripts. Expectations
  * below come from byte models and real hardware, never another interpreter. */
-#include "../../Sources/ARM64VizNative/ARM64VizNative.c"
+#include "../../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 enum { SIZE = 16384, BASE = 0x100000, ENTRY = 0x8000, EXIT_PC = 0x9000 };

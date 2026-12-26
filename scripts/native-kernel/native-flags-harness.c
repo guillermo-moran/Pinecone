@@ -1,7 +1,7 @@
 /* Focused qualification of the production C flag primitive. This translation
  * unit includes that source to reach its private helper; do not also link a
  * separate ARM64VizNative.o. No alternate CPU implementation is installed. */
-#include "../../Sources/ARM64VizNative/ARM64VizNative.c"
+#include "../../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 #include <inttypes.h>
 #include <stdio.h>
 

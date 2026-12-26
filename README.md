@@ -6,9 +6,9 @@ iOS host presents the desktop with Metal, forwards input and exposes a serial
 console. Alpine runs the applications, including Terminal, Files, Calculator,
 Text Editor, Settings, Firefox and Packages.
 
-The underlying Swift package is **arm64viz**. Its C interpreter executes
-AArch64 instructions without a JIT. You can use the CPU on its own, run a
-complete virtual machine, or host Alpine with a native Linux kernel.
+Pinecone's **arm64viz** Swift package provides the VM, devices and native
+kernel host. **Pinecone64** provides the standalone Swift CPU API and the C
+interpreter that executes AArch64 instructions without a JIT.
 
 | I want to… | Start here | What I need |
 | --- | --- | --- |
@@ -23,6 +23,19 @@ complete virtual machine, or host Alpine with a native Linux kernel.
 > writable layer. [Check storage behavior](#storage-and-updates) before saving work.
 
 ## Quick start
+
+[Pinecone64](https://github.com/guillermo-moran/Pinecone64) is a Git submodule
+at `Dependencies/Pinecone64`. Clone Pinecone with its pinned interpreter version.
+
+```sh
+git clone --recurse-submodules https://github.com/guillermo-moran/Pinecone.git
+cd Pinecone
+```
+
+In an existing checkout, run `git submodule update --init --recursive` after
+pulling changes or switching branches. SwiftPM, the native kernel build and the
+C test harnesses all use this checkout. Rebuild the native runtime after
+changing the C engine to update its embedded copy.
 
 Run these commands from the repository root on macOS 13 or later with Swift
 5.9 or newer and the Xcode command-line tools. The built-in program needs no
@@ -41,17 +54,16 @@ and the halt condition. Use `swift run -c release arm64viz --help` for the
 
 ## Embed the emulator in another project
 
-In Xcode, add the directory containing [Package.swift](Package.swift) as a
-local package and select the product your target needs. Swift Package Manager
-compiles the C and Swift sources for the selected destination. The libraries
-support macOS 13+ and iOS 17+. An embedded native kernel framework can require
-a newer OS.
+In Xcode, add the local package that provides the product you need. Swift
+Package Manager compiles the C and Swift sources for the selected destination.
+The libraries support macOS 13+ and iOS 17+. An embedded native kernel
+framework can require a newer OS.
 
 ### ARM64Interpreter
 
-Use `ARM64Interpreter` for one CPU with private, zero-initialized RAM. It depends
-only on the `ARM64VizNative` C target. This program puts 41 in register X0,
-adds one and halts.
+Add the **Pinecone64** package and link `ARM64Interpreter` for one CPU
+with private, zero-initialized RAM. Its only dependency is the `ARM64VizNative`
+C target. This program puts 41 in register X0, adds one and halts.
 
 ```swift
 import ARM64Interpreter
@@ -76,34 +88,32 @@ to each instance. Independent instances can run concurrently. See the
 [interpreter API](docs/arm64-interpreter.md) for register access, memory
 operations and the program counter at each stop.
 
-To distribute a self-contained source package, choose a new output directory.
-The [export script](scripts/export-arm64-interpreter.sh) copies both targets,
-their package manifest, the API guide and interpreter tests.
-
-```sh
-scripts/export-arm64-interpreter.sh ../ARM64Interpreter
-swift test --package-path ../ARM64Interpreter -c release
-```
-
-A sibling Swift package can use that export with these entries in its manifest.
+Within this repository, the package manifest selects the interpreter product.
 
 ```swift
 // In Package.dependencies
-.package(path: "../ARM64Interpreter")
+.package(path: "Dependencies/Pinecone64")
 
 // In your target's dependencies
-.product(name: "ARM64Interpreter", package: "ARM64Interpreter")
+.product(name: "ARM64Interpreter", package: "Pinecone64")
 ```
 
-The export is a snapshot. Link the repository directly for live source changes.
-The [benchmark client](examples/InterpreterBenchmark/Package.swift) shows that
-arrangement in a separate package.
+For binary distribution, run `Dependencies/Pinecone64/scripts/build-xcframework.sh`
+to archive all supported platforms.
+The resulting `ARM64Interpreter.xcframework` exposes the standalone Swift API.
+Pinecone uses the source package because the VM also needs low-level memory,
+interrupt and system callbacks.
+
+To upgrade Pinecone, fetch the desired Pinecone64 revision, check it out
+inside the submodule and run both test suites. Stage `Dependencies/Pinecone64`
+in the parent repository to record the new commit. Publish any new interpreter
+commit to Pinecone64 before pushing the parent change.
 
 ### ARM64VizCore
 
 Use `ARM64VizCore` when the program needs a machine with interrupts, timers,
-guest memory and devices. Link this product from the repository package.
-The standalone CPU export contains only the interpreter.
+guest memory and devices. Link this product from Pinecone’s
+[local package](Package.swift).
 
 ```swift
 import ARM64VizCore
@@ -322,7 +332,8 @@ execution.
 Measure CPU throughput and desktop responsiveness separately in Release builds.
 
 ```sh
-swift run --package-path examples/InterpreterBenchmark -c release InterpreterBenchmark
+swift test --package-path Dependencies/Pinecone64 -c release
+swift run --package-path Dependencies/Pinecone64/examples/InterpreterBenchmark -c release InterpreterBenchmark
 python3 scripts/native-kernel/test-alpine-artifacts.py
 sh scripts/native-kernel/test-raster.sh
 python3 experiments/graphics-responsiveness/2026-12-25-repaint/measure.py
@@ -345,7 +356,7 @@ separate measurements.
 
 | Area | Source |
 | --- | --- |
-| Swift CPU API and C execution engine | [ARM64Interpreter](Sources/ARM64Interpreter/) · [ARM64VizNative](Sources/ARM64VizNative/) |
+| Swift CPU API and C execution engine | [Pinecone64 submodule](Dependencies/Pinecone64) · [Integration guide](docs/arm64-interpreter.md) |
 | Machine, boot adapters and devices | [ARM64VizCore](Sources/ARM64VizCore/) · [ARM64VizDevices](Sources/ARM64VizDevices/) |
 | Native session and C bridge | [PineconeNativeKernel](Sources/PineconeNativeKernel/) · [PineconeUMLBridge](Sources/PineconeUMLBridge/) |
 | iOS UI, input and presentation | [MobileOSHost](Apps/iOS/MobileOSHost/Sources/) |

@@ -1,6 +1,6 @@
 /* Compare composed traces with the independent, single-instruction handlers.
  * Run with scripts/run-native-trace-operations.sh [--ubsan]. */
-#include "../Sources/ARM64VizNative/ARM64VizNative.c"
+#include "../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 
 #define CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "line %d, case %u: %s\n", __LINE__, cases, #x); exit(1); \

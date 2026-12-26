@@ -7,7 +7,7 @@
 /* The private mapped dispatcher requires valid producer-owned metadata. Compare
  * dispatch with single-step execution and test the decoder/composer contract. */
 #ifndef AVZ_BOUNDARY_NATIVE_SOURCE
-#define AVZ_BOUNDARY_NATIVE_SOURCE "../Sources/ARM64VizNative/ARM64VizNative.c"
+#define AVZ_BOUNDARY_NATIVE_SOURCE "../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 #endif
 #include AVZ_BOUNDARY_NATIVE_SOURCE
 

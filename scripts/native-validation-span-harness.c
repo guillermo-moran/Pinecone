@@ -11,7 +11,7 @@ static const AVZNativeDecodedBlock *counted_recent(AVZNativeBlockCache *,
 #define avz_native_decoded_block_code_is_current counted_current
 #define avz_native_decoded_block_find_recent_successor counted_recent
 #ifndef AVZ_VALIDATION_NATIVE_SOURCE
-#define AVZ_VALIDATION_NATIVE_SOURCE "../Sources/ARM64VizNative/ARM64VizNative.c"
+#define AVZ_VALIDATION_NATIVE_SOURCE "../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 #endif
 #include AVZ_VALIDATION_NATIVE_SOURCE
 #undef avz_native_decoded_block_code_is_current

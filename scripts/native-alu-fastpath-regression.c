@@ -5,7 +5,7 @@
 
 /* Compile the identical harness against either the working or frozen source. */
 #ifndef AVZ_NATIVE_REFERENCE_PATH
-#define AVZ_NATIVE_REFERENCE_PATH "../Sources/ARM64VizNative/ARM64VizNative.c"
+#define AVZ_NATIVE_REFERENCE_PATH "../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 #endif
 #include AVZ_NATIVE_REFERENCE_PATH
 

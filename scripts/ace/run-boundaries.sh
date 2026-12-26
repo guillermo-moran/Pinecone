@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-native="$root/Sources/ARM64VizNative"
+native="$root/Dependencies/Pinecone64/Sources/ARM64VizNative"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "${CC:-clang}" -std=gnu11 -O2 -I"$native/include" -I"$native" \

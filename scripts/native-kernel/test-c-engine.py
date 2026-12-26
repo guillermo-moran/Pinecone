@@ -31,7 +31,7 @@ for name in ('make_gadget_engine','make_jit_engine','set_hot_stream_disabled','s
 if a.ubsan:
  archive=runtime_without_adapter('instrumented-runtime.a')
  objects=[]
- native=ROOT/'Sources/ARM64VizNative'
+ native=ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative'
  flags=['-mmacosx-version-min=26.2','-I',native,'-I',native/'include','-c']
  for name in ('ARM64VizNative','ARM64VizBlockCache','ARM64VizGuestMemory','ARM64VizSparseRAM'):
   obj=work/(name+'.c.o')
@@ -45,7 +45,7 @@ run(['clang++','-std=c++20','-O2','-I',a.source/'darwin',ROOT/'scripts/native-ke
 run([work/'capabilities'])
 run(['clang++','-std=c++20','-O2','-Wall','-Wextra','-Werror',ROOT/'scripts/native-kernel/c-engine-generation-policy-contracts.cpp','-o',work/'generation-policy-contracts'])
 run([work/'generation-policy-contracts'])
-run(['clang++','-O2','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-I',a.source/'darwin','-I',a.source/'darwin/include',ROOT/'scripts/native-kernel/c-engine-contracts.cpp',f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/'contracts'])
+run(['clang++','-O2','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-I',a.source/'darwin','-I',a.source/'darwin/include',ROOT/'scripts/native-kernel/c-engine-contracts.cpp',f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/'contracts'])
 # The production adapter reports aggregate LL/SC, cache and retirement data.
 result=subprocess.run([str(work/'contracts')],env=env,cwd=ROOT,capture_output=True,text=True,timeout=180)
 (work/'clear-profile.log').write_text(result.stdout+result.stderr)
@@ -58,22 +58,22 @@ assert primary['source_mismatch']+primary.get('source_page_events',0)>0 and prim
 assert primary['blocks']>0 and 'generic_dispatches' in primary and 'direct_hits' in primary
 print('C clear profile contracts passed: real source retirements/decodes and LL/SC failures')
 cache_main=work/'cache-main.o'
-run(['clang','-O3','-std=c11','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/c-cache-sparse-contracts.c','-o',cache_main])
+run(['clang','-O3','-std=c11','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/c-cache-sparse-contracts.c','-o',cache_main])
 run(['clang++','-mmacosx-version-min=26.2',cache_main,f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/'cache-contracts'])
 run([work/'cache-contracts','dense'])
 run([work/'cache-contracts','sparse'])
 # Public API sparse page-link collision regression also qualifies real archives.
 range_main=work/'cache-range-main.o'
-run(['clang','-O2','-std=c11','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/c-cache-range-invalidation-contracts.c','-o',range_main])
+run(['clang','-O2','-std=c11','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/c-cache-range-invalidation-contracts.c','-o',range_main])
 run(['clang++','-mmacosx-version-min=26.2',range_main,f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/'cache-range-contracts'])
 run([work/'cache-range-contracts'])
 
-run(['clang++','-O3','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include',ROOT/'scripts/native-kernel/c-engine-privilege-contracts.cpp',f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/'privilege-contracts'])
+run(['clang++','-O3','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include',ROOT/'scripts/native-kernel/c-engine-privilege-contracts.cpp',f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/'privilege-contracts'])
 run([work/'privilege-contracts'])
 
 # Actual runtime fixed-loop path: exact cross-page state/fallback, not a leaf mock.
 fixed_binary=work/'fixed-loop-contracts'
-run(['clang++','-O2','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-I',a.source/'darwin','-I',a.source/'darwin/include',ROOT/'scripts/native-kernel/c-engine-fixed-loop-contracts.cpp',f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',fixed_binary])
+run(['clang++','-O2','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-I',a.source/'darwin','-I',a.source/'darwin/include',ROOT/'scripts/native-kernel/c-engine-fixed-loop-contracts.cpp',f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',fixed_binary])
 checked=subprocess.run([str(fixed_binary)],env=env,cwd=ROOT,capture_output=True,text=True,timeout=180)
 (work/'fixed-loop.log').write_text(checked.stdout+checked.stderr)
 checked.check_returncode()
@@ -94,7 +94,7 @@ print('PASS fixed runtime 393 cases: budgets, publication, retained fallback and
 
 # Reuse the real-MMU fixture for gate lifetime and executable-alias publication.
 for name in ('quiescence','alias-publication','mapping-retention','cross-generation-publication','code-stamp-races','code-stamp-contracts','generation-contracts','lazy-publication','hot-memory-contracts','backedge-contracts','sha2-contracts','trusted-guard-contracts','atomic-runtime-contracts','source-page-retirement-contracts'):
- run(['clang++','-O2','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-I',a.source/'darwin','-I',a.source/'darwin/include',ROOT/'scripts/native-kernel'/('c-engine-'+name+'.cpp'),f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/(name+'-contracts')])
+ run(['clang++','-O2','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-I',a.source/'darwin','-I',a.source/'darwin/include',ROOT/'scripts/native-kernel'/('c-engine-'+name+'.cpp'),f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/(name+'-contracts')])
  run([work/(name+'-contracts')])
  if name=='generation-contracts':
   checked=subprocess.run([str(work/(name+'-contracts'))],env=env,cwd=ROOT,capture_output=True,text=True,check=True,timeout=180)
@@ -114,16 +114,16 @@ for name in ('native-atomic-callback','native-cache-preserving-callback','native
  if name in ('hot-memory','c-native-guard'):
   source=ROOT/'scripts/native-kernel'/('c-hot-memory-harness.c' if name=='hot-memory' else 'c-native-guard-harness.c')
  obj=work/(name+'.o')
- run(['clang','-O3','-std=c11','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-c',source,'-o',obj])
+ run(['clang','-O3','-std=c11','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-c',source,'-o',obj])
  run(['clang++','-mmacosx-version-min=26.2',obj,f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/name])
  run([work/name])
 
 # Isolate differential controls in test objects. The app archive has no setters.
-controls=['-DAVZ_NATIVE_TEST_CONTROLS=1','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include']
+controls=['-DAVZ_NATIVE_TEST_CONTROLS=1','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include']
 test_objects=[]
 for name in ('ARM64VizNative','ARM64VizBlockCache','ARM64VizGuestMemory','ARM64VizSparseRAM'):
  obj=work/(name+'-test.o')
- run(['clang','-O3','-std=c11',*controls,'-c',ROOT/'Sources/ARM64VizNative'/(name+'.c'),'-o',obj])
+ run(['clang','-O3','-std=c11',*controls,'-c',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative'/(name+'.c'),'-o',obj])
  test_objects.append(obj)
 for name in ('compact-core-harness','compact-edge-guards-harness','compact-fullblock-harness',
              'compact-hot-memory-harness','hot-stream-contracts','hot-inplace-contracts'):
@@ -133,14 +133,14 @@ for name in ('compact-core-harness','compact-edge-guards-harness','compact-fullb
 # Native-only opaque prepared-stream ownership: failed install retains caller
 # ownership, invalidation/clear/eviction destroy exactly once.
 owned_main=work/'cache-owned-stream.o'
-run(['clang','-O2','-std=c11','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/c-cache-owned-stream-contracts.c','-o',owned_main])
+run(['clang','-O2','-std=c11','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/c-cache-owned-stream-contracts.c','-o',owned_main])
 run(['clang++','-mmacosx-version-min=26.2',owned_main,f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/'cache-owned-stream'])
 run([work/'cache-owned-stream'])
 
 # Real ARM hardware differential for the indexed SIMD family, including
 # all element lanes, aliases and exact budget prefixes.
 indexed_mulh=work/'indexed-mulh.o'
-run(['clang','-O2','-std=c11','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/native-indexed-mulh-contracts.c','-o',indexed_mulh])
+run(['clang','-O2','-std=c11','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/native-indexed-mulh-contracts.c','-o',indexed_mulh])
 run(['clang++','-mmacosx-version-min=26.2',indexed_mulh,f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',work/'indexed-mulh-contracts'])
 run([work/'indexed-mulh-contracts'])
 
@@ -155,8 +155,8 @@ run([work/'guard-view-contracts'])
 flag_objects=[]
 for name in ('ARM64VizBlockCache','ARM64VizGuestMemory','ARM64VizSparseRAM'):
  obj=work/(name+'-flags.o');flag_objects.append(obj)
- run(['clang','-O3','-std=c11','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-c',ROOT/'Sources/ARM64VizNative'/(name+'.c'),'-o',obj])
-run(['clang','-O3','-std=c11','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include',ROOT/'scripts/native-kernel/native-flags-harness.c',*flag_objects,'-o',work/'flags-contracts'])
+ run(['clang','-O3','-std=c11','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-c',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative'/(name+'.c'),'-o',obj])
+run(['clang','-O3','-std=c11','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include',ROOT/'scripts/native-kernel/native-flags-harness.c',*flag_objects,'-o',work/'flags-contracts'])
 run([work/'flags-contracts'])
 
 # Storage lifetime/failure tests include Cache.c to reach allocator hooks.
@@ -169,13 +169,13 @@ for name in ('ARM64VizNative','ARM64VizGuestMemory','ARM64VizSparseRAM'):
   subprocess.run(['ar','-p',str(archive),name+'.c.o'],stdout=stream,env=env,cwd=ROOT,check=True,timeout=30)
  storage_support.append(obj)
 obj=work/'storage-main.o'
-run(['clang','-O3','-std=c11','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/c-cache-storage-contracts.c','-o',obj])
+run(['clang','-O3','-std=c11','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/c-cache-storage-contracts.c','-o',obj])
 run(['clang++','-mmacosx-version-min=26.2',obj,*storage_support,'-framework','Foundation','-lcompression','-o',work/'storage-contracts'])
 run([work/'storage-contracts'])
 
 # Test the actual C++ error boundary with source-level allocator interception.
 fault_runtime=runtime_without_adapter('fault-runtime.a')
 obj=work/'storage-fault-hook.o'
-run(['clang','-O3','-std=c11','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/c-cache-storage-fault-hook.c','-o',obj])
-run(['clang++','-O2','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-I',a.source/'darwin','-I',a.source/'darwin/include',ROOT/'scripts/native-kernel/c-engine-adapter.cpp',ROOT/'scripts/native-kernel/c-engine-storage-failure.cpp',obj,*storage_support,f'-Wl,-force_load,{fault_runtime}','-framework','Foundation','-lcompression','-o',work/'storage-failure-contracts'])
+run(['clang','-O3','-std=c11','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-c',ROOT/'scripts/native-kernel/c-cache-storage-fault-hook.c','-o',obj])
+run(['clang++','-O2','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-I',a.source/'darwin','-I',a.source/'darwin/include',ROOT/'scripts/native-kernel/c-engine-adapter.cpp',ROOT/'scripts/native-kernel/c-engine-storage-failure.cpp',obj,*storage_support,f'-Wl,-force_load,{fault_runtime}','-framework','Foundation','-lcompression','-o',work/'storage-failure-contracts'])
 run([work/'storage-failure-contracts'])

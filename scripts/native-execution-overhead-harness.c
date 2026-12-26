@@ -5,7 +5,7 @@
 #include <time.h>
 
 #ifndef AVZ_OVERHEAD_NATIVE_SOURCE
-#define AVZ_OVERHEAD_NATIVE_SOURCE "../Sources/ARM64VizNative/ARM64VizNative.c"
+#define AVZ_OVERHEAD_NATIVE_SOURCE "../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 #endif
 #include AVZ_OVERHEAD_NATIVE_SOURCE
 

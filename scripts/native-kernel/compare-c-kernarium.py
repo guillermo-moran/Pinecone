@@ -43,20 +43,20 @@ def main():
     temporary=WORK/'tmp';temporary.mkdir(exist_ok=True)
     env=dict(os.environ,TMPDIR=str(temporary))
     fixture=ROOT/'scripts/native-kernel/compare-c-kernarium.cpp'
-    sources=[ROOT/'Sources/ARM64VizNative'/name for name in ('ARM64VizNative.c','ARM64VizBlockCache.c','ARM64VizGuestMemory.c','ARM64VizSparseRAM.c')]
+    sources=[ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative'/name for name in ('ARM64VizNative.c','ARM64VizBlockCache.c','ARM64VizGuestMemory.c','ARM64VizSparseRAM.c')]
     adapter=ROOT/'scripts/native-kernel/c-engine-adapter.cpp'
     patches=[ROOT/'scripts/native-kernel'/name for name in
              ('native-c-engine.patch','native-guard-views.patch','native-execution-revocation.patch')]
-    recorded=[fixture,adapter,*patches,*sources,*sorted((ROOT/'Sources/ARM64VizNative').rglob('*.h')),*sorted((ROOT/'Sources/ARM64VizNative').rglob('*.inc')),*sorted((ROOT/'scripts/native-kernel').glob('*.hpp'))]
+    recorded=[fixture,adapter,*patches,*sources,*sorted((ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative').rglob('*.h')),*sorted((ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative').rglob('*.inc')),*sorted((ROOT/'scripts/native-kernel').glob('*.hpp'))]
     hashes={str(p.relative_to(ROOT)):digest(p) for p in recorded}
     objects=[]
     for index,path in enumerate(sources):
         target=WORK/f'core-{index}.o';objects.append(target)
-        run(['clang','-O3','-std=c11','-mmacosx-version-min=26.2','-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include',
+        run(['clang','-O3','-std=c11','-mmacosx-version-min=26.2','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include',
              *(['-mllvm','-enable-tail-merge=false'] if path.name=='ARM64VizNative.c' else []),'-c',path,'-o',target],env,WORK/f'compile-{index}.log')
     binary=WORK/'compare'
     run(['clang++','-O2','-std=c++20','-Wall','-Wextra','-Werror','-mmacosx-version-min=26.2',
-         '-I',ROOT/'Sources/ARM64VizNative','-I',ROOT/'Sources/ARM64VizNative/include','-I',ROOT/'Sources/ARM64VizNative','-I',source/'darwin','-I',source/'darwin/include',
+         '-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative/include','-I',ROOT/'Dependencies/Pinecone64/Sources/ARM64VizNative','-I',source/'darwin','-I',source/'darwin/include',
          fixture,adapter,*objects,f'-Wl,-force_load,{archive}','-framework','Foundation','-lcompression','-o',binary],
         env,WORK/'link.log')
     rows=[]

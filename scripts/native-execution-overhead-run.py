@@ -37,10 +37,10 @@ def main():
     print(f"artifacts={work}")
     # Freeze the executor and its private headers together.
     candidate = work / "candidate.c"
-    shutil.copy2(root / "Sources/ARM64VizNative/ARM64VizNative.c", candidate)
+    shutil.copy2(root / "Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c", candidate)
     candidate_private = work / "candidate-private"
     candidate_private.mkdir(exist_ok=True)
-    native = root / "Sources/ARM64VizNative"
+    native = root / "Dependencies/Pinecone64/Sources/ARM64VizNative"
     shutil.copytree(native / "include", candidate_private / "include", dirs_exist_ok=True)
     shutil.copytree(native / "ace", candidate_private / "ace", dirs_exist_ok=True)
     for source in [*native.glob("ARM64VizCompact*.h"),

@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "../Sources/ARM64VizNative/ARM64VizNative.c"
+#include "../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 
 #define CHECK(test) do { if (!(test)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #test); exit(1); \

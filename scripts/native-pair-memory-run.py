@@ -41,7 +41,7 @@ def main():
     sources = {}
     manifest = {}
     source_names = ["ARM64VizNative.c", "ARM64VizBlockCache.c", "ARM64VizGuestMemory.c"]
-    for label, origin in [("baseline", baseline), ("candidate", root / "Sources/ARM64VizNative")]:
+    for label, origin in [("baseline", baseline), ("candidate", root / "Dependencies/Pinecone64/Sources/ARM64VizNative")]:
         snapshot = work / f"{label}-source"
         (snapshot / "include").mkdir(parents=True)
         inputs = ([origin / name for name in source_names]

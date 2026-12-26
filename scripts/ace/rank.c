@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#include "../../Sources/ARM64VizNative/ace/ace_dictionary.h"
+#include "../../Dependencies/Pinecone64/Sources/ARM64VizNative/ace/ace_dictionary.h"
 
 typedef struct {
     unsigned token;

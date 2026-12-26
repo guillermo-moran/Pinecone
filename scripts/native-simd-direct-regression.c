@@ -5,7 +5,7 @@
 
 /* White-box access keeps reference/direct comparisons independent of Swift. */
 #ifndef AVZ_SIMD_NATIVE_SOURCE
-#define AVZ_SIMD_NATIVE_SOURCE "../Sources/ARM64VizNative/ARM64VizNative.c"
+#define AVZ_SIMD_NATIVE_SOURCE "../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 #endif
 #include AVZ_SIMD_NATIVE_SOURCE
 

@@ -13,7 +13,7 @@ parser.add_argument('--output', type=Path)
 args = parser.parse_args()
 runtime = args.runtime.resolve(strict=True)
 capacity = verify_runtime(runtime)
-native_sources = ROOT / 'Sources/ARM64VizNative'
+native_sources = ROOT / 'Dependencies/Pinecone64/Sources/ARM64VizNative'
 tooling = ROOT / 'scripts/native-kernel'
 sources = [
     tooling / 'c-engine-adapter.cpp',

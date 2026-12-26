@@ -32,13 +32,13 @@ def main():
     dependencies = work / "dependencies"
     shutil.copytree(baseline, dependencies)
     candidate = work / "candidate.c"
-    shutil.copy2(root / "Sources/ARM64VizNative/ARM64VizNative.c", candidate)
+    shutil.copy2(root / "Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c", candidate)
     if args.reference_source:
         shutil.copy2(args.reference_source, work / "previous.c")
     # New executor-private dependencies travel with the candidate snapshot.
     candidate_private = work / "candidate-private"
     candidate_private.mkdir()
-    native = root / "Sources/ARM64VizNative"
+    native = root / "Dependencies/Pinecone64/Sources/ARM64VizNative"
     candidate_include = candidate_private / "include"
     shutil.copytree(native / "include", candidate_include)
     shutil.copytree(native / "ace", candidate_private / "ace")

@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 
+from package_snapshot import copy_packages
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -19,16 +21,14 @@ def run(command):
 
 def experiment_package(out, flags, product):
     # Keep unsafe experimental flags confined to a private package copy.
-    package = out / 'source'
-    package.mkdir()
-    manifest = (ROOT / 'Package.swift').read_text()
+    package = copy_packages(ROOT, out)
+    manifest_path = package / 'Dependencies/Pinecone64/Package.swift'
+    manifest = manifest_path.read_text()
     native = '.target(name: "ARM64VizNative")'
     if manifest.count(native) != 1:
         raise SystemExit('Native package settings changed; inspect Package.swift before building.')
     settings = f'.target(name: "ARM64VizNative", cSettings: [.unsafeFlags({json.dumps(flags, ensure_ascii=False)})])'
-    (package / 'Package.swift').write_text(manifest.replace(native, settings))
-    for name in ('Sources', 'Tests'):
-        shutil.copytree(ROOT / name, package / name)
+    manifest_path.write_text(manifest.replace(native, settings))
     if product != 'cli':
         app = Path('Apps/iOS/MobileOSHost')
         shutil.copytree(ROOT / app, package / app, ignore=shutil.ignore_patterns('xcuserdata'))

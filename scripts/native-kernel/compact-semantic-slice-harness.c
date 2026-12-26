@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef MAPPED_CORE_SOURCE
-#define MAPPED_CORE_SOURCE "../../Sources/ARM64VizNative/ARM64VizNative.c"
+#define MAPPED_CORE_SOURCE "../../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 #endif
 #include MAPPED_CORE_SOURCE
 #define main retained_core_main

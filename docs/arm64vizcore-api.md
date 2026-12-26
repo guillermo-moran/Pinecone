@@ -1,7 +1,8 @@
 # ARM64VizCore API Guide
 
 `ARM64VizCore` is the Swift library that runs ARM64 guests and models their
-memory, interrupts, and virtual devices. Add the Pinecone repository as a Swift
+memory, interrupts, and virtual devices. Initialize Pinecone64 with
+`git submodule update --init --recursive`. Add the Pinecone repository as a Swift
 package, link the `ARM64VizCore` product, and `import ARM64VizCore`. The package
 supports iOS 17+ and macOS 13+ and requires Swift 5.9 or later. Use a Release
 build for performance measurements. See the [embedding quick start](../README.md#arm64vizcore)

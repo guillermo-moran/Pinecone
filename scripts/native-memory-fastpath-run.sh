@@ -9,12 +9,12 @@ build() {
     source=$2
     shift 2
     "${CC:-clang}" -std=c11 -O3 -Wall -Wextra -pthread \
-        -I "$root/Sources/ARM64VizNative/include" \
+        -I "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/include" \
         "-DAVZ_MEMORY_SOURCE=\"$source\"" "$@" \
         "$root/scripts/native-memory-fastpath-harness.c" -o "$output"
 }
 
-current="$root/Sources/ARM64VizNative/ARM64VizGuestMemory.c"
+current="$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizGuestMemory.c"
 case "${1:---check}" in
     --check|--ubsan|--asan|--tsan)
         flags=""

@@ -9,11 +9,11 @@ build() {
     output=$1
     shift
     clang -std=c11 -O2 \
-        -I "$root/Sources/ARM64VizNative/include" \
-        -I "$root/Sources/ARM64VizNative" "$@" \
+        -I "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/include" \
+        -I "$root/Dependencies/Pinecone64/Sources/ARM64VizNative" "$@" \
         "$root/scripts/native-simd-direct-regression.c" \
-        "$root/Sources/ARM64VizNative/ARM64VizBlockCache.c" \
-        "$root/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Sources/ARM64VizNative/ARM64VizSparseRAM.c" \
+        "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizBlockCache.c" \
+        "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizSparseRAM.c" \
         -lm -o "$output"
 }
 

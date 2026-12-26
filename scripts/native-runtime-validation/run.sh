@@ -17,16 +17,16 @@ esac
 test "$#" -le 2 || exit 2
 work=$(mktemp -d "${TMPDIR:-/tmp}/arm64viz-native-validation.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-fingerprint=$(shasum -a 256 "$root/Sources/ARM64VizNative/ARM64VizNative.c" \
-    "$root/Sources/ARM64VizNative/ARM64VizBlockCache.c" "$root/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Sources/ARM64VizNative/ARM64VizSparseRAM.c")
+fingerprint=$(shasum -a 256 "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c" \
+    "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizBlockCache.c" "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizSparseRAM.c")
 "${CC:-clang}" -std=c11 -O2 $sanitizer -pthread \
-    -I "$root/Sources/ARM64VizNative/include" -I "$root/Sources/ARM64VizNative" \
+    -I "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/include" -I "$root/Dependencies/Pinecone64/Sources/ARM64VizNative" \
     "$root/scripts/native-runtime-validation/regression.c" \
     "$root/scripts/native-runtime-validation/sequences.S" \
-    "$root/Sources/ARM64VizNative/ARM64VizBlockCache.c" \
-    "$root/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Sources/ARM64VizNative/ARM64VizSparseRAM.c" -lm -o "$work/regression"
-after=$(shasum -a 256 "$root/Sources/ARM64VizNative/ARM64VizNative.c" \
-    "$root/Sources/ARM64VizNative/ARM64VizBlockCache.c" "$root/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Sources/ARM64VizNative/ARM64VizSparseRAM.c")
+    "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizBlockCache.c" \
+    "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizSparseRAM.c" -lm -o "$work/regression"
+after=$(shasum -a 256 "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c" \
+    "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizBlockCache.c" "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizSparseRAM.c")
 test "$fingerprint" = "$after" || { echo 'RETRY: production sources changed during compilation' >&2; exit 3; }
 printf '%s\n' "$fingerprint"
 "$work/regression" "$mode"

@@ -9,6 +9,14 @@ Use Xcode on an Apple silicon Mac. The app targets iOS 17+. Check the minimum
 OS of every native framework against the destination. Run commands below
 from the **repository root**.
 
+## Interpreter dependency
+
+Run `git submodule update --init --recursive` at the repository root before
+opening Xcode. The app gets Pinecone64 through `ARM64VizCore` and Swift
+Package Manager. Adding a second copy of the XCFramework is unnecessary.
+The native kernel also compiles Pinecone64's C sources into its own runtime.
+Rebuild and restage that framework after updating the engine.
+
 ## Native kernel assets
 
 A native build needs a runtime and its graphics frameworks for the destination,

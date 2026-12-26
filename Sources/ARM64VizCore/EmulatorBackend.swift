@@ -1,4 +1,3 @@
-import ARM64Interpreter
 import ARM64VizNative
 import Foundation
 
@@ -74,7 +73,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
     private let nativeInstructionCache = NativeInstructionCache()
     private let decodedBasicBlockCache = DecodedBasicBlockCache()
     private let decodedBasicBlockFrontCache = DecodedBasicBlockFrontCache()
-    private let engine = NativeEngine()
+    private let engine = SystemExecutionContext()
     private var nativeBlockCache: OpaquePointer? { engine.cache }
     private var nativeExecutionContext: OpaquePointer? { engine.context }
     private var nativeMemorySession: NativeMemorySession?
@@ -3137,8 +3136,7 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
                         maxBlocks: nativeChainBlockLimit,
                         checkpointInterval: max(1, vm.nativeCheckpointBlockInterval),
                         checkpoint: nativeChainCheckpoint,
-                        checkpointContext: Unmanaged.passUnretained(checkpoint).toOpaque(),
-                        systemCallbacks: true
+                        checkpointContext: Unmanaged.passUnretained(checkpoint).toOpaque()
                     )
                     nativeBasicBlockNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- nativeStart
                     nativeDirectLinkHits += Int(clamping: result.direct_link_hits)

@@ -23,7 +23,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/arm64viz-alu.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 # Freeze each selected translation unit for this invocation; never reconstruct
 # a baseline from HEAD because the working source may include unrelated edits.
-cp "$root/Sources/ARM64VizNative/ARM64VizNative.c" "$work/current.c"
+cp "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c" "$work/current.c"
 if test -n "$reference"; then cp "$reference" "$work/baseline.c"; fi
 
 run_bounded() {
@@ -35,12 +35,12 @@ build() {
     shift
     run_bounded "${CC:-clang}" -std=c11 -O3 \
         -DAVZ_ASSEMBLY_EXECUTOR_ENABLE=0 -DAVZ_THREADED_PROTOTYPE_ENABLE=0 \
-        -I "$root/Sources/ARM64VizNative/include" \
-        -I "$root/Sources/ARM64VizNative" \
+        -I "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/include" \
+        -I "$root/Dependencies/Pinecone64/Sources/ARM64VizNative" \
         "-DAVZ_NATIVE_REFERENCE_PATH=\"$work/$version.c\"" "$@" \
         "$root/scripts/native-alu-fastpath-regression.c" \
-        "$root/Sources/ARM64VizNative/ARM64VizBlockCache.c" \
-        "$root/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Sources/ARM64VizNative/ARM64VizSparseRAM.c" \
+        "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizBlockCache.c" \
+        "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizSparseRAM.c" \
         -lm -o "$work/$version"
 }
 
@@ -66,8 +66,8 @@ case "$mode" in
         run_bounded "${CC:-clang}" --version
         shasum -a 256 "$work/baseline.c" "$work/current.c" \
             "$root/scripts/native-alu-fastpath-regression.c" \
-            "$root/Sources/ARM64VizNative/ARM64VizBlockCache.c" \
-            "$root/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Sources/ARM64VizNative/ARM64VizSparseRAM.c"
+            "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizBlockCache.c" \
+            "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizGuestMemory.c" "$root/Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizSparseRAM.c"
         build baseline
         build current
         run_bounded "$work/baseline"

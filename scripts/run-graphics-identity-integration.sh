@@ -20,7 +20,7 @@ test_libraries="$(xcode-select -p)/Platforms/MacOSX.platform/Developer/usr/lib"
 swiftc -O -module-cache-path "$module_cache" \
     -F "$frameworks" -Xlinker -rpath -Xlinker "$frameworks" \
     -I "$test_libraries" -L "$test_libraries" -Xlinker -rpath -Xlinker "$test_libraries" \
-    -I "$BUILD/Modules" -I "$BUILD/ARM64VizNative.build" -I "$BUILD/ARM64VizDevices.build" \
+    -I "$BUILD/Modules" -I "$ROOT/Dependencies/Pinecone64/Sources/ARM64VizNative/include" -I "$BUILD/ARM64VizDevices.build" \
     "$ROOT/Tests/ARM64VizCoreTests/GraphicsIdentityTests.swift" \
     "$ROOT/Tests/ARM64VizCoreTests/GPUCommandConcurrencyTests.swift" \
     "$ROOT/scripts/graphics-identity-integration-main.swift" \

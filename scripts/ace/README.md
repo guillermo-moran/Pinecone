@@ -27,7 +27,10 @@ default report counts guarded matches for each compiled token. The
 operations, ranks missing patterns and emits candidate DSL lines. Compare
 candidates against the handler count budget and update the chosen definitions
 in `patterns.ace`. Run `python3 scripts/ace/generate.py` to regenerate handlers,
-dictionary version and differential inputs together. The generator accepts
+dictionary version and differential inputs together. The generated handler file
+lives in the Pinecone64 submodule. Commit and publish changes there before
+updating the submodule pointer alongside the manifest and fixtures in Pinecone.
+The generator accepts
 only predefined register operations and constant folds. Support for a new guest
 operation requires an exact decoder guard, width and effect semantics, and a
 fixture encoding.

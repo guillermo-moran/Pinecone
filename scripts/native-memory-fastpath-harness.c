@@ -11,7 +11,7 @@
 /* Compile the saved or working memory implementation in isolation. Cache
  * callbacks are spies, not a substitute for the parent's integrated tests. */
 #ifndef AVZ_MEMORY_SOURCE
-#define AVZ_MEMORY_SOURCE "../Sources/ARM64VizNative/ARM64VizGuestMemory.c"
+#define AVZ_MEMORY_SOURCE "../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizGuestMemory.c"
 #endif
 #include AVZ_MEMORY_SOURCE
 

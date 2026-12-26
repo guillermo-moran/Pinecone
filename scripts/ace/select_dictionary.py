@@ -12,6 +12,8 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+from dispatch.package_snapshot import copy_packages
+
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "scripts/ace"
 
@@ -30,9 +32,8 @@ def binary_hash(path):
 
 def build(directory, patterns):
     directory.mkdir()
-    for name in ("Sources", "Tests", "scripts/ace"):
-        shutil.copytree(ROOT / name, directory / name)
-    shutil.copy2(ROOT / "Package.swift", directory)
+    directory = copy_packages(ROOT, directory)
+    shutil.copytree(HERE, directory / "scripts/ace")
     scripts = directory / "scripts/ace"
     (scripts / "patterns.ace").write_text(patterns)
     subprocess.run([sys.executable, scripts / "generate.py"], check=True)

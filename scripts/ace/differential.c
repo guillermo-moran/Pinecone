@@ -4,7 +4,7 @@
 #else
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include "../../Sources/ARM64VizNative/ARM64VizNative.c"
+#include "../../Dependencies/Pinecone64/Sources/ARM64VizNative/ARM64VizNative.c"
 #include "fixtures.inc"
 #include <inttypes.h>
 #include <stdio.h>

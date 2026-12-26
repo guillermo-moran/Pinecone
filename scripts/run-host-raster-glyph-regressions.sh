@@ -7,7 +7,7 @@ mkdir -p "${WORK}"
 read -r -a pixman_flags <<< "$(pkg-config --cflags --libs pixman-1)"
 sources=("${ROOT}/scripts/host-raster-glyph-regression.c"
          "${ROOT}/Sources/ARM64VizDevices/ARM64VizFramebuffer.c")
-common=(-std=c11 -Wall -Wextra -I "${ROOT}/Sources/ARM64VizDevices/include" -I "${ROOT}/Sources/ARM64VizNative/include")
+common=(-std=c11 -Wall -Wextra -I "${ROOT}/Sources/ARM64VizDevices/include" -I "${ROOT}/Dependencies/Pinecone64/Sources/ARM64VizNative/include")
 
 cc -O3 "${common[@]}" "${sources[@]}" "${pixman_flags[@]}" -o "${WORK}/glyph-regression"
 "${WORK}/glyph-regression" | tee "${WORK}/glyph-regression.log"

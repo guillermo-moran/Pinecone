@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-native="$root/Sources/ARM64VizNative"
+native="$root/Dependencies/Pinecone64/Sources/ARM64VizNative"
 work=$(mktemp -d "${TMPDIR:-/tmp}/arm64viz-retrain.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 case "${1:-}" in
