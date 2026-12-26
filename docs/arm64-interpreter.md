@@ -2,8 +2,8 @@
 
 Run AArch64 instruction words in Swift on macOS 13+ or iOS 17+ with Swift 5.9
 or newer. The library includes a cached C interpreter, a Swift register model,
-and private little-endian RAM. It has no external package dependencies. It
-requires no guest image, operating system, display, or hypervisor.
+and little-endian RAM shared within each machine. It requires no external
+packages, guest image, operating system, display, or hypervisor.
 
 ## Add the library
 
@@ -41,9 +41,23 @@ let result = try cpu.run(maxInstructions: 100)
 print(result.steps, result.reason, cpu.state[register: 0]) // 3 halted 42
 ```
 
+## Multicore execution
+
+Use [ARM64Machine](../Dependencies/Pinecone64/README.md#shared-memory-multicore)
+to run 1–8 AArch64 cores with common RAM. Set arguments, entry points and
+stacks with `setState(_:for:)`. Call `run(maxInstructionsPerCore:)` for a
+bounded parallel round or `run(instructionBudgets:)` to park selected cores
+with a zero budget. Inspect results in core ID order.
+
+Pinecone’s full-system VM uses the same `ARM64CoreCluster` scheduler with
+its own physical memory and MMIO. `ParallelVCPUCluster` maps Linux CPU
+startup, interrupts, timer deadlines and pacing onto Pinecone64 workers.
+The primary runs on the host caller and each secondary keeps an independent
+execution context and ACE cache.
+
 ## Execution contract
 
-- Each instance owns one CPU, its decoded block cache, and zeroed RAM. Serialize
+- Each `Interpreter` instance owns one CPU, its decoded block cache, and zeroed RAM. Serialize
   calls and register edits on that instance. Independent instances share no
   guest memory. Use a release build for performance measurements.
 - `memorySize` and `baseAddress` must be multiples of 4096 bytes. Size must be

@@ -61,9 +61,9 @@ framework can require a newer OS.
 
 ### ARM64Interpreter
 
-Add the **Pinecone64** package and link `ARM64Interpreter` for one CPU
-with private, zero-initialized RAM. Its only dependency is the `ARM64VizNative`
-C target. This program puts 41 in register X0, adds one and halts.
+Add the **Pinecone64** package and link `ARM64Interpreter` for a single `Interpreter`
+or an `ARM64Machine` with 1–8 cores sharing zero-initialized RAM. Its only
+package target dependency is `ARM64VizNative`. This program puts 41 in register X0, adds one and halts.
 
 ```swift
 import ARM64Interpreter
@@ -181,8 +181,9 @@ for addresses and device registration.
 
 The C engine caches decoded blocks. On eligible blocks, adaptive compressed
 execution (ACE) groups common instruction sequences into a single dispatch.
-The iOS host runs multiple vCPUs on parallel workers. A standalone machine
-created with `makeResearchMachine()` defaults to one CPU.
+The iOS host uses Pinecone64’s `ARM64CoreCluster` for persistent secondary
+vCPU threads. Pinecone supplies device, timer and interrupt policy.
+A standalone machine created with `makeResearchMachine()` defaults to one CPU.
 
 ## Building the guest
 

@@ -1,4 +1,5 @@
 import Foundation
+import ARM64Interpreter
 import ARM64VizNative
 
 final class ParallelVCPUClock: @unchecked Sendable {
@@ -91,12 +92,11 @@ final class ParallelVCPUClock: @unchecked Sendable {
 }
 
 public final class ParallelVCPUCluster: @unchecked Sendable {
-    private final class SecondaryWorker: @unchecked Sendable {
+    private final class SecondaryWorker: ARM64CoreWorker, @unchecked Sendable {
         let id: Int
         let vm: VirtualMachine
         fileprivate let condition = NSCondition()
-        private let finished = DispatchSemaphore(value: 0)
-        private var thread: Thread?
+        private var lastProfileTimestamp = DispatchTime.now().uptimeNanoseconds
         private var shouldStop = false
         private var executing = false
         private var state: VirtualCPUArchitecturalState
@@ -127,20 +127,6 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
                 vm.wallClockRunBudgetNanoseconds
             self.requestedNativeCheckpointBlockInterval =
                 vm.nativeCheckpointBlockInterval
-        }
-
-        func start() {
-            let workerThread = Thread { [weak self] in
-                self?.runLoop()
-            }
-            workerThread.name = "pinecone-vcpu-\(id)"
-            // UIKit input and Metal presentation own userInteractive QoS. A
-            // continuously runnable guest CPU at that class can starve the
-            // host event loop on a physical iPhone even when VM throughput is
-            // otherwise healthy.
-            workerThread.qualityOfService = .userInitiated
-            thread = workerThread
-            workerThread.start()
         }
 
         func activate(entryPoint: GuestAddress, context: UInt64, counterTicks: UInt64) -> Bool {
@@ -195,17 +181,13 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             condition.unlock()
         }
 
-        func stop() {
-            condition.lock()
+        func willStop() {
             shouldStop = true
-            condition.signal()
-            condition.unlock()
         }
 
-        func waitUntilStopped() {
-            guard thread != nil else { return }
-            finished.wait()
-            thread = nil
+        func didStop() {
+            let finalProfile = hotPCSnapshot()
+            condition.withLock { hotPCProfile = finalProfile }
         }
 
         var snapshot: VirtualCPUArchitecturalState {
@@ -266,45 +248,25 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             }
         }
 
-        private func runLoop() {
-            var lastProfileTimestamp = DispatchTime.now().uptimeNanoseconds
-            defer {
-                let finalProfile = hotPCSnapshot()
-                condition.withLock { hotPCProfile = finalProfile }
-                finished.signal()
-            }
-            while true {
-                condition.lock()
-                // A signal only means the predicate might have changed.
-                // Recheck after rate changes, resets and spurious wakeups.
-                while !shouldStop && !cacheSavePending && state.lifecycle != .runnable {
-                    if state.lifecycle == .waitingForInterrupt,
-                       let delay = vm.hostTimerWaitNanoseconds {
-                        if delay == 0 { break }
-                        _ = condition.wait(until: Date(timeIntervalSinceNow:
-                            Double(delay) / 1_000_000_000))
-                    } else {
-                        condition.wait()
-                    }
-                }
-                if shouldStop {
-                    condition.unlock()
-                    return
-                }
-                if cacheSavePending {
-                    cacheSavePending = false
-                    condition.unlock()
+        // Pinecone64 holds condition through this decision and the transition
+        // to sleep. A timer change or targeted IRQ always rechecks readiness.
+        func nextAction() -> ARM64CoreAction {
+            if cacheSavePending {
+                cacheSavePending = false
+                return .run { [self] in
                     (vm.backend as? SoftwareARM64Backend)?.saveACECache()
-                    continue
                 }
-                executing = true
-                let maxSteps = runStepBudget
-                let wallClockRunBudgetNanoseconds =
-                    requestedWallClockRunBudgetNanoseconds
-                let nativeCheckpointBlockInterval =
-                    requestedNativeCheckpointBlockInterval
-                condition.unlock()
-
+            }
+            if state.lifecycle != .runnable {
+                guard state.lifecycle == .waitingForInterrupt,
+                      let delay = vm.hostTimerWaitNanoseconds else { return .park }
+                if delay > 0 { return .wait(nanoseconds: delay) }
+            }
+            executing = true
+            let maxSteps = runStepBudget
+            let wallClockRunBudgetNanoseconds = requestedWallClockRunBudgetNanoseconds
+            let nativeCheckpointBlockInterval = requestedNativeCheckpointBlockInterval
+            return .run { [self] in
                 do {
                     let runStarted = DispatchTime.now().uptimeNanoseconds
                     vm.wallClockRunBudgetNanoseconds =
@@ -365,6 +327,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
     private var activeCounterTicksPerHostSecond: UInt32
     private let condition = NSCondition()
     private var workers: [SecondaryWorker] = []
+    private var coreCluster: ARM64CoreCluster?
     private var stopped = false
     private var stoppedACEStatistics: [Int: ARM64BackendPerformanceSnapshot.ACE] = [:]
 
@@ -435,7 +398,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         )
         (primary.interruptController as? SimpleInterruptController)?
             .setTargetedWakeHandler { [weak self] mask in self?.signalInterrupt(targets: mask) }
-        workers.forEach { $0.start() }
+        coreCluster = ARM64CoreCluster(secondaries: workers)
     }
 
     deinit {
@@ -622,8 +585,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         condition.unlock()
         (primary.interruptController as? SimpleInterruptController)?
             .setTargetedWakeHandler(nil)
-        workers.forEach { $0.stop() }
-        workers.forEach { $0.waitUntilStopped() }
+        coreCluster?.stop()
         var statistics: [Int: ARM64BackendPerformanceSnapshot.ACE] = [:]
         for worker in workers {
             if let backend = worker.vm.backend as? SoftwareARM64Backend {
