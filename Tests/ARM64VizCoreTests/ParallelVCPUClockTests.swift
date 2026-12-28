@@ -3,6 +3,22 @@ import XCTest
 @testable import ARM64VizCore
 
 final class ParallelVCPUClockTests: XCTestCase {
+    func testPausedCounterPreservesEpochAcrossRateChanges() {
+        let clock = ParallelVCPUClock()
+        clock.setPaused(true)
+        let frozen = clock.currentTicks
+        clock.setTicksPerHostSecond(3_000_000)
+        Thread.sleep(forTimeInterval: 0.01)
+        XCTAssertEqual(clock.currentTicks, frozen)
+        var native = clock.nativeConfiguration
+        XCTAssertEqual(avz_native_counter_clock_read(&native), frozen)
+        clock.setPaused(false)
+        XCTAssertEqual(clock.nativeConfiguration.counter_anchor, frozen)
+        XCTAssertEqual(clock.nativeConfiguration.frequency, 3_000_000)
+        Thread.sleep(forTimeInterval: 0.002)
+        XCTAssertGreaterThan(clock.currentTicks, frozen)
+    }
+
     func testRateChangePreservesEpochAndRecomputesDeadlines() {
         let clock = ParallelVCPUClock(ticksPerHostSecond: 6_000_000)
         let oldEpoch = clock.nativeConfiguration

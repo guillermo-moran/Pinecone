@@ -1,0 +1,46 @@
+--- a/darwin/runtime/CMakeLists.txt
++++ b/darwin/runtime/CMakeLists.txt
+@@ -14,4 +14,5 @@
+     ${CMAKE_CURRENT_SOURCE_DIR}/x86_gadget_runtime.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/x86_runtime_support.cpp)
++target_include_directories(uml_static_runtime PRIVATE "${PINECONE_SOURCE_DIR}/scripts/native-kernel")
+ # The seam to the macOS-only x86-64 JIT; no other product compiles it.
+ if(UML_X86_64_JIT_RUNTIME)
+--- a/darwin/runtime/static_guest.cpp
++++ b/darwin/runtime/static_guest.cpp
+@@ -23,4 +23,6 @@
+ #include "uml_darwin_static_mmu.h"
+ 
++#include "adaptive-dispatch.hpp"
++#include <chrono>
+ #include <algorithm>
+ #include <atomic>
+@@ -677,4 +677,12 @@
+ 
+ 	const auto &interrupt = runtime->interrupt;
++	static thread_local pinecone::DispatchBudget slices;
++	const auto now = [] {
++		return std::chrono::duration_cast<std::chrono::nanoseconds>(
++			std::chrono::steady_clock::now().time_since_epoch()).count();
++	};
++	const bool adaptive = pinecone::DispatchBudget::enabled();
++	const auto start = adaptive ? now() : 0;
++	const bool stepping = (mutable_registers.pstate & pstate_ss) != 0;
+ 	uml::cpu::ExecutionRequest request{
+ 		.cpu = cpu,
+@@ -682,5 +690,5 @@
+ 		.translated_memory = &memory,
+ 		.generation = generation,
+-		.instruction_budget = dispatch_budget,
++		.instruction_budget = adaptive ? slices.next(generation, stepping, start) : dispatch_budget,
+ 		.interrupt = {
+ 			.sequence = interrupt.sequence,
+@@ -697,4 +697,8 @@
+ 	const auto result = engine->run(request);
+ 	debug_check_host_streaming_state();
++	if (adaptive) {
++		slices.record(!stepping && result.reason == uml::cpu::ExitReason::instruction_budget &&
++			result.retired_instructions == request.instruction_budget, start, now());
++	}
+ 	save_cpu(cpu, mutable_registers, fp, sme, *tls);
+ 

@@ -1,3 +1,4 @@
+import Metal
 import ARM64VizDevices
 import Foundation
 
@@ -368,6 +369,31 @@ final class VirtIOGPUDevice {
 
     let width: Int
     let height: Int
+    private var metalPool: MetalScanoutPool?
+    private var metalSurface: MetalScanoutSurface?
+    private var metalFrames: UInt64 = 0
+
+    func enableMetalScanout(device: MTLDevice) {
+        lock.lock()
+        defer { lock.unlock() }
+        if metalPool == nil { metalPool = MetalScanoutPool(device: device) }
+    }
+
+    private func currentMetalFrame() -> VirtualMetalFrame? {
+        guard let metalSurface else { return nil }
+        var overlay: (x: Int, y: Int, pixels: [UInt8])?
+        if let cursor, let cursorPixels {
+            overlay = (cursor.x - cursor.hotX, cursor.y - cursor.hotY, cursorPixels.snapshot())
+        }
+        return VirtualMetalFrame(surface: metalSurface, generation: committedGeneration, cursor: overlay)
+    }
+
+    func metalFrame(afterGeneration previous: UInt64?) -> VirtualMetalFrame? {
+        lock.lock()
+        defer { lock.unlock() }
+        return previous == committedGeneration ? nil : currentMetalFrame()
+    }
+
     private let virgl: VirGLGPUState?
     private var virgl3DResources: Set<UInt32> = []
     var virglCapsetCount: UInt32 { UInt32(virgl?.renderer.capsets.count ?? 0) }
@@ -577,6 +603,7 @@ final class VirtIOGPUDevice {
         lockCommandMetadata()
         resetEpoch &+= 1
         try? virgl?.reset()
+        metalFrames = 0
         virgl3DResources.removeAll()
         resources.removeAll(keepingCapacity: true)
         let accelerator = graphicsAccelerator
@@ -676,6 +703,7 @@ final class VirtIOGPUDevice {
             "virglContexts": Double(virgl?.contexts.count ?? 0),
             "virglResources": Double(virgl?.resources.count ?? 0),
             "virglSubmissions": Double(virgl?.submitCount ?? 0),
+            "virglMetalFrames": Double(metalFrames),
             "virglReadbacks": Double(virgl?.readbackCount ?? 0),
             "transferCommands": Double(transferCommandCount),
             "flushCommands": Double(flushCommandCount),
@@ -754,6 +782,16 @@ final class VirtIOGPUDevice {
             return nil
         }
 
+        if let metal = currentMetalFrame() {
+            lock.unlock()
+            let pixels = NativeFramebufferStorage(byteCount: width * height * 4)
+            let bytes = metal.readPixels()
+            pixels.withUnsafeMutableBytes { destination in
+                bytes.withUnsafeBytes { destination.copyMemory(from: $0) }
+            }
+            return VirtualFramebufferFrameLease(metadata: metadata, storageOwner: pixels,
+                baseAddress: pixels.unsafeBaseAddress, byteCount: pixels.allocationByteCount)
+        }
         directFrameReadCount &+= 1
         directFrameReadByteCount &+= UInt64(metadata.damagedByteCount)
         if cursor == nil {
@@ -797,20 +835,29 @@ final class VirtIOGPUDevice {
 
     func snapshot(afterGeneration previousGeneration: UInt64?) -> VirtualFramebufferSnapshot? {
         lock.lock()
-        defer { lock.unlock() }
         guard let metadata = frameMetadata(afterGeneration: previousGeneration) else {
+            lock.unlock()
             return nil
         }
         snapshotCopyCount &+= 1
+        let pixels: [UInt8]
+        if let frame = currentMetalFrame() {
+            // The lease is immutable. Let the guest continue during screenshots.
+            lock.unlock()
+            pixels = frame.readPixels()
+        } else {
+            pixels = compositedPixels()
+            lock.unlock()
+        }
         return VirtualFramebufferSnapshot(
             width: width,
             height: height,
             stride: width * 4,
             bytesPerPixel: 4,
-            generation: committedGeneration,
+            generation: metadata.generation,
             commitTimestampNanoseconds: metadata.commitTimestampNanoseconds,
             damage: metadata.damage,
-            pixels: compositedPixels()
+            pixels: pixels
         )
     }
 
@@ -943,6 +990,7 @@ final class VirtIOGPUDevice {
         let frame = unpublishedFrame(copyContents: false)
         withPixelWork(.frameCopy) { frame.pixels.clear() }
         frame.generation = nil
+        metalSurface = nil
         committedFrame = frame
     }
 
@@ -1650,6 +1698,24 @@ final class VirtIOGPUDevice {
             guard scanout?.resourceID == id else { return responseHeader(.okNoData, requestHeader: header) }
             if !state.contexts.isEmpty || virgl3DResources.contains(id) {
                 guard let resource = resources[id] else { throw VirGLGPUError.invalidResource }
+                // Only a complete unscaled display can bypass the CPU mirror.
+                // Cropped, multisampled and unsupported scanouts keep the old path.
+                if let metalPool, let renderer = state.renderer as? NativeVirGLRenderer,
+                   descriptor.nr_samples == 0, [1, 2, 67, 134].contains(descriptor.format),
+                   resource.width == width, resource.height == height,
+                   scanout?.rectangle.width == width, scanout?.rectangle.height == height,
+                   let surface = withPixelWork(.flush, {
+                       metalPool.capture(renderer, id: id, width: width, height: height)
+                   }) {
+                    flushCommandCount &+= 1
+                    metalFrames &+= 1
+                    metalSurface = surface
+                    committedScanout = scanout
+                    resource.pendingTransfers.removeAll(keepingCapacity: true)
+                    resource.pendingExactTransfers.removeAll(keepingCapacity: true)
+                    commit(damage: Rectangle(x: 0, y: 0, width: width, height: height))
+                    return responseHeader(.okNoData, requestHeader: header)
+                }
                 let pixels = try state.readPixels(resource: id)
                 resource.pixels.withUnsafeMutableBytes { destination in
                     pixels.withUnsafeBytes { source in destination.copyMemory(from: source) }
@@ -3155,7 +3221,7 @@ final class VirtIOGPUDevice {
 
         let pendingTransferCount = resource.pendingTransfers.count
         let wasComplete = resource.hasCompleteHostContents
-        let geometryChanged = committedScanout != scanout
+        let geometryChanged = metalSurface != nil || committedScanout != scanout
         let transferredVisible = Self.compactDamageRectangles(
             resource.pendingTransfers.compactMap {
                 $0.intersection(flushRectangle)?.intersection(scanout.rectangle)
@@ -3235,6 +3301,7 @@ final class VirtIOGPUDevice {
             suffix: ":p\(pendingTransferCount)c\(wasComplete ? 1 : 0)" +
                 "s\(transferredVisible.count)d\(outputDamage.count):\(changedByteCount)"
         )
+        metalSurface = nil
         committedScanout = scanout
         committedFrame = frame
         commit(damage: outputDamage)

@@ -1,3 +1,4 @@
+import Metal
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -204,6 +205,18 @@ private final class NetworkFrameworkTCPConnection: VirtIOOutboundTCPConnection {
 
 private final class DefaultVirtIOOutboundNetworkFactory: VirtIOOutboundNetworkFactory {
     private let queue = DispatchQueue(label: "me.gmoran.pinecone.network-backend", qos: .utility)
+    private let lock = NSLock()
+    private var closed = false
+    private var datagrams: [ObjectIdentifier: NWConnection] = [:]
+
+    func disconnect() {
+        let pending = lock.withLock {
+            closed = true
+            defer { datagrams.removeAll() }
+            return Array(datagrams.values)
+        }
+        for connection in pending { connection.cancel() }
+    }
 
     func resolveIPv4Address(for hostname: String) -> [UInt8]? {
         var hints = addrinfo(
@@ -262,12 +275,16 @@ private final class DefaultVirtIOOutboundNetworkFactory: VirtIOOutboundNetworkFa
             return
         }
         let connection = NWConnection(host: NWEndpoint.Host(host), port: endpointPort, using: .udp)
+        let id = ObjectIdentifier(connection)
+        lock.withLock { datagrams[id] = connection }
         var didComplete = false
         func finish(_ packets: [[UInt8]]) {
             guard !didComplete else {
                 return
             }
             didComplete = true
+            _ = self.lock.withLock { self.datagrams.removeValue(forKey: id) }
+            connection.stateUpdateHandler = nil
             completion(packets)
         }
         let timeoutWorkItem = DispatchWorkItem {
@@ -278,6 +295,7 @@ private final class DefaultVirtIOOutboundNetworkFactory: VirtIOOutboundNetworkFa
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
+                guard self.lock.withLock({ !self.closed }) else { connection.cancel(); return }
                 connection.send(content: Data(payload), completion: .contentProcessed { error in
                     guard error == nil else {
                         timeoutWorkItem.cancel()
@@ -291,7 +309,6 @@ private final class DefaultVirtIOOutboundNetworkFactory: VirtIOOutboundNetworkFa
                         finish(packets)
                         connection.cancel()
                     }
-                    self.queue.asyncAfter(deadline: .now() + 2, execute: timeoutWorkItem)
                 })
             case .failed, .cancelled:
                 timeoutWorkItem.cancel()
@@ -302,6 +319,7 @@ private final class DefaultVirtIOOutboundNetworkFactory: VirtIOOutboundNetworkFa
             }
         }
         connection.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 2, execute: timeoutWorkItem)
     }
 
     func sendICMPEcho(
@@ -317,6 +335,7 @@ private final class DefaultVirtIOOutboundNetworkFactory: VirtIOOutboundNetworkFa
         }
         queue.async {
 #if canImport(Darwin)
+            guard self.lock.withLock({ !self.closed }) else { completion(nil); return }
             let socketFD = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
             guard socketFD >= 0 else {
                 completion(nil)
@@ -497,6 +516,9 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     }
 
     private let outboundNetworkFactory: VirtIOOutboundNetworkFactory
+    private let offerDHCP: Bool
+    private let dnsQueue: DispatchQueue?
+    private var disconnected = false
     private var receiveFrames: [[UInt8]] = []
     private var tcpConnections: [TCPFlowKey: TCPConnection] = [:]
     private let httpTransport: HTTPTransport
@@ -528,8 +550,12 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
 
     public init(
         httpFetch: ((String) -> LinkLocalHTTPResponse)? = nil,
-        outboundNetworkFactory: VirtIOOutboundNetworkFactory? = nil
+        outboundNetworkFactory: VirtIOOutboundNetworkFactory? = nil,
+        offerDHCP: Bool = false,
+        asynchronousDNS: Bool = false
     ) {
+        self.offerDHCP = offerDHCP
+        self.dnsQueue = asynchronousDNS ? DispatchQueue(label: "pinecone.ethernet.dns", qos: .utility) : nil
         if let httpFetch {
             self.httpTransport = .synchronous(httpFetch)
         } else {
@@ -538,8 +564,23 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         self.outboundNetworkFactory = outboundNetworkFactory ?? DefaultVirtIOOutboundNetworkFactory()
     }
 
+    /// End a cable session permanently. Reconnection uses a fresh backend.
+    public func disconnect() {
+        stateLock.lock()
+        disconnected = true
+        let transports = tcpConnections.values.compactMap(\.transport)
+        tcpConnections.removeAll()
+        receiveFrames.removeAll()
+        stateLock.unlock()
+        for transport in transports { transport.cancel() }
+        #if canImport(Network)
+        (outboundNetworkFactory as? DefaultVirtIOOutboundNetworkFactory)?.disconnect()
+        #endif
+    }
+
     public func transmit(frame: [UInt8]) {
         stateLock.lock()
+        guard !disconnected else { stateLock.unlock(); return }
         transmittedFrameCount += 1
         var generatedFrameDelta = 0
         if let normalizedFrame = Self.normalizedEthernetFrame(frame) {
@@ -556,7 +597,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     public func receive() -> [UInt8]? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard !receiveFrames.isEmpty else {
+        guard !disconnected, !receiveFrames.isEmpty else {
             return nil
         }
         return receiveFrames.removeFirst()
@@ -677,6 +718,29 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             return tcpResponseFrames(to: frame)
         case 17:
             if Self.isLocalServiceIPv4(destinationIP) || destinationIP == [255, 255, 255, 255] {
+                let udpStart = ipStart + ihl
+                guard frame.count >= udpStart + 8 else { return [] }
+                let port = Self.read16(frame, at: udpStart + 2)
+                if offerDHCP && port == 67 {
+                    return Self.dhcpResponse(to: frame, udpStart: udpStart).map { [$0] } ?? []
+                }
+                if let dnsQueue, port == 53 {
+                    // getaddrinfo can block for seconds. Never hold the device
+                    // or backend lock while resolving a guest name.
+                    dnsQueue.async { [weak self] in
+                        guard let self, !self.stateLock.withLock({ self.disconnected }),
+                              let reply = Self.ipv4Response(to: frame, dnsResolver: {
+                                  self.outboundNetworkFactory.resolveIPv4Address(for: $0)
+                              }) else { return }
+                        self.stateLock.lock()
+                        guard !self.disconnected else { self.stateLock.unlock(); return }
+                        self.receiveFrames.append(reply)
+                        self.generatedFrameCount += 1
+                        self.stateLock.unlock()
+                        self.signalFramesAvailableIfNeeded(1)
+                    }
+                    return []
+                }
                 return Self.ipv4Response(to: frame, dnsResolver: { [outboundNetworkFactory] hostname in
                     outboundNetworkFactory.resolveIPv4Address(for: hostname)
                 }).map { [$0] } ?? []
@@ -838,6 +902,56 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             destinationIP: sourceIP,
             payload: udp
         )
+    }
+
+    // A single machine owns this isolated subnet. Offer the same address on
+    // every boot, including renewals from a previously configured guest.
+    private static func dhcpResponse(to frame: [UInt8], udpStart: Int) -> [UInt8]? {
+        let length = Int(read16(frame, at: udpStart + 4))
+        guard read16(frame, at: udpStart) == 68, length >= 248,
+              udpStart + length <= frame.count else { return nil }
+        let request = Array(frame[(udpStart + 8)..<(udpStart + length)])
+        guard request.prefix(3).elementsEqual([1, 1, 6]),
+              request[236..<240].elementsEqual([99, 130, 83, 99]) else { return nil }
+        var message: UInt8 = 0
+        var requestedAddress: [UInt8]?
+        var cursor = 240
+        while cursor < request.count {
+            let code = request[cursor]
+            cursor += 1
+            if code == 255 { break }
+            if code == 0 { continue }
+            guard cursor < request.count else { return nil }
+            let count = Int(request[cursor])
+            cursor += 1
+            guard cursor + count <= request.count else { return nil }
+            let value = request[cursor..<(cursor + count)]
+            if code == 53 && count == 1 { message = request[cursor] }
+            if code == 54 && !value.elementsEqual(hostIPv4) { return nil }
+            if code == 50 { requestedAddress = Array(value) }
+            cursor += count
+        }
+        guard message == 1 || message == 3 else { return nil }
+        if message == 3, let requestedAddress, requestedAddress != guestIPv4 { return nil }
+        var reply = [UInt8](repeating: 0, count: 240)
+        reply[0] = 2
+        reply[1..<12] = request[1..<12]
+        reply.replaceSubrange(16..<20, with: guestIPv4)
+        reply.replaceSubrange(20..<24, with: hostIPv4)
+        reply[28..<44] = request[28..<44]
+        reply[236..<240] = request[236..<240]
+        reply += [53, 1, message == 1 ? 2 : 5, 54, 4] + hostIPv4
+        reply += [51, 4, 0, 1, 81, 128, 1, 4, 255, 255, 255, 0]
+        reply += [3, 4] + hostIPv4
+        reply += [6, 4] + dnsIPv4 + [255]
+        reply += Array(repeating: 0, count: 300 - reply.count)
+        var udp: [UInt8] = [0, 67, 0, 68]
+        append16(UInt16(8 + reply.count), to: &udp)
+        udp += [0, 0]
+        udp += reply
+        return ipv4EthernetResponse(clientMAC: Array(repeating: 255, count: 6),
+                                    protocolNumber: 17, sourceIP: hostIPv4,
+                                    destinationIP: [255, 255, 255, 255], payload: udp)
     }
 
     private static func dnsResponsePayload(to query: [UInt8], resolver: ((String) -> [UInt8]?)?) -> [UInt8]? {
@@ -1649,7 +1763,8 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         task.resume()
     }
 
-    private func tcpIPv4EthernetResponse(
+    /// Build a TCP segment on the virtual Ethernet link, including both checksums.
+    public func tcpIPv4EthernetResponse(
         clientMAC: [UInt8],
         sourceIP: [UInt8],
         destinationIP: [UInt8],
@@ -1658,7 +1773,8 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         sequence: UInt32,
         acknowledgment: UInt32,
         flags: UInt8,
-        payload: [UInt8]
+        payload: [UInt8],
+        window: UInt16 = .max
     ) -> [UInt8] {
         var tcp: [UInt8] = []
         Self.append16(sourcePort, to: &tcp)
@@ -1666,7 +1782,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         Self.append32(sequence, to: &tcp)
         Self.append32(acknowledgment, to: &tcp)
         tcp += [0x50, flags]
-        Self.append16(0xffff, to: &tcp)
+        Self.append16(window, to: &tcp)
         Self.append16(0, to: &tcp)
         Self.append16(0, to: &tcp)
         tcp += payload
@@ -1992,7 +2108,8 @@ public final class VirtualVirtIODevice: MMIODevice {
         inputMaximumX: UInt32 = 639,
         inputMaximumY: UInt32 = 479,
         displayWidth: Int = 480,
-        displayHeight: Int = 800
+        displayHeight: Int = 800,
+        virglFrameworkDirectory: String? = Bundle.main.privateFrameworksPath
     ) {
         precondition(length >= 0x200, "virtio-mmio device range must include config space")
         precondition(blockSize > 0)
@@ -2007,7 +2124,7 @@ public final class VirtualVirtIODevice: MMIODevice {
         self.memory = memory
         self.blockSize = blockSize
         self.gpu = kind == .gpu ? VirtIOGPUDevice(width: displayWidth, height: displayHeight,
-            virglRenderer: NativeVirGLRenderer.discover()) : nil
+            virglRenderer: NativeVirGLRenderer.discover(in: virglFrameworkDirectory)) : nil
 
         if kind == .block {
             let size = blockStorage?.count ?? max(storageSize, blockSize)
@@ -2023,7 +2140,18 @@ public final class VirtualVirtIODevice: MMIODevice {
 
     public func attachNetworkBackend(_ backend: VirtIONetworkBackend?) {
         withDeviceLock {
+            guard kind == .network else { return }
+            if networkBackend !== backend { pendingReceiveFrames.removeAll() }
             networkBackend = backend
+            let link: UInt8 = backend == nil ? 0 : 1
+            if configSpace[6] != link {
+                configSpace[6] = link
+                configGeneration &+= 1
+                if status & 4 != 0 { // DRIVER_OK
+                    interruptStatus |= Self.configChangeInterrupt
+                    updateInterruptLine()
+                }
+            }
             networkBackend?.onFramesAvailable = { [weak self] in
                 self?.pumpNetworkReceiveQueue()
             }
@@ -2182,6 +2310,15 @@ public final class VirtualVirtIODevice: MMIODevice {
         return gpu?.withFrameBytes(afterGeneration: previousGeneration, body)
     }
 
+    /// Opt in before boot. Without a compatible renderer the CPU path remains available.
+    public func enableMetalScanout(device: MTLDevice) {
+        gpu?.enableMetalScanout(device: device)
+    }
+
+    public func displayMetalFrame(afterGeneration generation: UInt64? = nil) -> VirtualMetalFrame? {
+        gpu?.metalFrame(afterGeneration: generation)
+    }
+
     public func displayFrameLease(
         afterGeneration previousGeneration: UInt64? = nil
     ) -> VirtualFramebufferFrameLease? {
@@ -2334,6 +2471,11 @@ public final class VirtualVirtIODevice: MMIODevice {
             selectedDeviceFeatures = UInt32(value & 0xffff_ffff)
         case 0x020:
             driverFeatures[selectedDriverFeatures] = UInt32(value & 0xffff_ffff)
+            if kind == .network && selectedDriverFeatures == 1 {
+                // Modern VirtIO always uses the 12-byte header, even for
+                // IPv6 multicast and other packets the NAT ignores.
+                networkHeaderLength = value & 1 != 0 ? 12 : Self.virtioNetHeaderLength
+            }
         case 0x024:
             selectedDriverFeatures = UInt32(value & 0xffff_ffff)
         case 0x030:
@@ -2871,6 +3013,9 @@ public final class VirtualVirtIODevice: MMIODevice {
         guard bytes.count >= Self.virtioNetHeaderLength else {
             return []
         }
+        if (driverFeatures[1] ?? 0) & 1 != 0 {
+            return Array(bytes.dropFirst(12))
+        }
         let frame = Array(bytes.dropFirst(Self.virtioNetHeaderLength))
         if frame.count >= 16,
            !Self.isSupportedEtherType(frame, at: 12),
@@ -2920,7 +3065,7 @@ public final class VirtualVirtIODevice: MMIODevice {
             return false
         }
         let etherType = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
-        return etherType == 0x0800 || etherType == 0x0806
+        return etherType == 0x0800 || etherType == 0x0806 || etherType == 0x86dd
     }
 
     private func processBlockQueue(_ queue: UInt32) throws {

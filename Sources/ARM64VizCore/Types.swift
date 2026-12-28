@@ -1,3 +1,5 @@
+import Foundation
+
 public typealias GuestAddress = UInt64
 
 public struct AddressRange: Equatable {
@@ -261,7 +263,7 @@ public struct ARM64BackendPerformanceSnapshot: Codable, Equatable {
     }
 }
 
-public enum VMError: Error, CustomStringConvertible {
+public enum VMError: LocalizedError, CustomStringConvertible {
     case invalidMemoryAccess(address: GuestAddress, width: Int)
     case invalidMMIOAccess(address: GuestAddress, width: Int)
     case overlappingMMIORange(device: String, existing: String)
@@ -272,6 +274,9 @@ public enum VMError: Error, CustomStringConvertible {
     case policyViolation(String)
     case unsupportedGuest(String)
     case deviceError(String)
+
+    // Foundation otherwise presents only the enum's numeric case index.
+    public var errorDescription: String? { description }
 
     public var description: String {
         switch self {

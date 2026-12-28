@@ -105,19 +105,29 @@ def select(args):
         if any(a.startswith("--writeback") for a in workload["args"]):
             raise ValueError("workloads must use disposable cloned disks")
     dictionary = (HERE / "patterns.ace").read_text()
+    slot = args.slot
+    if args.append:
+        slot = 1 + max(int(line.split()[0]) for line in dictionary.splitlines()
+                       if line.partition("#")[0].strip())
+        if slot > 127:
+            raise ValueError("no free ACE token counters")
     proposals = [line.partition("#")[0].split()[1:] for line in
                  args.proposals.read_text().splitlines() if line.partition("#")[0].strip()]
     if not proposals:
         raise ValueError("the ranker proposed no patterns")
     save(output / "setup.json", dict(workloads=workloads, pairs=args.pairs, margin=args.margin,
          host=platform.platform(), compiler=subprocess.check_output(["swift", "--version"], text=True),
-         sourceDictionary=hashlib.sha256(dictionary.encode()).hexdigest(), slot=args.slot))
+         sourceDictionary=hashlib.sha256(dictionary.encode()).hexdigest(), slot=slot, append=args.append))
     best = None
     with tempfile.TemporaryDirectory() as tmp:
         scratch = Path(tmp)
         current = build(scratch / "current", dictionary)
         for index, kinds in enumerate(proposals[:args.limit]):
-            candidate = replace_token(dictionary, args.slot, " ".join(kinds))
+            proposal = " ".join(kinds)
+            if args.append:
+                candidate = dictionary.rstrip("\n") + f"\n{slot} {proposal}\n"
+            else:
+                candidate = replace_token(dictionary, slot, proposal)
             trial = output / f"candidate-{index + 1}"
             trial.mkdir()
             (trial / "patterns.ace").write_text(candidate)
@@ -145,7 +155,7 @@ def select(args):
                             times[mode], tokens = guest_run(binary, workload, cache,
                                                           trial / f"{key}.json")
                             if mode == "candidate":
-                                used |= tokens.get(str(args.slot), 0) > 0
+                                used |= tokens.get(str(slot), 0) > 0
                         ratios.append(times["current"] / times["candidate"])
                     gain = statistics.median(ratios)
                     gains.append(gain)
@@ -163,7 +173,9 @@ def select(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--proposals", type=Path, required=True, help="rank --suggest output")
-    parser.add_argument("--slot", type=int, required=True, help="replace one ordinary dictionary entry")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--append", action="store_true", help="test each proposal at the next free ID")
+    mode.add_argument("--slot", type=int, help="replace one ordinary dictionary entry")
     parser.add_argument("--workloads", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="new directory for evidence and selected.ace")
     parser.add_argument("--pairs", type=int, default=3)

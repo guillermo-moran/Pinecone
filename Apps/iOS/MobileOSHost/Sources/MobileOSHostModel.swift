@@ -1425,6 +1425,7 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             blockStorageSize: max(1024 * 1024, diskByteCount),
             blockStorage: fileBackedStorage,
             virtualCPUCount: virtualCPUCount,
+            scheduling: .applicationDefault,
             parallelCounterTicksPerHostSecond:
                 profile.recommendedCounterTicksPerHostSecond,
             parallelActiveCounterTicksPerHostSecond:
@@ -1725,7 +1726,7 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         } else if shellPromptSeen || interactiveWorkloadReady {
             result = interactiveSteps
         } else {
-            result = bootSteps
+            result = machine.parallelVCPUCluster?.batchPrimary == true ? bootSteps * 4 : bootSteps
         }
         lock.unlock()
         return result
@@ -1813,7 +1814,7 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             } else if hasSeenShellPrompt {
                 responsivenessBudget = Self.interactiveChunkRunSliceSteps
             } else {
-                responsivenessBudget = Self.bootChunkRunSliceSteps
+                responsivenessBudget = Self.bootChunkRunSliceSteps * (machine.parallelVCPUCluster?.batchPrimary == true ? 4 : 1)
             }
             var stepBudget = min(stepsRemaining, responsivenessBudget)
             let latencySensitive = hasLatencySensitiveTouch
@@ -1830,7 +1831,9 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             if shouldUseFrequentNetworkPumps && !interactiveLatencySensitive {
                 stepBudget = min(stepBudget, Self.networkPumpRunSliceSteps)
             }
-            let result = try machine.vm.run(maxSteps: stepBudget)
+            let result = try machine.parallelVCPUCluster?.runPrimary(
+                maxSteps: stepBudget, responsive: interactiveLatencySensitive || hasPendingInput
+            ) ?? machine.vm.run(maxSteps: stepBudget)
             try machine.parallelVCPUCluster?.checkForFailure()
             totalSteps += result.steps
             lastException = result.lastException
@@ -2444,7 +2447,8 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
         machine.parallelVCPUCluster?.configureRunBudget(
             wallClockRunBudgetNanoseconds: wallClockBudget,
             nativeCheckpointBlockInterval: checkpointInterval,
-            secondaryRunStepBudget: secondaryRunStepBudget
+            secondaryRunStepBudget: secondaryRunStepBudget,
+            responsive: profile != .normal
         )
     }
 

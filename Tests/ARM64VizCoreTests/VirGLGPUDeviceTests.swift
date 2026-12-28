@@ -1,3 +1,4 @@
+import Metal
 import ARM64VizDevices
 import XCTest
 @testable import ARM64VizCore
@@ -117,6 +118,7 @@ final class VirGLGPUDeviceTests: XCTestCase {
                     let response = gpu.process(request: command(0x0207, context: 1,
                         body: [UInt32(stream.count * 4), 0] + stream), memory: memory)
                     XCTAssertEqual(value(response), 0x1100)
+                    XCTAssertEqual(renderer.events.filter { $0 == "fence-complete" }.count, fromHost ? frame + 1 : 0)
                     let expected = fromHost ? [201, 202, 203, 204] + Array(pattern.dropFirst(4)) : pattern
                     XCTAssertEqual(try memory.readBytes(at: 0x2000, count: 16), expected)
                 }
@@ -235,12 +237,15 @@ final class VirGLGPUDeviceTests: XCTestCase {
         let gpu = VirtIOGPUDevice(width: 2, height: 2, virglRenderer: renderer)
         let memory = PhysicalMemory(base: 0x1000, size: 0x4000)
         makeReady(gpu, memory)
+        gpu.enableMetalScanout(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()))
         let stream: [UInt32] = [0x00050801, 1, 7, 1, 0, 0,
                                0x00030005, 1, 0, 1,
                                0x00080007, 4, 0x3f800000, 0, 0, 0x3f800000, 0, 0, 0]
         XCTAssertEqual(value(gpu.process(request: command(0x0207, context: 1, body: [UInt32(stream.count * 4), 0] + stream), memory: memory)), 0x1100)
         XCTAssertEqual(value(gpu.process(request: command(0x0103, body: [0, 0, 2, 2, 0, 7]), memory: memory)), 0x1100)
         XCTAssertEqual(value(gpu.process(request: command(0x0104, body: [0, 0, 2, 2, 7, 0]), memory: memory)), 0x1100)
+        let red = try XCTUnwrap(gpu.metalFrame(afterGeneration: nil))
+        XCTAssertNil(gpu.metalFrame(afterGeneration: red.generation))
         let frame = try XCTUnwrap(gpu.snapshot(afterGeneration: nil))
         XCTAssertEqual(Array(frame.pixels.prefix(8)), [0, 0, 255, 255, 0, 0, 255, 255])
 
@@ -284,8 +289,81 @@ final class VirGLGPUDeviceTests: XCTestCase {
         XCTAssertEqual(value(gpu.process(request: command(0x0207, context: 1,
             body: [UInt32(drawing.count * 4), 0] + drawing), memory: memory)), 0x1100)
         XCTAssertEqual(value(gpu.process(request: command(0x0104, body: [0, 0, 2, 2, 7, 0]), memory: memory)), 0x1100)
+        let green = try XCTUnwrap(gpu.metalFrame(afterGeneration: red.generation))
+        XCTAssertFalse(red.texture === green.texture)
+        XCTAssertEqual(red.readPixels(), frame.pixels, "guest writes must not overwrite an outstanding frame")
         let drawn = try XCTUnwrap(gpu.snapshot(afterGeneration: frame.generation))
+        XCTAssertEqual(green.readPixels(), drawn.pixels)
         XCTAssertEqual(drawn.pixels, [0, 255, 0, 255, 0, 255, 0, 255,
                                      0, 255, 0, 255, 0, 255, 0, 255])
+    }
+}
+
+extension VirGLGPUDeviceTests {
+    /// Compare identical VirGL clear + RESOURCE_FLUSH streams. Drain the final
+    /// frame so the asynchronous path cannot win by deferring work past timing.
+    func testScanoutThroughput() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["PINECONE_SCANOUT_BENCH"] == "1",
+              let path = env["PINECONE_VIRGL_TEST_FRAMEWORKS"] else {
+            throw XCTSkip("Set PINECONE_SCANOUT_BENCH and PINECONE_VIRGL_TEST_FRAMEWORKS")
+        }
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let width: UInt32 = 960, height: UInt32 = 540
+        let memory = PhysicalMemory(base: 0x1000, size: 0x4000)
+        let count = 120
+        func measure(_ shared: Bool) throws -> Double {
+            let renderer = try XCTUnwrap(NativeVirGLRenderer.discover(in: path))
+            let gpu = VirtIOGPUDevice(width: Int(width), height: Int(height), virglRenderer: renderer)
+            if shared { gpu.enableMetalScanout(device: device) }
+            func send(_ request: [UInt8]) {
+                XCTAssertEqual(value(gpu.process(request: request, memory: memory)), 0x1100)
+            }
+            send(context())
+            send(command(0x0204, body: [7, 2, 1, 10, width, height, 1, 1, 0, 0, 1, 0]))
+            send(command(0x0202, context: 1, body: [7, 0]))
+            send(command(0x0103, body: [0, 0, width, height, 0, 7]))
+            send(command(0x0207, context: 1, body: [40, 0, 0x00050801, 1, 7, 1, 0, 0, 0x00030005, 1, 0, 1]))
+            let clears = [UInt32(0), 0x3f800000].map {
+                command(0x0207, context: 1, body: [36, 0, 0x00080007, 4, $0, 0, 0, 0x3f800000, 0, 0, 0])
+            }
+            let flush = command(0x0104, body: [0, 0, width, height, 7, 0])
+            func batch(_ n: Int) throws {
+                for i in 0..<n {
+                    send(clears[i % 2])
+                    send(flush)
+                    if shared {
+                        let frame = try XCTUnwrap(gpu.metalFrame(afterGeneration: nil))
+                        if i == n - 1 {
+                            let barrier = try XCTUnwrap(queue.makeCommandBuffer())
+                            frame.prepareForSampling(on: barrier)
+                            barrier.commit()
+                            barrier.waitUntilCompleted()
+                            XCTAssertEqual(barrier.status, .completed)
+                        }
+                    } else {
+                        let snapshot = try XCTUnwrap(gpu.snapshot(afterGeneration: nil))
+                        let bytes = Data(snapshot.pixels)
+                        XCTAssertEqual(bytes[2], i % 2 == 0 ? 0 : 255)
+                    }
+                }
+            }
+            try batch(10)
+            let start = DispatchTime.now().uptimeNanoseconds
+            try batch(count)
+            let ns = DispatchTime.now().uptimeNanoseconds - start
+            let stats = gpu.performanceCounters()
+            XCTAssertEqual(stats["virglReadbacks"], shared ? 0 : Double(count + 10))
+            XCTAssertEqual(stats["virglMetalFrames"], shared ? Double(count + 10) : 0)
+            XCTAssertEqual(gpu.snapshot(afterGeneration: nil)?.pixels[2], 255)
+            return Double(ns) / Double(count) / 1_000_000
+        }
+        for pair in 0..<6 {
+            for shared in pair.isMultiple(of: 2) ? [false, true] : [true, false] {
+                let ms = try autoreleasepool { try measure(shared) }
+                print("Scanout ms/frame", pair, shared ? "shared" : "cpu", ms)
+            }
+        }
     }
 }

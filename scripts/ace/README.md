@@ -1,4 +1,4 @@
-The shipped dictionary uses archived Phosh hot-PC snapshots in
+The original 64 entries draw on archived Phosh hot-PC snapshots in
 `experiments/graphics-responsiveness/2026-10-29-baseline`. Each snapshot records
 a bounded sample count and up to four instruction words starting at a basic
 block entry. A sampled score in `patterns.ace` is the number of matching
@@ -19,6 +19,7 @@ for series in settings-hot unlock-hot loader-settings shadow-settings; do
 done > /tmp/ace-words.txt
 /tmp/ace-rank < /tmp/ace-words.txt
 /tmp/ace-rank --suggest < /tmp/ace-words.txt
+/tmp/ace-rank --plan < /tmp/ace-words.txt
 ```
 
 For new workloads, pass the bounded per-vCPU .plans.profile files to the same ranker. Its
@@ -35,9 +36,52 @@ only predefined register operations and constant folds. Support for a new guest
 operation requires an exact decoder guard, width and effect semantics, and a
 fixture encoding.
 
+## Raspberry Pi OS expansion
+
+IDs 65–84 extend the shared dictionary. IDs 1–64 retain their original
+operations, operand guards and costs. The new fingerprint invalidates older
+plan caches, which rebuild on demand. The generator indexes the first two
+operations of each pattern in ascending ID order. The planner checks the
+remaining operations and guards before comparing suffix costs.
+
+Pastel ran four emulated cores on Raspberry Pi OS arm64 Trixie. A temporary
+capture build kept each sampled block from the hot-PC sampler (one in 4,096
+visits per core, up to 16 words) before the bounded profile buffer wrapped.
+Lite booted to the quick shell and ran Python with math and JSON imports and
+a sum of squares over 180,000 integers. The desktop image booted to the X11
+panel and launched Chromium through Pastel until a window was visible.
+
+For each capture, run `ace-rank --plan` on the same input before and after
+regeneration and sum column three. This mode uses the native planner at
+initial costs, so overlapping matches compete. It accepts one block of up to
+16 instructions per line and honors the same optional decimal weight as the
+ranker. The table reports modeled dispatches saved relative to scalar
+execution. It excludes runtime admission, timing feedback and early exits.
+
+| Capture | Sampled blocks | 64 tokens | 84 tokens |
+| --- | ---: | ---: | ---: |
+| Lite boot | 8,302 | 3,429 | 3,909 |
+| Python | 10,022 | 5,077 | 5,687 |
+| Desktop startup | 161,633 | 66,185 | 71,117 |
+| Chromium launch | 386,959 | 163,363 | 172,397 |
+| Archived Phosh series above | weighted | 2,188,450 | 2,188,450 |
+
+Eight alternating pairs of optimized macOS runs used fresh Lite cards,
+booted to the quick shell and summed squares of 200,000 integers in Python
+without the capture instrumentation. Median accumulated plan construction
+time across the cores fell from 58.3 to 23.5 ms. Median wall time was
+7.00 s before and 7.04 s after. These runs establish no overall speedup.
+
 ## Selecting a dictionary with full-system measurements
 
-`select_dictionary.py` takes the ranked suggestions, a replacement slot, and a list of held-out full-system workloads. It regenerates each candidate in a temporary source tree, runs the native regression harnesses and builds a release CLI. For each workload it runs the current and candidate ACE dictionaries to the same UART marker with independent disk clones. Cold and primed plan caches are measured separately. Each pair alternates which dictionary runs first. The original guest disks and source dictionary remain available throughout.
+`select_dictionary.py --append` evaluates each suggestion independently at
+the next free ID, preserving the existing patterns. The counter array permits
+IDs through 127. Explicit `--slot N` selects replacement mode. The tool
+regenerates each candidate in a temporary source tree, runs the native
+regression harnesses and builds a release CLI. For each workload it runs
+the current and candidate dictionaries to the same UART marker with
+independent disk clones. Cold and primed plan caches are measured separately.
+Each pair alternates which dictionary runs first.
 
 The Alpine workload boots two vCPUs with 1 GiB of RAM. Each run uses a
 disposable clone of the bundled `rootfs.ext4` and stops at the root shell
@@ -45,11 +89,11 @@ prompt. Build the kernel, initramfs and root filesystem before running it.
 After producing `suggestions.txt` with the ranker, run this from the project root.
 
 ```sh
-python3 scripts/ace/select_dictionary.py --proposals suggestions.txt --slot 57 \
+python3 scripts/ace/select_dictionary.py --proposals suggestions.txt --append \
   --workloads scripts/ace/alpine-workload.json --output /tmp/alpine-ace-selection
 ```
 
-The output contains the per-run reports, median paired speed ratios and `selected.ace`. By default a replacement must execute in a measured run, clear a 2% geometric-mean improvement over the current dictionary, and stay within 2% of the current dictionary on every workload and cache condition. This is an engineering decision threshold, not a confidence interval. A failed correctness harness or missed milestone stops selection. Include representative held-out workloads when making a release decision.
+The output contains the per-run reports, median paired speed ratios and `selected.ace`. By default a candidate must execute in a measured run, clear a 2% geometric-mean improvement over the current dictionary, and stay within 2% of the current dictionary on every workload and cache condition. This is an engineering decision threshold, not a confidence interval. A failed correctness harness or missed milestone stops selection. Include representative held-out workloads when making a release decision.
 
 The generator also emits `dictionary-manifest.json` with operand types, alias
 guards, guest instruction counts, NZCV and control-flow effects, and the

@@ -37,16 +37,24 @@ final class ParallelVCPUClock: @unchecked Sendable {
     func setTicksPerHostSecond(_ rate: UInt32) {
         guard rate > 0 else { return }
         lock.lock()
-        let currentTicks = avz_native_counter_clock_read(&clock)
-        ticksPerHostSecond = UInt64(rate)
-        precondition(
-            avz_native_counter_clock_initialize(
-                &clock,
-                currentTicks,
-                rate
-            ) != 0
-        )
+        rebase(rate: rate, paused: clock.numerator == 0)
         lock.unlock()
+    }
+
+    // Called with all vCPUs stopped. A zero timebase numerator holds both
+    // native and Swift readers at the same anchor without changing CNTFRQ.
+    func setPaused(_ paused: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard paused != (clock.numerator == 0) else { return }
+        rebase(rate: clock.frequency, paused: paused)
+    }
+
+    private func rebase(rate: UInt32, paused: Bool) {
+        let ticks = avz_native_counter_clock_read(&clock)
+        ticksPerHostSecond = UInt64(rate)
+        precondition(avz_native_counter_clock_initialize(&clock, ticks, rate) != 0)
+        if paused { clock.numerator = 0 }
     }
 
     func synchronize(_ registers: inout ARM64SystemRegisterBank) {
@@ -98,7 +106,8 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         fileprivate let condition = NSCondition()
         private var lastProfileTimestamp = DispatchTime.now().uptimeNanoseconds
         private var shouldStop = false
-        private var executing = false
+        fileprivate var executing = false
+        fileprivate var paused = false
         private var state: VirtualCPUArchitecturalState
         private var failureDescription: String?
         private var executedSteps: UInt64 = 0
@@ -106,6 +115,9 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         private var fallbackSteps: UInt64 = 0
         fileprivate var hotPCProfile: [[String: String]] = []
         private let failureWakeHandler: @Sendable () -> Void
+        private var load = VCPULoad()
+        fileprivate var responsive = false
+        let scheduling: VCPUScheduling
         fileprivate var runStepBudget = 262_144
         fileprivate var continuousExecutionPacing = false
         fileprivate var cacheSavePending = false
@@ -116,10 +128,12 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
 
         init(
             id: Int,
+            scheduling: VCPUScheduling,
             vm: VirtualMachine,
             failureWakeHandler: @escaping @Sendable () -> Void
         ) {
             self.id = id
+            self.scheduling = scheduling
             self.vm = vm
             self.failureWakeHandler = failureWakeHandler
             self.state = vm.externalVirtualCPUStateSnapshot()
@@ -151,6 +165,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             )
             vm.installExternalVirtualCPUState(architecture)
             state = architecture
+            load = VCPULoad()
             failureDescription = nil
             condition.signal()
             condition.unlock()
@@ -173,6 +188,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             vm.installExternalVirtualCPUState(architecture)
             state = architecture
             failureDescription = nil
+            load = VCPULoad()
             executedSteps = 0
             nativeSteps = 0
             fallbackSteps = 0
@@ -202,6 +218,22 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             if let timestamp { latestHostWakeNanoseconds = timestamp }
             condition.signal()
             condition.unlock()
+        }
+
+        var busyAndRunnable: Bool {
+            condition.withLock {
+                (executing || state.lifecycle == .runnable) &&
+                    load.canBatch(at: DispatchTime.now().uptimeNanoseconds, responsive: responsive)
+            }
+        }
+
+        // Under condition. An IRQ that arrived while paused must not be
+        // lost. Timed sleepers must recompute their rebased host deadline.
+        var needsResume: Bool {
+            if cacheSavePending || state.lifecycle == .runnable { return true }
+            guard state.lifecycle == .waitingForInterrupt else { return false }
+            return state.systemRegisters.nextUnmaskedTimerDeadline != nil ||
+                vm.interruptController.peekPending(targetVCPU: id) != nil
         }
 
         // The last published state can still say WFI while the worker is
@@ -251,6 +283,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         // Pinecone64 holds condition through this decision and the transition
         // to sleep. A timer change or targeted IRQ always rechecks readiness.
         func nextAction() -> ARM64CoreAction {
+            if paused { return .park }
             if cacheSavePending {
                 cacheSavePending = false
                 return .run { [self] in
@@ -263,9 +296,13 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
                 if delay > 0 { return .wait(nanoseconds: delay) }
             }
             executing = true
-            let maxSteps = runStepBudget
+            let batch = scheduling == .adaptive && load.canBatch(
+                at: DispatchTime.now().uptimeNanoseconds,
+                responsive: responsive || continuousExecutionPacing)
+            let maxSteps = batch ? max(runStepBudget, 1_048_576) : runStepBudget
             let wallClockRunBudgetNanoseconds = requestedWallClockRunBudgetNanoseconds
-            let nativeCheckpointBlockInterval = requestedNativeCheckpointBlockInterval
+            let nativeCheckpointBlockInterval = batch && (requestedWallClockRunBudgetNanoseconds ?? 0) >= 10_000_000
+                ? max(requestedNativeCheckpointBlockInterval, 8_192) : requestedNativeCheckpointBlockInterval
             return .run { [self] in
                 do {
                     let runStarted = DispatchTime.now().uptimeNanoseconds
@@ -285,7 +322,11 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
                     }
                     condition.lock()
                     executing = false
+                    if paused { condition.broadcast() }
                     if let profile { hotPCProfile = profile }
+                    if scheduling == .adaptive {
+                        load.record(from: runStarted, to: now, steps: result.steps)
+                    }
                     executedSteps &+= UInt64(max(0, result.steps))
                     nativeSteps = UInt64(max(0, totals?.nativeSteps ?? 0))
                     fallbackSteps = UInt64(max(0, totals?.fallbackSteps ?? 0))
@@ -311,6 +352,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
                 } catch {
                     condition.lock()
                     executing = false
+                    if paused { condition.broadcast() }
                     failureDescription = String(describing: error)
                     state = vm.externalVirtualCPUStateSnapshot()
                     state.lifecycle = .halted
@@ -344,13 +386,43 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         }
     }
 
-    init(
+    public let scheduling: VCPUScheduling
+    private var primaryLoad = VCPULoad()
+
+    /// Called by the primary owner only, between slices.
+    public var batchPrimary: Bool {
+        scheduling == .adaptive && primaryLoad.canBatch(at: DispatchTime.now().uptimeNanoseconds, responsive: false)
+    }
+
+    /// The synchronous Pi host must join workers before touching devices.
+    /// When core zero sleeps, let busy workers finish a slice before the next
+    /// join. Timer deadlines and targeted interrupts still wake the primary.
+    public var hasBusySecondary: Bool {
+        scheduling == .adaptive && workers.contains(where: { $0.busyAndRunnable })
+    }
+
+    public func runPrimary(maxSteps: Int, responsive: Bool) throws -> RunResult {
+        guard scheduling == .adaptive else { return try primary.run(maxSteps: maxSteps) }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let original = primary.nativeCheckpointBlockInterval
+        if primaryLoad.canBatch(at: start, responsive: responsive) {
+            primary.nativeCheckpointBlockInterval = max(original, 8_192)
+        }
+        defer { primary.nativeCheckpointBlockInterval = original }
+        let result = try primary.run(maxSteps: maxSteps)
+        primaryLoad.record(from: start, to: DispatchTime.now().uptimeNanoseconds, steps: result.steps)
+        return result
+    }
+
+    public init(
         primary: VirtualMachine,
+        scheduling: VCPUScheduling = .fixed,
         counterTicksPerHostSecond: UInt32 = 24_000_000,
         activeCounterTicksPerHostSecond: UInt32 = 24_000_000
     ) {
         precondition(primary.virtualCPUCount > 1)
         self.primary = primary
+        self.scheduling = scheduling
         self.activeCounterTicksPerHostSecond =
             activeCounterTicksPerHostSecond
         self.initialActiveCounterTicksPerHostSecond = activeCounterTicksPerHostSecond
@@ -372,13 +444,14 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
             vm.wallClockRunBudgetNanoseconds = primary.wallClockRunBudgetNanoseconds
             vm.nativeCheckpointBlockInterval = primary.nativeCheckpointBlockInterval
             vm.hostPreemptionGenerationProvider = primary.hostPreemptionGenerationProvider
+            vm.systemResetHandler = primary.systemResetHandler
             vm.exceptionStormThreshold = 0
             vm.systemRegisterTraceCapacity = 0
             vm.systemRegisterReadTraceCapacity = 0
             vm.disableInstructionTrace()
             vm.enableMMIOTrace(capacity: 0)
             vm.configureExternalParallelExecution(vcpuID: id, clock: clock)
-            return SecondaryWorker(id: id, vm: vm) { [weak self] in
+            return SecondaryWorker(id: id, scheduling: scheduling, vm: vm) { [weak self] in
                 self?.wakePrimary()
             }
         }
@@ -511,6 +584,11 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
         wakePrimary()
     }
 
+    /// Only call between primary runs with secondary workers paused.
+    public func setCounterPaused(_ paused: Bool) {
+        clock.setPaused(paused)
+    }
+
     public var counterTicksPerHostSecond: UInt32 {
         clock.nativeConfiguration.frequency
     }
@@ -524,6 +602,11 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
     ) {
         for worker in workers {
             worker.condition.withLock {
+                if scheduling == .adaptive {
+                    // The worker installs its requested limits before every run.
+                    worker.requestedWallClockRunBudgetNanoseconds = wallClockRunBudgetNanoseconds
+                    worker.requestedNativeCheckpointBlockInterval = max(1, nativeCheckpointBlockInterval)
+                }
                 worker.vm.timerCyclesPerInstruction = timerCyclesPerInstruction
                 worker.vm.wallClockRunBudgetNanoseconds = wallClockRunBudgetNanoseconds
                 worker.vm.nativeCheckpointBlockInterval = max(1, nativeCheckpointBlockInterval)
@@ -539,7 +622,8 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
     public func configureRunBudget(
         wallClockRunBudgetNanoseconds: UInt64?,
         nativeCheckpointBlockInterval: UInt64,
-        secondaryRunStepBudget: Int = 262_144
+        secondaryRunStepBudget: Int = 262_144,
+        responsive: Bool = false
     ) {
         for worker in workers {
             worker.condition.withLock {
@@ -548,6 +632,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
                 worker.requestedNativeCheckpointBlockInterval = max(
                     1, nativeCheckpointBlockInterval)
                 worker.runStepBudget = max(1, secondaryRunStepBudget)
+                worker.responsive = responsive
                 worker.condition.signal()
             }
         }
@@ -569,6 +654,32 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
                 if worker.continuousExecutionPacing != enabled {
                     worker.continuousExecutionPacing = enabled
                     worker.condition.signal()
+                }
+            }
+        }
+    }
+
+    /// Call from the primary owner between runs. Wait for any in-flight
+    /// secondary slices before the host inspects devices or replaces RAM.
+    public func setSecondariesPaused(_ paused: Bool, preempt: HostPreemptionSignal? = nil) {
+        var inFlight = false
+        for worker in workers {
+            worker.condition.withLock {
+                worker.paused = paused
+                if paused {
+                    inFlight = inFlight || worker.executing
+                } else if scheduling == .fixed || worker.needsResume {
+                    worker.condition.signal()
+                }
+            }
+        }
+        if paused {
+            // Interrupt a long background slice at its next safe checkpoint.
+            // Always join the workers before exposing a device or RAM snapshot.
+            if inFlight && scheduling == .adaptive { preempt?.signal() }
+            for worker in workers {
+                worker.condition.withLock {
+                    while worker.executing { worker.condition.wait() }
                 }
             }
         }
@@ -621,6 +732,7 @@ public final class ParallelVCPUCluster: @unchecked Sendable {
 
     private func resetSecondaries() {
         condition.lock()
+        primaryLoad = VCPULoad()
         activeCounterTicksPerHostSecond = initialActiveCounterTicksPerHostSecond
         clock.reset()
         condition.unlock()

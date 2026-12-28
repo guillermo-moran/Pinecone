@@ -9,7 +9,7 @@ source_dir=$(cd "$1" && pwd)
 build_dir=$2
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 python3 "$script_dir/artifacts.py" source "$source_dir" >/dev/null
-patches="native-interpreter-only native-interpreter-api-stubs native-c-engine native-guard-views native-execution-revocation"
+patches="native-interpreter-only native-interpreter-api-stubs native-c-engine native-guard-views native-execution-revocation adaptive-dispatch"
 project_dir=$(CDPATH= cd -- "$script_dir/../.." && pwd)
 [ -f "$script_dir/c-engine-generation-policy.hpp" ] || { echo "missing native C generation policy header" >&2; exit 2; }
 if [ "$#" -eq 3 ]; then

@@ -6,8 +6,8 @@
 extern "C" {
 #endif
 
-/* Optional, dynamically loaded host renderer. No guest or framework pointer
- * crosses this API. Calls are synchronous and serialized on one GPU thread. */
+/* Optional, dynamically loaded host renderer. Commands are serialized on one EGL
+ * thread. GPU completion is asynchronous except for explicit barriers. */
 typedef struct AVZVirGL AVZVirGL;
 typedef struct {
     uint32_t handle, target, format, bind, width, height, depth, array_size;
@@ -35,6 +35,9 @@ int avz_virgl_backing_detach(AVZVirGL *, uint32_t resource);
 int avz_virgl_backing_copy(AVZVirGL *, uint32_t resource, size_t offset, void *bytes, size_t size, int to_host);
 int avz_virgl_transfer(AVZVirGL *, const AVZVirGLTransfer *transfer, int to_host);
 int avz_virgl_submit(AVZVirGL *, uint32_t context, const uint32_t *words, size_t word_count);
+/* Borrowed host MTLTexture and MTLSharedEvent, never guest pointers. */
+int avz_virgl_scanout(AVZVirGL *, uint32_t resource, uint32_t width, uint32_t height,
+                      void *texture, void *event, uint64_t value);
 int avz_virgl_read_pixels(AVZVirGL *, uint32_t resource, uint32_t width, uint32_t height,
                           void *pixels, size_t size);
 #ifdef __cplusplus

@@ -256,10 +256,10 @@ public final class PhysicalMemory {
         }
     }
 
-    /// Reads a range after a virtio ownership transfer without permanently
-    /// classifying its pages as host-shared. The guest must not mutate the
-    /// range until the device completes the request.
-    func copyOwnedDeviceBytes(
+    /// Reads a DMA range without permanently classifying its pages as
+    /// host-shared. Use only while the device owns the buffer. The guest
+    /// must not mutate it until the device completes the request.
+    public func copyOwnedDeviceBytes(
         from address: GuestAddress,
         count: Int,
         to destination: UnsafeMutableRawPointer
@@ -425,9 +425,10 @@ public final class PhysicalMemory {
         }
     }
 
-    /// Publishes device output before its virtqueue completion without making
+    /// Publishes DMA output before signaling completion without making
     /// later guest accesses pay the permanent shared-page locking cost.
-    func copyOwnedDeviceBytes(
+    /// Use only while the device has exclusive ownership of the buffer.
+    public func copyOwnedDeviceBytes(
         from source: UnsafeRawPointer,
         count: Int,
         to address: GuestAddress

@@ -25,6 +25,7 @@ sources = [
     tooling / 'native-c-engine.patch',
     tooling / 'native-guard-views.patch',
     tooling / 'native-execution-revocation.patch',
+    tooling / 'adaptive-dispatch.patch',
     *sorted(native_sources.rglob('*.h')),
     *sorted(native_sources.rglob('*.inc')),
     *sorted(native_sources.glob('*.c')),

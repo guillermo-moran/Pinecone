@@ -48,7 +48,7 @@ for tool in python3 git cmake ninja xcrun rsync; do
     }
 done
 python3 "$script_dir/artifacts.py" source "$source_dir" >/dev/null
-patches="native-window-host-pages native-interpreter-only native-interpreter-api-stubs native-c-engine native-guard-views native-execution-revocation"
+patches="native-window-host-pages native-interpreter-only native-interpreter-api-stubs native-c-engine native-guard-views native-execution-revocation adaptive-dispatch"
 if [ "$compat" -eq 1 ]; then
     patches="$patches xcode-26-console xcode-26-gpu xcode-26-support xcode-26-simulator xcode-26-audio"
 fi

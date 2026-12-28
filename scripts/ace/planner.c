@@ -1,6 +1,7 @@
 #include "ace/ace_plan.h"
 #include <assert.h>
 #include <stdio.h>
+#include "fixtures.inc"
 
 static const ACEPlan *promote(ACEPlanCache *cache, const uint32_t *words, unsigned count) {
     const ACEPlan *plan = NULL;
@@ -14,6 +15,23 @@ static void overwrite_byte(const char *path, long offset, unsigned byte) {
     FILE *file = fopen(path, "r+b");
     assert(file && !fseek(file, offset, SEEK_SET));
     assert(fputc(byte, file) != EOF && !fclose(file));
+}
+
+static void dictionary_index(void) {
+    /* Every pair must yield exactly the ordered subset from a full scan,
+     * including empty buckets, shared prefixes and guarded patterns. */
+    for (unsigned a = 0; a < ACE_KIND_COUNT; ++a) {
+        for (unsigned b = 0; b < ACE_KIND_COUNT; ++b) {
+            unsigned id = ace_pair_head[a][b];
+            for (unsigned i = 1; i <= ACE_TOKEN_COUNT; ++i) {
+                const ace_pattern *p = &ace_patterns[i];
+                if (p->kinds[0] != a || p->kinds[1] != b) continue;
+                assert(id == i);
+                id = ace_pair_next[id];
+            }
+            assert(!id);
+        }
+    }
 }
 
 static void trace_hints(void) {
@@ -62,6 +80,7 @@ static void trace_hints(void) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    dictionary_index();
     trace_hints();
     ACEPlanCache *cache = ace_plan_cache_create(), *restored = ace_plan_cache_create();
     assert(cache && restored);
@@ -147,6 +166,17 @@ int main(int argc, char **argv) {
     uint32_t unknown[] = {0, 0};
     for (unsigned i = 0; i < 128; ++i) assert(!ace_plan_lookup(cache, unknown, 2));
     assert(!ace_plan_lookup(cache, words, ACE_PLAN_LIMIT + 1));
+
+    /* Exercise the highest ID through planning, serialization and reload. */
+    size_t last = sizeof(ace_fixtures) / sizeof(ace_fixtures[0]) - 1;
+    const uint32_t *tail = ace_fixtures[last].words;
+    unsigned length = ace_fixtures[last].length;
+    plan = promote(cache, tail, length);
+    assert(plan->step_count == 1 && plan->steps[0].token == ACE_TOKEN_COUNT);
+    assert(ace_plan_cache_save(cache, argv[1]) && ace_plan_cache_load(restored, argv[1]));
+    plan = ace_plan_lookup(restored, tail, length);
+    assert(plan && plan->steps[0].token == ACE_TOKEN_COUNT);
+
     ace_plan_cache_free(cache);
     ace_plan_cache_free(restored);
     puts("ACE planner and persistence checks passed");

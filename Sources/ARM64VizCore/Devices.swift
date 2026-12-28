@@ -278,6 +278,11 @@ public final class SimpleInterruptController: InterruptController {
         line < 32 ? 1 : sharedTargetMasks[line, default: 1]
     }
 
+    /// Pending private interrupts for one CPU, excluding shared lines.
+    public func privatePendingLines(targetVCPU: Int) -> [UInt32] {
+        withLock { targetedPending[targetVCPU] ?? [] }
+    }
+
     public func diagnostics() -> InterruptControllerDiagnostics {
         withLock {
             let allPending = Set(pending + targetedPending.values.flatMap { $0 })

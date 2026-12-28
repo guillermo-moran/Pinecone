@@ -156,6 +156,44 @@ final class ARM64MultiVCPUTests: XCTestCase {
         XCTAssertEqual(masks.count, 3)
     }
 
+    func testAdaptiveLoadHysteresisAndLatencyOverride() {
+        var load = VCPULoad()
+        let ms: UInt64 = 1_000_000
+        load.record(from: 0, to: 40 * ms, steps: 2000)
+        XCTAssertFalse(load.canBatch(at: 40 * ms, responsive: false))
+        load.record(from: 49 * ms, to: 50 * ms, steps: 0)
+        XCTAssertEqual(load.utilization, 80)
+        XCTAssertTrue(load.canBatch(at: 50 * ms, responsive: false))
+        XCTAssertFalse(load.canBatch(at: 50 * ms, responsive: true))
+        load.record(from: 70 * ms, to: 100 * ms, steps: 1)
+        XCTAssertTrue(load.sustained)
+        load.record(from: 145 * ms, to: 150 * ms, steps: 1)
+        XCTAssertFalse(load.sustained)
+        load.record(from: 150 * ms, to: 200 * ms, steps: 1)
+        XCTAssertFalse(load.canBatch(at: 310 * ms, responsive: false))
+        load.record(from: 800 * ms, to: 801 * ms, steps: 1)
+        XCTAssertFalse(load.sustained)
+    }
+
+    func testAdaptivePausePreservesTargetedWake() throws {
+        let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 3, scheduling: .adaptive)
+        let cluster = try XCTUnwrap(machine.parallelVCPUCluster)
+        defer { cluster.stop() }
+        let entry = ARM64VizMachineLayout.toyEntryPoint
+        try machine.vm.loadBinary(littleEndianWords([0xd503_207f, 0xd440_0000]), at: entry)
+        machine.vm.reset(entryPoint: entry)
+        for id in 1...2 { XCTAssertTrue(machine.vm.startVirtualCPU(id: id, entryPoint: entry, context: 0)) }
+        XCTAssertTrue(waitUntil(timeout: 1) { machine.vm.waitingVirtualCPUCount == 2 })
+        cluster.setSecondariesPaused(true)
+        let before = cluster.secondaryExecutedSteps
+        machine.vm.interruptController.raise(line: 5, targetVCPU: 2)
+        XCTAssertEqual(cluster.secondaryExecutedSteps, before)
+        cluster.setSecondariesPaused(false)
+        XCTAssertTrue(waitUntil(timeout: 1) { machine.vm.virtualCPUState(id: 2)?.lifecycle == .halted })
+        XCTAssertEqual(machine.vm.virtualCPUState(id: 1)?.lifecycle, .waitingForInterrupt)
+        try cluster.checkForFailure()
+    }
+
     func testSecondaryIRQDoesNotWakePrimaryHostOrUnrelatedSleeper() throws {
         let machine = try MachineFactory.makeResearchMachine(virtualCPUCount: 3)
         let cluster = try XCTUnwrap(machine.parallelVCPUCluster)

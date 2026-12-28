@@ -24,6 +24,12 @@ typedef struct {
     void (*destroy)(void *, void *);
     int (*current)(void *, int, void *);
 } Callbacks;
+// virgl_renderer_resource_info in the pinned virglrenderer embedding ABI.
+typedef struct {
+    uint32_t handle, format, width, height, depth, flags, tex_id, stride;
+    int fourcc, fd;
+} ResourceInfo;
+typedef struct { void *texture, *event; uint64_t value; } Scanout;
 #define API(ret, name, args) ret (*name) args
 typedef struct {
     API(EGLDisplay, eglGetPlatformDisplayEXT, (unsigned, void *, const EGLint *));
@@ -38,6 +44,23 @@ typedef struct {
     API(void *, eglGetProcAddress, (const char *));
     API(const unsigned char *, glGetString, (unsigned));
     API(void, glFinish, (void));
+    API(void, glFlush, (void));
+    API(int, virgl_renderer_resource_get_info, (int, ResourceInfo *));
+    API(void *, eglCreateImageKHR, (EGLDisplay, EGLContext, unsigned, void *, const EGLint *));
+    API(EGLBoolean, eglDestroyImageKHR, (EGLDisplay, void *));
+    API(void *, eglCreateSync, (EGLDisplay, unsigned, const intptr_t *));
+    API(EGLBoolean, eglDestroySync, (EGLDisplay, void *));
+    API(void, glEGLImageTargetTexture2DOES, (unsigned, void *));
+    API(unsigned, glGetError, (void));
+    API(void, glGenTextures, (int, unsigned *));
+    API(void, glBindTexture, (unsigned, unsigned));
+    API(void, glDeleteTextures, (int, const unsigned *));
+    API(void, glGenFramebuffers, (int, unsigned *));
+    API(void, glBindFramebuffer, (unsigned, unsigned));
+    API(void, glDeleteFramebuffers, (int, const unsigned *));
+    API(void, glFramebufferTexture2D, (unsigned, unsigned, unsigned, unsigned, int));
+    API(unsigned, glCheckFramebufferStatus, (unsigned));
+    API(void, glBlitFramebuffer, (int, int, int, int, int, int, int, int, unsigned, unsigned));
     API(int, virgl_renderer_init, (void *, int, Callbacks *));
     API(void, virgl_renderer_cleanup, (void *));
     API(void, virgl_renderer_reset, (void));
@@ -78,7 +101,7 @@ struct AVZVirGL {
     char status[256];
 };
 enum { RESET, CAPSET, CAPS, CONTEXT_CREATE, CONTEXT_DESTROY, RESOURCE_CREATE,
-       RESOURCE_UNREF, CONTEXT_RESOURCE, ATTACH, DETACH, COPY, TRANSFER, SUBMIT, READ_PIXELS, FINISH };
+       RESOURCE_UNREF, CONTEXT_RESOURCE, ATTACH, DETACH, COPY, TRANSFER, SUBMIT, READ_PIXELS, SCANOUT, FINISH };
 struct Job {
     unsigned op;
     uint32_t a, b, c;
@@ -115,6 +138,16 @@ static int load(AVZVirGL *r, const char *directory) {
     LOAD(virgl_renderer_resource_attach_iov, 3); LOAD(virgl_renderer_resource_detach_iov, 3);
     LOAD(virgl_renderer_transfer_write_iov, 3); LOAD(virgl_renderer_transfer_read_iov, 3);
     LOAD(virgl_renderer_submit_cmd, 3);
+    LOAD(glFlush, 0);
+    LOAD(virgl_renderer_resource_get_info, 3);
+    LOAD(glGetError, 0); LOAD(glGenTextures, 0); LOAD(glBindTexture, 0); LOAD(glDeleteTextures, 0);
+    LOAD(glGenFramebuffers, 0); LOAD(glBindFramebuffer, 0); LOAD(glDeleteFramebuffers, 0);
+    LOAD(glFramebufferTexture2D, 0); LOAD(glCheckFramebufferStatus, 0); LOAD(glBlitFramebuffer, 0);
+#define OPTIONAL(name) *(void **)(&r->api.name) = r->api.eglGetProcAddress(#name)
+    OPTIONAL(eglCreateImageKHR); OPTIONAL(eglDestroyImageKHR);
+    OPTIONAL(eglCreateSync); OPTIONAL(eglDestroySync);
+    OPTIONAL(glEGLImageTargetTexture2DOES);
+#undef OPTIONAL
 #undef LOAD
     return 1;
 }
@@ -168,6 +201,58 @@ static void release_backings(AVZVirGL *r) {
     }
     r->backing_bytes = 0;
 }
+// The root EGL context shares textures with VirGL but owns independent GL
+// bindings. Snapshot the guest texture on the same ANGLE queue before the
+// guest can overwrite it. The presenter samples this Metal texture directly.
+static int scanout(AVZVirGL *r, Job *j) {
+    enum { TEX2D = 0x0de1, READ_FB = 0x8ca8, DRAW_FB = 0x8ca9, COLOR0 = 0x8ce0,
+           COMPLETE = 0x8cd5, COLOR_BIT = 0x4000, NEAREST = 0x2600, NONE = 0x3038,
+           METAL_TEXTURE = 0x34a7, SHARED_EVENT = 0x34d8, EVENT_OBJECT = 0x34d9,
+           SIGNAL_LO = 0x34da, SIGNAL_HI = 0x34db };
+    Functions *f = &r->api;
+    Scanout *out = j->data;
+    ResourceInfo info = {0};
+    if (!f->eglCreateImageKHR || !f->eglDestroyImageKHR || !f->eglCreateSync ||
+        !f->eglDestroySync || !f->glEGLImageTargetTexture2DOES ||
+        f->virgl_renderer_resource_get_info(j->a, &info) || !info.tex_id ||
+        info.width != j->b || info.height != j->c) return -ENOTSUP;
+    EGLContext previous = f->eglGetCurrentContext();
+    if (previous) f->glFlush();
+    if (!f->eglMakeCurrent(r->display, NULL, NULL, r->root)) return -EIO;
+    int result = -EIO;
+    unsigned texture = 0, fb[2] = {0};
+    void *image = f->eglCreateImageKHR(r->display, NULL, METAL_TEXTURE, out->texture, NULL);
+    if (!image) goto restore;
+    f->glGenTextures(1, &texture);
+    f->glBindTexture(TEX2D, texture);
+    f->glEGLImageTargetTexture2DOES(TEX2D, image);
+    f->glGenFramebuffers(2, fb);
+    f->glBindFramebuffer(READ_FB, fb[0]);
+    f->glFramebufferTexture2D(READ_FB, COLOR0, TEX2D, info.tex_id, 0);
+    f->glBindFramebuffer(DRAW_FB, fb[1]);
+    f->glFramebufferTexture2D(DRAW_FB, COLOR0, TEX2D, texture, 0);
+    if (f->glCheckFramebufferStatus(READ_FB) != COMPLETE ||
+        f->glCheckFramebufferStatus(DRAW_FB) != COMPLETE || f->glGetError()) goto restore;
+    int w = (int)j->b, h = (int)j->c;
+    int top = info.flags & 1 ? h : 0; // VIRGL_RESOURCE_Y_0_TOP
+    f->glBlitFramebuffer(0, top, w, h - top, 0, 0, w, h, COLOR_BIT, NEAREST);
+    if (f->glGetError()) goto restore;
+    intptr_t attrs[] = {EVENT_OBJECT, (intptr_t)out->event,
+                        SIGNAL_LO, (uint32_t)out->value, SIGNAL_HI, out->value >> 32, NONE};
+    void *sync = f->eglCreateSync(r->display, SHARED_EVENT, attrs);
+    if (sync) {
+        f->glFlush();
+        f->eglDestroySync(r->display, sync);
+        result = 0;
+    }
+restore:
+    f->glDeleteFramebuffers(2, fb);
+    f->glDeleteTextures(1, &texture);
+    if (image) f->eglDestroyImageKHR(r->display, image);
+    if (!f->eglMakeCurrent(r->display, NULL, NULL, previous)) return -EIO;
+    return result;
+}
+
 static int execute(AVZVirGL *r, Job *j) {
     Functions *f = &r->api;
     switch (j->op) {
@@ -232,9 +317,11 @@ static int execute(AVZVirGL *r, Job *j) {
     }
     case SUBMIT: {
         int error = f->virgl_renderer_submit_cmd(j->data, (int)j->a, (int)j->size);
-        // Complete actual GPU writes before acknowledging the virtqueue fence.
-        f->glFinish(); return error;
+        // The VirtIO dispatcher issues FINISH for fenced requests. Unfenced
+        // work may overlap the next CPU slice on ANGLE's ordered Metal queue.
+        f->glFlush(); return error;
     }
+    case SCANOUT: return scanout(r, j);
     case READ_PIXELS: {
         if (!j->b || !j->c || j->b > 16384 || j->c > 16384 ||
             (uint64_t)j->b * j->c * 4 != j->size) return -EINVAL;
@@ -345,4 +432,11 @@ int avz_virgl_submit(AVZVirGL *r, uint32_t ctx, const uint32_t *words, size_t co
 }
 int avz_virgl_read_pixels(AVZVirGL *r, uint32_t id, uint32_t width, uint32_t height, void *bytes, size_t size) {
     return call(r, (Job){.op = READ_PIXELS, .a = id, .b = width, .c = height, .data = bytes, .size = size});
+}
+
+int avz_virgl_scanout(AVZVirGL *r, uint32_t id, uint32_t width, uint32_t height,
+                      void *texture, void *event, uint64_t value) {
+    if (!texture || !event || !value) return -EINVAL;
+    Scanout out = {texture, event, value};
+    return call(r, (Job){.op = SCANOUT, .a = id, .b = width, .c = height, .data = &out});
 }

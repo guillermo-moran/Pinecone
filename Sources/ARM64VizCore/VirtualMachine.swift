@@ -429,6 +429,9 @@ public final class VirtualMachine {
     public var wallClockRunBudgetNanoseconds: UInt64?
     public var nativeCheckpointBlockInterval: UInt64
     public var hostPreemptionGenerationProvider: (@Sendable () -> UInt64)?
+    /// Set before starting vCPUs. Signal the board here and reset devices
+    /// only after all vCPUs have returned to the host.
+    public var systemResetHandler: (@Sendable () -> Void)?
     public var stopOnEL0Entry: Bool
     public var stopOnEL0Fault: Bool
     public var el0FaultStopSkipCount: Int
@@ -832,8 +835,13 @@ public final class VirtualMachine {
             result = psciAffinityInfo(target: argument1)
         case 0x8400_0006: // PSCI_MIGRATE_INFO_TYPE
             result = 2
+        case 0x8400_0009 where systemResetHandler != nil: // PSCI_SYSTEM_RESET never returns
+            systemResetHandler?()
+            requestStop(.halted)
+            return true
         case 0x8400_000a: // PSCI_FEATURES
-            result = Self.supportedPSCIFunctions.contains(UInt32(truncatingIfNeeded: argument1))
+            let queried = UInt32(truncatingIfNeeded: argument1)
+            result = Self.supportedPSCIFunctions.contains(queried) || (queried == 0x8400_0009 && systemResetHandler != nil)
                 ? Self.psciSuccess
                 : Self.psciNotSupported
         default:

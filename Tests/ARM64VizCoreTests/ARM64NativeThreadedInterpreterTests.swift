@@ -3351,6 +3351,27 @@ final class ARM64NativeThreadedInterpreterTests: XCTestCase {
         XCTAssertEqual(registers[12], 0x1208)
     }
 
+    func testNativeBlockCacheDefersNextPageFetchUntilExecution() throws {
+        let fetch = NativeBlockFetchContext(words: [0x9100_0400, 0xd65f_03c0],
+                                            virtualBase: 0x8ffc, physicalBase: 0x4ffc)
+        let context = Unmanaged.passUnretained(fetch).toOpaque()
+        let cache = try XCTUnwrap(avz_native_block_cache_create())
+        defer { avz_native_block_cache_destroy(cache) }
+        var key = AVZNativeBlockKey(pc: 0x8ffc, sctlr_el1: 1, tcr_el1: 0,
+                                    ttbr0_el1: 0, ttbr1_el1: 0, current_el: 0)
+        var status: UInt32 = 0
+        var unsupported: UInt32 = 0
+        let block = try XCTUnwrap(avz_native_block_cache_get_or_decode(
+            cache, &key, nativeBlockFetch, context, &status, &unsupported))
+        XCTAssertEqual(avz_native_decoded_block_instruction_count(block), 1)
+        // A page absent at actual fallthrough must still raise the fetch fault.
+        fetch.words[0x9000] = nil
+        key.pc = 0x9000
+        XCTAssertNil(avz_native_block_cache_get_or_decode(
+            cache, &key, nativeBlockFetch, context, &status, &unsupported))
+        XCTAssertEqual(status, UInt32(AVZ_NATIVE_BLOCK_DECODE_FETCH_FAULT))
+    }
+
     func testNativeBlockCacheDecodesCachesAndInvalidatesByPhysicalPage() throws {
         let fetch = NativeBlockFetchContext(words: [
             0x9100_0400, // add x0, x0, #1

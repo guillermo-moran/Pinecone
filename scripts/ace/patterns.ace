@@ -69,3 +69,26 @@
 62 CMPI BCOND # immediate comparison, flags and conditional exit
 63 MOV MOVZ MOV # sampled score 16670
 64 CMPR BCOND # register comparison, flags and conditional exit
+# Pastel, Raspberry Pi OS arm64. Append to the existing vocabulary.
+# Boot and Python
+65 ADD ADD AND ADD_LSL
+66 AND ADD_LSL
+67 EOR EOR
+68 LSRI ADDI ADDI
+69 MOVZ SUB MUL ADDI
+70 MOVZ LSRI SUB ADDI
+71 MOVZ SUB SUB
+72 MUL MUL ADDI
+# Desktop startup and Chromium
+73 MOV MOV MOV MOV
+74 MOV MOV MOVZ
+75 MOV MOVZ MOVZ
+76 MOVZ MOVZ MOVZ
+77 ADDI SUBI
+78 SUBI SUBI
+79 SUBI ADDI
+80 ADD ADDI
+81 ADD ADD ADD
+82 EOR ORR
+83 LSRI MOV
+84 MOV MOV MOV ADDI

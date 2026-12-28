@@ -150,6 +150,10 @@ manifest exists, Pinecone loads the bundled full-system images.
 | Desktop startup | Guest init launches Phosh | Host starts Phosh at the Alpine shell prompt |
 | Writable storage | Temporary overlay | Persistent ext4 disk |
 
+Both boot paths support [adaptive multicore scheduling](docs/adaptive-scheduling.md).
+Set `PINECONE_ADAPTIVE_SMP=0` in the Run scheme to compare fixed scheduling.
+Rebuild the native runtime to pick up scheduling changes in its interpreter.
+
 ### Native kernel
 
 Linux runs as compiled code inside the signed app process. It handles guest

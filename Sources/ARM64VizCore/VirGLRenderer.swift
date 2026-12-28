@@ -12,7 +12,7 @@ enum VirGLGPUError: Error {
 }
 
 /// Device commands are serialized by VirtIOGPUDevice; the native implementation
-/// additionally owns one dedicated EGL thread and completes GPU work before reply.
+/// additionally owns one dedicated EGL thread and waits for GPU completion at explicit fences.
 protocol VirGLRenderer: AnyObject {
     var name: String { get }
     var capsets: [VirGLCapset] { get }
@@ -124,6 +124,12 @@ final class NativeVirGLRenderer: VirGLRenderer {
     func submit(context: UInt32, words: [UInt32]) throws {
         try words.withUnsafeBufferPointer { try check(avz_virgl_submit(handle, context, $0.baseAddress, $0.count)) }
     }
+    func scanout(id: UInt32, into surface: MetalScanoutSurface) -> Bool {
+        avz_virgl_scanout(handle, id, UInt32(surface.texture.width), UInt32(surface.texture.height),
+            Unmanaged.passUnretained(surface.texture as AnyObject).toOpaque(),
+            Unmanaged.passUnretained(surface.event as AnyObject).toOpaque(), surface.value) == 0
+    }
+
     func readPixels(resource: UInt32, width: Int, height: Int) throws -> [UInt8] {
         guard width > 0, height > 0, width <= 16384, height <= 16384,
               width <= (256 * 1024 * 1024) / height / 4 else { throw VirGLGPUError.invalidParameter }
@@ -251,7 +257,7 @@ final class VirGLGPUState {
         // Mesa batches transfers inside SUBMIT3D as well as issuing separate
         // VirtIO transfer requests. Native iovecs point at our snapshots, not
         // guest RAM, so refresh each referenced backing before decoding the
-        // stream and publish any readbacks after its synchronous completion.
+        // stream. Only guest-visible readbacks require a barrier here.
         var snapshots: Set<UInt32> = [], readbacks: Set<UInt32> = []
         var cursor = 0
         while cursor < words.count {
@@ -287,9 +293,10 @@ final class VirGLGPUState {
         }
         for resource in snapshots.sorted() { try copyBacking(resource: resource, memory: memory, toHost: true) }
         try renderer.submit(context: context, words: words)
+        if !readbacks.isEmpty { try renderer.finish() }
         for resource in readbacks.sorted() { try copyBacking(resource: resource, memory: memory, toHost: false) }
         submitCount &+= 1
-        if submitCount == 1 { fputs("Pinecone VirGL: first guest GPU submission completed (context \(context), \(words.count) words)\n", stderr) }
+        if submitCount == 1 { fputs("Pinecone VirGL: first guest GPU submission queued (context \(context), \(words.count) words)\n", stderr) }
     }
     func readPixels(resource: UInt32) throws -> [UInt8] {
         guard let descriptor = resources[resource] else { throw VirGLGPUError.invalidResource }

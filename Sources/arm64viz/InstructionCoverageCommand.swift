@@ -117,6 +117,7 @@ enum InstructionCoverageCommand {
     }
 
     private static func extractAPKs(_ archives: [URL], into root: URL) throws {
+        #if os(macOS) || os(Linux)
         for (index, archive) in archives.enumerated() {
             if index == 0 || (index + 1).isMultiple(of: 25) || index + 1 == archives.count {
                 fputs("[arm64viz] staging APK \(index + 1)/\(archives.count)\r", stderr)
@@ -141,6 +142,9 @@ enum InstructionCoverageCommand {
         if !archives.isEmpty {
             fputs("\n", stderr)
         }
+        #else
+        throw VMError.deviceError("APK extraction requires a host with subprocess support. Supply an extracted directory.")
+        #endif
     }
 
     private static func printHumanReport(
@@ -199,6 +203,7 @@ enum InstructionCoverageCommand {
     }
 
     private static func disassemble(_ opcodes: [String]) -> [String: String] {
+        #if os(macOS) || os(Linux)
         let candidates = [
             ProcessInfo.processInfo.environment["LLVM_MC"],
             "/opt/homebrew/opt/llvm/bin/llvm-mc",
@@ -211,8 +216,13 @@ enum InstructionCoverageCommand {
         }
 
         return disassemble(opcodes, executable: executable)
+        #else
+        // The report can still show raw opcodes without invoking llvm-mc.
+        return [:]
+        #endif
     }
 
+    #if os(macOS) || os(Linux)
     private static func disassemble(
         _ opcodes: [String],
         executable: String
@@ -261,4 +271,5 @@ enum InstructionCoverageCommand {
             return [:]
         }
     }
+    #endif
 }

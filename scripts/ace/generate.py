@@ -70,6 +70,8 @@ def read_patterns():
         if not fields:
             continue
         token = int(fields.pop(0))
+        if token > 127:
+            raise ValueError('ACE token exceeds the native counter capacity (127)')
         const = fields[0] == 'CONST'
         if const:
             fields.pop(0)
@@ -185,6 +187,20 @@ def emit():
                             writesNZCV='ACE_EFFECT_NZCV' in effects,
                             nextPC='conditional' if 'ACE_EFFECT_BRANCH' in effects else 'fallthrough'))
         lines.append(f'    {{{len(kinds)}, {cost}, {int(const)}, {{{ops}}}, {effects}}}, /* {token} */')
+    # All tokens start with a pair. Traverse each bucket in ascending ID order
+    # so equal-cost plans retain the same tie break as a full dictionary scan.
+    heads = {}
+    links = [0] * (len(patterns) + 1)
+    for token, _, kinds in reversed(patterns):
+        pair = kinds[:2]
+        links[token] = heads.get(pair, 0)
+        heads[pair] = token
+    lines.extend(['};', '', 'static const uint8_t ace_pair_head[ACE_KIND_COUNT][ACE_KIND_COUNT] = {'])
+    for (a, b), first in sorted(heads.items()):
+        lines.append(f'    [ACE_{a}][ACE_{b}] = {first},')
+    lines.extend(['};', '', 'static const uint8_t ace_pair_next[ACE_TOKEN_COUNT + 1] = {'])
+    for i in range(0, len(links), 16):
+        lines.append('    ' + ', '.join(map(str, links[i:i + 16])) + ',')
     lines.extend(['};', '', 'static inline int ace_operand_guards(uint16_t token, const ace_ir *ops) {',
                   '    switch (token) {'])
     for entry in entries:

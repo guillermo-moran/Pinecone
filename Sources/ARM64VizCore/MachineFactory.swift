@@ -98,6 +98,7 @@ public enum MachineFactory {
         secondaryBlockStorage: VirtIOBlockStorage? = nil,
         backend: VirtualMachineBackend = SoftwareARM64Backend(),
         virtualCPUCount: Int = 1,
+        scheduling: VCPUScheduling = .fixed,
         parallelCounterTicksPerHostSecond: UInt32 = 24_000_000,
         parallelActiveCounterTicksPerHostSecond: UInt32 = 24_000_000,
         virtioTransport: ResearchMachineVirtIOTransport = .mmio,
@@ -422,6 +423,7 @@ public enum MachineFactory {
         let parallelVCPUCluster = virtualCPUCount > 1
             ? ParallelVCPUCluster(
                 primary: vm,
+                scheduling: scheduling,
                 counterTicksPerHostSecond: parallelCounterTicksPerHostSecond,
                 activeCounterTicksPerHostSecond:
                     parallelActiveCounterTicksPerHostSecond
