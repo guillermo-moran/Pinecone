@@ -4141,6 +4141,58 @@ final class ARM64VizCoreTests: XCTestCase {
         XCTAssertTrue(frames.allSatisfy { tcpPayload($0).count <= 1460 })
     }
 
+    func testLinkLocalNetworkBackendStreamsChunksAcrossPartialACKsAndClosedWindows() throws {
+        let factory = FakeOutboundNetworkFactory()
+        let transport = FakeOutboundTCPConnection()
+        factory.tcpConnection = transport
+        let backend = LinkLocalVirtIONetworkBackend(outboundNetworkFactory: factory)
+        func send(_ ack: UInt32, window: UInt16, flags: UInt8 = 0x10) {
+            backend.transmit(frame: makeIPv4TCPFrame(
+                sourcePort: 40001, destinationIP: [192, 0, 2, 1], destinationPort: 443,
+                sequence: flags == 2 ? 99 : 100, acknowledgment: ack, flags: flags,
+                payload: [], window: window))
+        }
+        send(0, window: 7, flags: 2)
+        let start = readBE32(try XCTUnwrap(backend.receive()), at: 38) &+ 1
+        let expected = (0..<200_003).map { UInt8(truncatingIfNeeded: $0) }
+        transport.fireReceive(Array(expected.prefix(32)))
+        let first = try XCTUnwrap(waitForReceiveFrame(from: backend))
+        XCTAssertEqual(tcpPayload(first), Array(expected.prefix(7)))
+        send(start &+ 3, window: 7)
+        let second = try XCTUnwrap(backend.receive())
+        XCTAssertEqual(readBE32(second, at: 38), start &+ 7)
+        XCTAssertEqual(tcpPayload(second), Array(expected[7..<10]))
+        for offset: UInt32 in [3, 1, 11] { // duplicate, stale, beyond data sent
+            send(start &+ offset, window: 7)
+            XCTAssertNil(backend.receive())
+        }
+        send(start &+ 10, window: 0)
+        for i in stride(from: 32, to: expected.count, by: 271) {
+            transport.fireReceive(Array(expected[i..<min(i + 271, expected.count)]))
+        }
+        transport.fireClose()
+        XCTAssertNil(backend.receive())
+
+        var received = tcpPayload(first) + tcpPayload(second)
+        send(start &+ 10, window: 4096)
+        for _ in 0...expected.count / 271 + 200 {
+            let frame = try XCTUnwrap(waitForReceiveFrame(from: backend))
+            XCTAssertEqual(readBE32(frame, at: 38), start &+ UInt32(received.count))
+            let bytes = tcpPayload(frame)
+            XCTAssertLessThanOrEqual(bytes.count, 1460)
+            received += bytes
+            if tcpFlags(frame) & 1 != 0 {
+                XCTAssertTrue(bytes.isEmpty)
+                XCTAssertTrue(received == expected)
+                send(start &+ UInt32(received.count) &+ 1, window: 4096)
+                XCTAssertNil(backend.receive())
+                return
+            }
+            send(start &+ UInt32(received.count), window: 4096)
+        }
+        XCTFail("Expected FIN after delivering all queued chunks")
+    }
+
     func testLinkLocalNetworkBackendBridgesOutboundUDPDatagrams() throws {
         let factory = FakeOutboundNetworkFactory()
         factory.udpResponsePackets = [[0xde, 0xad, 0xbe, 0xef]]

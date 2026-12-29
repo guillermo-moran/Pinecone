@@ -519,7 +519,12 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     private let offerDHCP: Bool
     private let dnsQueue: DispatchQueue?
     private var disconnected = false
+    // Producers hold stateLock before frameLock. The vCPU can poll and
+    // drain completed packets without waiting for TCP processing or DNS.
+    private let frameLock = NSLock()
     private var receiveFrames: [[UInt8]] = []
+    private var frameHead = 0
+    private var generatedFrames = 0
     private var tcpConnections: [TCPFlowKey: TCPConnection] = [:]
     private let httpTransport: HTTPTransport
     private let callbackQueue = DispatchQueue(label: "me.gmoran.pinecone.linklocal-network-callbacks", qos: .utility)
@@ -527,13 +532,11 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     public var onFramesAvailable: (() -> Void)?
 
     public private(set) var transmittedFrameCount = 0
-    public private(set) var generatedFrameCount = 0
+    public var generatedFrameCount: Int { frameLock.withLock { generatedFrames } }
     public private(set) var recentFrameSummaries: [String] = []
 
     public var pendingReceiveFrameCount: Int {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return receiveFrames.count
+        frameLock.withLock { receiveFrames.count - frameHead }
     }
 
     public var activeTCPConnectionCount: Int {
@@ -545,7 +548,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     public var hasPendingAsynchronousTraffic: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return !receiveFrames.isEmpty || !tcpConnections.isEmpty
+        return !tcpConnections.isEmpty || pendingReceiveFrameCount > 0
     }
 
     public init(
@@ -570,7 +573,10 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         disconnected = true
         let transports = tcpConnections.values.compactMap(\.transport)
         tcpConnections.removeAll()
-        receiveFrames.removeAll()
+        frameLock.withLock {
+            receiveFrames.removeAll()
+            frameHead = 0
+        }
         stateLock.unlock()
         for transport in transports { transport.cancel() }
         #if canImport(Network)
@@ -586,25 +592,48 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         if let normalizedFrame = Self.normalizedEthernetFrame(frame) {
             let responses = responseFrames(to: normalizedFrame)
             generatedFrameDelta = responses.count
-            receiveFrames.append(contentsOf: responses)
-            generatedFrameCount += responses.count
+            enqueueFrames(responses)
         }
         recordFrameSummary(frame, generatedResponse: generatedFrameDelta > 0)
         stateLock.unlock()
         signalFramesAvailableIfNeeded(generatedFrameDelta)
     }
 
-    public func receive() -> [UInt8]? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard !disconnected, !receiveFrames.isEmpty else {
-            return nil
+    // Called with stateLock held. Publish a whole burst before notifying
+    // the guest. No callbacks or packet construction run under frameLock.
+    private func enqueueFrames(_ frames: [[UInt8]]) {
+        guard !frames.isEmpty else { return }
+        frameLock.withLock {
+            receiveFrames.append(contentsOf: frames)
+            generatedFrames += frames.count
         }
-        return receiveFrames.removeFirst()
     }
 
+    public func receive() -> [UInt8]? {
+        frameLock.withLock {
+            guard frameHead < receiveFrames.count else { return nil }
+            let frame = receiveFrames[frameHead]
+            receiveFrames[frameHead] = []
+            frameHead += 1
+            if frameHead == receiveFrames.count || (frameHead >= 64 && frameHead >= receiveFrames.count / 2) {
+                receiveFrames.removeFirst(frameHead)
+                frameHead = 0
+            }
+            return frame
+        }
+    }
+
+    private static let hexDigits = Array("0123456789abcdef".utf8)
+
     private func recordFrameSummary(_ frame: [UInt8], generatedResponse: Bool) {
-        let prefix = frame.prefix(32).map { String(format: "%02x", $0) }.joined()
+        // Every guest ACK comes through here while stateLock is held.
+        var hex: [UInt8] = []
+        hex.reserveCapacity(64)
+        for byte in frame.prefix(32) {
+            hex.append(Self.hexDigits[Int(byte >> 4)])
+            hex.append(Self.hexDigits[Int(byte & 15)])
+        }
+        let prefix = String(decoding: hex, as: UTF8.self)
         let etherType = Self.etherTypeSummary(frame, at: 12)
         let shiftedEtherType = Self.etherTypeSummary(frame, at: 14)
         recentFrameSummaries.append("len=\(frame.count) ether=\(etherType) shifted=\(shiftedEtherType) generated=\(generatedResponse) prefix=\(prefix)")
@@ -734,8 +763,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
                               }) else { return }
                         self.stateLock.lock()
                         guard !self.disconnected else { self.stateLock.unlock(); return }
-                        self.receiveFrames.append(reply)
-                        self.generatedFrameCount += 1
+                        self.enqueueFrames([reply])
                         self.stateLock.unlock()
                         self.signalFramesAvailableIfNeeded(1)
                     }
@@ -1140,14 +1168,10 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
                 serverIP: destinationIP,
                 clientPort: sourcePort,
                 serverPort: destinationPort,
-                serverInitialSequence: serverSequence,
                 serverNextSequence: serverSequence &+ 1,
                 clientNextSequence: sequence &+ 1,
                 advertisedWindow: advertisedWindow,
                 requestBytes: [],
-                responseBytes: isLocalHTTPProxy ? nil : [],
-                responseSentByteCount: 0,
-                responseAckedByteCount: 0,
                 finSent: false,
                 fetchInFlight: false,
                 hostClosed: false,
@@ -1212,12 +1236,12 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             if !acceptedPayload.isEmpty {
                 if isLocalHTTPProxy {
                     connection.requestBytes.append(contentsOf: acceptedPayload)
-                    if connection.responseBytes == nil,
+                    if !connection.hostClosed,
                        !connection.fetchInFlight,
                        Self.httpRequestIsComplete(connection.requestBytes) {
                         switch prepareHTTPResponse(for: connection.requestBytes, flowKey: key) {
                         case let .ready(bytes):
-                            connection.responseBytes = bytes
+                            connection.response.append(bytes)
                             connection.hostClosed = true
                         case let .pending(fetch):
                             connection.fetchInFlight = true
@@ -1263,28 +1287,14 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     }
 
     private func appendPendingTCPResponseFrames(connection: inout TCPConnection) -> [[UInt8]] {
-        guard let responseBytes = connection.responseBytes else {
-            return []
-        }
-        let responseStartSequence = connection.serverInitialSequence &+ 1
+        let response = connection.response
+        guard !connection.finSent, response.count > 0 || connection.hostClosed else { return [] }
         var frames: [[UInt8]] = []
-        var inFlight = connection.responseSentByteCount - connection.responseAckedByteCount
-        var availableWindow = max(0, connection.advertisedWindow - inFlight)
-        let segmentSize = min(Self.maxTCPPayloadPerFrame, max(0, availableWindow))
-        let maxBurstBytes = min(max(Self.maxTCPPayloadPerFrame * 8, availableWindow), Self.maxTCPBurstBytes)
-        let maxSegmentsPerBurst = max(1, (maxBurstBytes + max(1, segmentSize) - 1) / max(1, segmentSize))
-        var emittedSegments = 0
-
-        while connection.responseSentByteCount < responseBytes.count,
-              availableWindow > 0,
-              emittedSegments < maxSegmentsPerBurst {
-            let remaining = responseBytes.count - connection.responseSentByteCount
-            let count = min(segmentSize, remaining, availableWindow)
-            guard count > 0 else {
-                break
-            }
-            let offset = connection.responseSentByteCount
-            let segment = Array(responseBytes[offset..<(offset + count)])
+        var availableWindow = min(Self.maxTCPBurstBytes, connection.advertisedWindow - connection.bytesInFlight)
+        guard availableWindow > 0 else { return [] }
+        while response.count > 0, availableWindow > 0 {
+            let count = min(Self.maxTCPPayloadPerFrame, response.count, availableWindow)
+            let segment = response.take(count)
             frames.append(
                 tcpIPv4EthernetResponse(
                     clientMAC: connection.clientMAC,
@@ -1292,24 +1302,18 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
                     destinationIP: connection.clientIP,
                     sourcePort: connection.serverPort,
                     destinationPort: connection.clientPort,
-                    sequence: responseStartSequence &+ UInt32(offset),
+                    sequence: connection.serverNextSequence,
                     acknowledgment: connection.clientNextSequence,
                     flags: 0x18,
                     payload: segment
                 )
             )
-            connection.responseSentByteCount += count
-            connection.serverNextSequence = responseStartSequence &+ UInt32(connection.responseSentByteCount)
-            inFlight += count
+            connection.serverNextSequence &+= UInt32(count)
+            connection.bytesInFlight += count
             availableWindow -= count
-            emittedSegments += 1
         }
 
-        if connection.hostClosed,
-           connection.responseSentByteCount == responseBytes.count,
-           !connection.finSent,
-           availableWindow > 0,
-           emittedSegments < maxSegmentsPerBurst {
+        if connection.hostClosed, response.count == 0, availableWindow > 0 {
             frames.append(
                 tcpIPv4EthernetResponse(
                     clientMAC: connection.clientMAC,
@@ -1317,29 +1321,26 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
                     destinationIP: connection.clientIP,
                     sourcePort: connection.serverPort,
                     destinationPort: connection.clientPort,
-                    sequence: responseStartSequence &+ UInt32(responseBytes.count),
+                    sequence: connection.serverNextSequence,
                     acknowledgment: connection.clientNextSequence,
                     flags: 0x11,
                     payload: []
                 )
             )
             connection.finSent = true
-            connection.serverNextSequence = responseStartSequence &+ UInt32(responseBytes.count) &+ 1
+            connection.serverNextSequence &+= 1
         }
 
         return frames
     }
 
     private func updateResponseAcknowledgment(_ acknowledgment: UInt32, connection: inout TCPConnection) {
-        guard let responseBytes = connection.responseBytes else {
-            return
+        // The outstanding window is at most 65535 bytes. Modular subtraction
+        // handles sequence wrap and rejects stale ACKs and ACKs past sent data.
+        let outstanding = Int(connection.serverNextSequence &- acknowledgment)
+        if outstanding <= connection.bytesInFlight {
+            connection.bytesInFlight = outstanding
         }
-        let responseStartSequence = connection.serverInitialSequence &+ 1
-        guard acknowledgment >= responseStartSequence else {
-            return
-        }
-        let acknowledged = min(Int(acknowledgment - responseStartSequence), responseBytes.count)
-        connection.responseAckedByteCount = max(connection.responseAckedByteCount, acknowledged)
     }
 
     private func makeAndStartTCPTransport(
@@ -1397,18 +1398,14 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             return
         }
         stateLock.lock()
-        guard var connection = tcpConnections[flowKey] else {
+        guard var connection = tcpConnections[flowKey], !connection.hostClosed else {
             stateLock.unlock()
             return
         }
-        if connection.responseBytes == nil {
-            connection.responseBytes = []
-        }
-        connection.responseBytes?.append(contentsOf: bytes)
+        connection.response.append(bytes)
         let frames = appendPendingTCPResponseFrames(connection: &connection)
         tcpConnections[flowKey] = connection
-        receiveFrames.append(contentsOf: frames)
-        generatedFrameCount += frames.count
+        enqueueFrames(frames)
         stateLock.unlock()
         signalFramesAvailableIfNeeded(frames.count)
     }
@@ -1422,8 +1419,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         connection.hostClosed = true
         let frames = appendPendingTCPResponseFrames(connection: &connection)
         tcpConnections[flowKey] = connection
-        receiveFrames.append(contentsOf: frames)
-        generatedFrameCount += frames.count
+        enqueueFrames(frames)
         stateLock.unlock()
         signalFramesAvailableIfNeeded(frames.count)
     }
@@ -1451,8 +1447,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             payload: []
         )
         tcpConnections.removeValue(forKey: flowKey)
-        receiveFrames.append(rst)
-        generatedFrameCount += 1
+        enqueueFrames([rst])
         recentFrameSummaries.append("tcp-rst \(connection.serverIP.map(String.init).joined(separator: ".")):\(connection.serverPort) reason=\(reason)")
         if recentFrameSummaries.count > 12 {
             recentFrameSummaries.removeFirst(recentFrameSummaries.count - 12)
@@ -1522,8 +1517,8 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             )
         }
         stateLock.lock()
-        receiveFrames.append(contentsOf: frames)
-        generatedFrameCount += frames.count
+        guard !disconnected else { stateLock.unlock(); return }
+        enqueueFrames(frames)
         stateLock.unlock()
         signalFramesAvailableIfNeeded(frames.count)
     }
@@ -1601,8 +1596,8 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             payload: normalizedPayload
         )
         stateLock.lock()
-        receiveFrames.append(frame)
-        generatedFrameCount += 1
+        guard !disconnected else { stateLock.unlock(); return }
+        enqueueFrames([frame])
         stateLock.unlock()
         signalFramesAvailableIfNeeded(1)
     }
@@ -1712,14 +1707,11 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             return
         }
         connection.fetchInFlight = false
-        if connection.responseBytes == nil {
-            connection.responseBytes = encodedResponse
-        }
+        if !connection.hostClosed { connection.response.append(encodedResponse) }
         connection.hostClosed = true
         let frames = appendPendingTCPResponseFrames(connection: &connection)
         tcpConnections[fetch.flowKey] = connection
-        receiveFrames.append(contentsOf: frames)
-        generatedFrameCount += frames.count
+        enqueueFrames(frames)
         stateLock.unlock()
         signalFramesAvailableIfNeeded(frames.count)
     }
@@ -1872,20 +1864,54 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         let destinationPort: UInt16
     }
 
+    // Owned by one flow under stateLock. Copying the dictionary value must
+    // never copy the accumulated response on the next transport callback.
+    private final class TCPResponse {
+        private var chunks: [ArraySlice<UInt8>] = []
+        private var head = 0
+        private(set) var count = 0
+
+        func append(_ bytes: [UInt8]) {
+            guard !bytes.isEmpty else { return }
+            chunks.append(bytes[...])
+            count += bytes.count
+        }
+
+        // Queued Ethernet frames own their payload. Only unsent bytes need
+        // to stay here, even if the guest has not yet acknowledged a frame.
+        func take(_ length: Int) -> [UInt8] {
+            var payload: [UInt8] = []
+            payload.reserveCapacity(length)
+            while payload.count < length {
+                let n = min(length - payload.count, chunks[head].count)
+                payload.append(contentsOf: chunks[head].prefix(n))
+                chunks[head].removeFirst(n)
+                if chunks[head].isEmpty {
+                    chunks[head] = []
+                    head += 1
+                }
+            }
+            count -= length
+            if head == chunks.count || (head >= 64 && head >= chunks.count / 2) {
+                chunks.removeFirst(head)
+                head = 0
+            }
+            return payload
+        }
+    }
+
     private struct TCPConnection {
         let clientMAC: [UInt8]
         let clientIP: [UInt8]
         let serverIP: [UInt8]
         let clientPort: UInt16
         let serverPort: UInt16
-        let serverInitialSequence: UInt32
         var serverNextSequence: UInt32
         var clientNextSequence: UInt32
         var advertisedWindow: Int
         var requestBytes: [UInt8]
-        var responseBytes: [UInt8]?
-        var responseSentByteCount: Int
-        var responseAckedByteCount: Int
+        let response = TCPResponse()
+        var bytesInFlight = 0
         var finSent: Bool
         var fetchInFlight: Bool
         var hostClosed: Bool
