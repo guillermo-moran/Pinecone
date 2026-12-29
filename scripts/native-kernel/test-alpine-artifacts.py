@@ -100,9 +100,15 @@ class AlpineArtifactsTests(unittest.TestCase):
             verify_ios_stage(args)
         peer.write_text(json.dumps(dict(kernelSHA256="shared")))
         verify_ios_stage(args)
-        (stage / "cpu-build.json").write_text(json.dumps(dict(cpu, sourceSHA256={})))
-        with self.assertRaisesRegex(ValueError, "Stale interpreter"):
-            verify_ios_stage(args)
+        sources = dict(cpu["sourceSHA256"])
+        changed = next(iter(sources))
+        sources[changed] = "previous"
+        (stage / "cpu-build.json").write_text(json.dumps(dict(cpu, sourceSHA256=sources)))
+        result = subprocess.run([sys.executable, STAGER, "verify-ios-stage", self.root, "device"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr.startswith("error: Stale interpreter"), result.stderr)
+        self.assertIn(Path(changed).name, result.stderr)
         (stage / "cpu-build.json").write_text(json.dumps(cpu))
         binary.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "does not match"):

@@ -374,6 +374,14 @@ if [[ "${PROFILE}" == "phosh" ]]; then
   install -m 0644 "${ROOT_DIR}/scripts/rootfs/pinecone-firefox.desktop" \
     "${DESTINATION}/usr/share/applications/firefox.desktop"
   test -x "${DESTINATION}/usr/bin/firefox"
+  # GTK can select a fixed-size PNG for "firefox". Give the SVG its own
+  # theme name so both the dock and the app grid use the installed SVG loader.
+  icons="${DESTINATION}/usr/share/icons/hicolor/scalable/apps"
+  test -s "${icons}/firefox.svg" || {
+    echo "Firefox is missing its launcher icon (firefox.svg)" >&2
+    exit 1
+  }
+  ln -sf firefox.svg "${icons}/pinecone-firefox.svg"
   test -x "${DESTINATION}/usr/libexec/dbus-daemon-launch-helper"
   test -s "${DESTINATION}/etc/ssl/certs/ca-certificates.crt"
 fi

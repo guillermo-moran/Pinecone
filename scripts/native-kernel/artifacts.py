@@ -56,8 +56,18 @@ def verify_ios_stage(args):
     cpu = json.loads((stage / 'cpu-build.json').read_text())
     if receipt.get('platform') != platform or receipt.get('upstreamRevision') != LOCK['revision']:
         raise ValueError(f'Restage {stage} for {platform} using the pinned runtime')
-    if cpu.get('sourceSHA256') != cpu_source_hashes():
-        raise ValueError(f'Stale interpreter in {stage}. Rebuild the native iOS runtimes')
+    current = cpu_source_hashes()
+    recorded = cpu.get('sourceSHA256')
+    if not isinstance(recorded, dict):
+        raise ValueError(f'Invalid interpreter build receipt in {stage}. Rebuild the native frameworks')
+    if recorded != current:
+        changed = sorted(path for path in current.keys() | recorded.keys()
+                         if current.get(path) != recorded.get(path))
+        files = ', '.join(Path(path).name for path in changed[:4])
+        if len(changed) > 4:
+            files += f' and {len(changed) - 4} more'
+        raise ValueError(f'Stale interpreter in {stage} (changed inputs: {files}). '
+                         'Rebuild the native frameworks using Apps/iOS/MobileOSHost/README.md')
     if not receipt.get('kernelSHA256'):
         raise ValueError(f'Missing Linux kernel fingerprint in {stage}. Rebuild the native iOS runtimes')
     other = peer / 'framework-provenance.json'
@@ -217,7 +227,8 @@ def main():
     try:
         args.action(args)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f'{error}\n')
+        # Xcode otherwise shows only the generic PhaseScriptExecution failure.
+        parser.exit(1, f'error: {error}\n')
 
 
 if __name__ == '__main__':

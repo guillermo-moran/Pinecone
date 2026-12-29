@@ -84,6 +84,7 @@ class StagingTests(unittest.TestCase):
         })
         apk(self.cache, "firefox", "154.0-r0", files={
             "usr/bin/firefox": ("#!/bin/sh\nexit 0\n", 0o755),
+            "usr/share/icons/hicolor/scalable/apps/firefox.svg": ("fixture icon", 0o644),
         })
         apk(self.cache, "ca-certificates", "1-r0")
         apk(self.cache, "ca-certificates-bundle", "1-r0", files={
@@ -120,8 +121,12 @@ class StagingTests(unittest.TestCase):
         self.assertIn("community|netsurf|3.11-r1\n", selected)
         self.assertIn("browser|firefox|154.0-r0\n", selected)
         self.assertTrue(os.access(self.dest / "usr/local/bin/pinecone-launch-firefox", os.X_OK))
-        self.assertIn("pinecone-launch-firefox %u",
-                      (self.dest / "usr/share/applications/firefox.desktop").read_text())
+        firefox = (self.dest / "usr/share/applications/firefox.desktop").read_text()
+        self.assertIn("pinecone-launch-firefox %u", firefox)
+        icon = next(line[5:] for line in firefox.splitlines() if line.startswith("Icon="))
+        self.assertEqual(icon, "pinecone-firefox")
+        artwork = self.dest / "usr/share/icons/hicolor/scalable/apps" / f"{icon}.svg"
+        self.assertEqual(artwork.read_text(), "fixture icon")
         self.assertIn("main|new-lib|1-r0\n", selected)
         self.assertNotIn("|2-r0", selected)
         self.assertTrue(os.access(self.dest / "usr/local/bin/pinecone-launch-browser", os.X_OK))
@@ -133,6 +138,15 @@ class StagingTests(unittest.TestCase):
         result = self.run_stage()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.selection.read_text(), selected)
+
+    def test_missing_firefox_icon_rejects_image(self):
+        apk(self.cache, "firefox", "154.0-r0", files={
+            "usr/bin/firefox": ("#!/bin/sh\nexit 0\n", 0o755),
+        })
+        result = self.run_stage()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Firefox is missing its launcher icon", result.stderr)
+        self.assertEqual(self.selection.read_text(), self.pin)
 
     def test_extra_target_is_not_omitted_on_reuse(self):
         self.assertEqual(self.run_stage().returncode, 0)
