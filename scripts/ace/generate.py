@@ -30,6 +30,7 @@ ARCH_PATTERNS = {
     ('ADRP', 'ADDI'): 'ACE_EFFECT_PC_READ',
     ('CMPI', 'BCOND'): 'ACE_EFFECT_NZCV | ACE_EFFECT_BRANCH | ACE_EFFECT_PC_READ',
     ('CMPR', 'BCOND'): 'ACE_EFFECT_NZCV | ACE_EFFECT_BRANCH | ACE_EFFECT_PC_READ',
+    ('MUL', 'CMPR', 'BCOND'): 'ACE_EFFECT_NZCV | ACE_EFFECT_BRANCH | ACE_EFFECT_PC_READ',
 }
 
 # GPR operands have operation-local W/X width unless qualified here. Register
@@ -111,13 +112,18 @@ def fixture_words(kinds, fold, variant):
         return f'0x{base:08x}u, 0x{add:08x}u'
     if kinds in ARCH_PATTERNS:
         width = (variant & 1) << 31
-        if kinds[0] == 'CMPI':
+        if kinds[-2] == 'CMPI':
             cmp = 0x7100001f | width | ((variant >> 1) << 22) | (0xfff << 10) | (3 << 5)
         else:
             cmp = 0x6b00001f | width | ((3 if variant & 1 else 4) << 16) | (3 << 5)
         offset = (-0x40000, -1, 0, 0x3ffff)[variant] & 0x7ffff
         branch = 0x54000000 | (offset << 5) | (0, 1, 10, 13)[variant]
-        return f'0x{cmp:08x}u, 0x{branch:08x}u'
+        prefix = ''
+        if kinds[0] == 'MUL':
+            # Vary producer/consumer aliases and both W/X width combinations.
+            mul = FIXTURE_BASE['MUL'] | ((variant >> 1) << 31) | (4 << 16) | (3 << 5) | (3, 4, 5, 3)[variant]
+            prefix = f'0x{mul:08x}u, '
+        return prefix + f'0x{cmp:08x}u, 0x{branch:08x}u'
     words = []
     for i, kind in enumerate(kinds):
         width64 = variant in (0, 3) or (variant == 2 and (fold or i % 2 == 0))
@@ -246,7 +252,14 @@ def emit():
                           '        x[ops[1].rd] = page + ace_immediate(ops[1]);',
                           '        return pc + 8;'])
         else:
-            rhs = 'ace_immediate(ops[0])' if kinds[0] == 'CMPI' else 'x[ops[0].rm]'
+            if kinds[0] == 'MUL':
+                # Commit the result before resolving either CMP operand. Each
+                # instruction independently determines the register width.
+                lines.extend(['        ace_ir o = ops[0];',
+                              '        x[o.rd] = ace_narrow(x[o.rn] * x[o.rm], o);',
+                              '        ++ops;',
+                              '        pc += 4;'])
+            rhs = 'ace_immediate(ops[0])' if kinds[-2] == 'CMPI' else 'x[ops[0].rm]'
             lines.extend([f'        uint64_t flags = ace_compare_flags(ops[0], x[ops[0].rn], {rhs});',
                           '        *pstate = (*pstate & ~UINT64_C(0xf0000000)) | flags;',
                           '        return ace_condition(ops[1].rd, flags)',

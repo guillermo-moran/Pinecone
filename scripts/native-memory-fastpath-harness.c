@@ -574,6 +574,54 @@ static void certified_ram_pages(void) {
     checks++;
 }
 
+static void check_contexts(AVZNativeMemoryFastPath *path) {
+    const AVZNativeStage1TranslationState *state = &path->translation_state;
+    for (unsigned prefix = 0; prefix < 512; ++prefix) {
+        uint64_t address = ((uint64_t)prefix << 55) | RAM_BASE;
+        uint64_t ttbr = avz_native_stage1_uses_ttbr1(state, address)
+            ? state->ttbr1_el1 : state->ttbr0_el1;
+        uint64_t expected = path->native_translation_enabled
+            ? avz_fast_translation_context_tag_for_ttbr(state, ttbr) : 0;
+        CHECK(avz_fast_translation_context_tag(path, address) == expected);
+        checks++;
+    }
+}
+
+static void translation_contexts(void) {
+    Context context = {.memory = avz_guest_memory_create(RAM_SIZE)};
+    CHECK(context.memory);
+    AVZNativeMemoryFastPath *path = make_path(&context);
+    check_contexts(path);
+    enable_block_translation(path);
+    AVZNativeStage1TranslationState state = path->translation_state;
+    for (uint64_t tbi = 0; tbi < 4; ++tbi) {
+        state.tcr_el1 = 16 | (tbi << 37);
+        avz_native_memory_fast_path_set_stage1_translation(path, &state, NULL);
+        check_contexts(path);
+        /* TBI0 permits the high tag on this EL1-only TTBR0 block. */
+        uint64_t address = RAM_BASE | ((tbi & 1) << 63);
+        uint64_t value;
+        CHECK(write_hot(path, address, 8, 42));
+        CHECK(read_hot(path, address, 8, &value) && value == 42);
+        CHECK(avz_native_fast_memory_try_write_hot(path, address, 8, 43));
+        CHECK(avz_native_fast_memory_try_read_hot(path, address, 8, &value) && value == 43);
+        avz_native_fast_set_current_el(path, 0);
+        check_contexts(path);
+        CHECK(!avz_native_fast_memory_try_read_hot(path, address, 8, &value));
+        CHECK(!avz_native_fast_memory_try_write_hot(path, address, 8, 44));
+        CHECK(!read_hot(path, address, 8, &value) && path->translation_fault_pending);
+        avz_native_memory_fast_path_clear_translation_fault(path);
+        avz_native_fast_set_current_el(path, 4);
+        CHECK(read_hot(path, address, 8, &value) && value == 43);
+    }
+    avz_native_memory_fast_path_set_stage1_translation(path, NULL, NULL);
+    check_contexts(path);
+    avz_native_fast_set_current_el(path, 0);
+    check_contexts(path);
+    avz_native_memory_fast_path_destroy(path);
+    avz_guest_memory_destroy(context.memory);
+}
+
 int main(int argc, char **argv) {
     const char *modes[] = {"control", "hot", "hot-stats", "working-set", "native", "general", "observed", "unaligned",
         "bytes1", "bytes7", "bytes8", "bytes16", "bytes64", "bytes64-unaligned",
@@ -590,6 +638,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     differential(); copies(); guarded_copies(); invalidation(); observations(); handoffs(); certified_ram_pages();
+    translation_contexts();
     for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
         run_workers(modes[m], 2, 0, 4000, 0);
         run_workers(modes[m], 2, 1, 4000, 0);
