@@ -17,7 +17,7 @@
 		6A296B3B2C8234EE7D41D314 /* PineconeNativeKernel in Frameworks */ = {isa = PBXBuildFile; productRef = CEC52BDA82E1ED9873FA6B7D /* PineconeNativeKernel */; };
 		6DFA7DB73D9BBF201BCA860C /* GuestDisplaySurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6CCF29983394EF8C729111D /* GuestDisplaySurface.swift */; };
 		74FF16C82C11FEF48037F30F /* NativeKernelDisplaySurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = B896180B0DEBFA1419C30FBE /* NativeKernelDisplaySurface.swift */; };
-		895FD4095CE1478FC1758444 /* ARM64VizCore in Frameworks */ = {isa = PBXBuildFile; productRef = AF1D82503BD19E36F56FAEB0 /* ARM64VizCore */; };
+		895FD4095CE1478FC1758444 /* Canopy in Frameworks */ = {isa = PBXBuildFile; productRef = AF1D82503BD19E36F56FAEB0 /* Canopy */; };
 		9CDA5A868711F5D8834C6122 /* initramfs-minimal-ttyinit.cpio in Resources */ = {isa = PBXBuildFile; fileRef = 75E32F58ABBA3AA329470C7A /* initramfs-minimal-ttyinit.cpio */; };
 		C3F7BCCE762994663D9097D0 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E06DFAFCEC27CD260D45334C /* ContentView.swift */; };
 		CE8D5515995E824D0DDF3AC8 /* MobileOSHostModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1FDA047CF469DEA2FDA55D6 /* MobileOSHostModel.swift */; };
@@ -47,7 +47,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				895FD4095CE1478FC1758444 /* ARM64VizCore in Frameworks */,
+				895FD4095CE1478FC1758444 /* Canopy in Frameworks */,
 				6A296B3B2C8234EE7D41D314 /* PineconeNativeKernel in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -129,7 +129,7 @@
 			);
 			name = MobileOSHost;
 			packageProductDependencies = (
-				AF1D82503BD19E36F56FAEB0 /* ARM64VizCore */,
+				AF1D82503BD19E36F56FAEB0 /* Canopy */,
 				CEC52BDA82E1ED9873FA6B7D /* PineconeNativeKernel */,
 			);
 			productName = MobileOSHost;
@@ -160,6 +160,7 @@
 			mainGroup = 7F1A21025FBAB05FDB6ECF2A;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				4D105178AA2E451284E2CE22 /* XCLocalSwiftPackageReference "../../../Dependencies/Canopy" */,
 				C1A7A761924FF85FF5642AF8 /* XCLocalSwiftPackageReference "../../.." */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -439,6 +440,10 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
+		4D105178AA2E451284E2CE22 /* XCLocalSwiftPackageReference "../../../Dependencies/Canopy" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../../Dependencies/Canopy;
+		};
 		C1A7A761924FF85FF5642AF8 /* XCLocalSwiftPackageReference "../../.." */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = ../../..;
@@ -446,9 +451,10 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		AF1D82503BD19E36F56FAEB0 /* ARM64VizCore */ = {
+		AF1D82503BD19E36F56FAEB0 /* Canopy */ = {
 			isa = XCSwiftPackageProductDependency;
-			productName = ARM64VizCore;
+			package = 4D105178AA2E451284E2CE22 /* XCLocalSwiftPackageReference "../../../Dependencies/Canopy" */;
+			productName = Canopy;
 		};
 		CEC52BDA82E1ED9873FA6B7D /* PineconeNativeKernel */ = {
 			isa = XCSwiftPackageProductDependency;

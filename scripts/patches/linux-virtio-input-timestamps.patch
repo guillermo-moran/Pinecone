@@ -2,7 +2,7 @@ Subject: [PATCH] virtio_input: map Pinecone v2 capture times into evdev time
 
 Based on Linux 6.18.38 drivers/virtio/virtio_input.c. Private opt-in protocol,
 gated by the exact Pinecone touch id/version/serial; other devices are unchanged.
-Protocol definitions live in Sources/ARM64VizCore/TouchPipeline.swift. The kernel
+Protocol definitions live in Dependencies/Canopy/Sources/Canopy/TouchPipeline.swift. The kernel
 build applies this patch through scripts/build-arm64-shell-kernel.sh.
 
 MSC_TIMESTAMP does not set evdev timestamps. Consume two private EV_MSC words

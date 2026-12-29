@@ -7,10 +7,10 @@ packages, guest image, operating system, display, or hypervisor.
 
 ## Add the library
 
-Pinecone pins [Pinecone64](https://github.com/guillermo-moran/Pinecone64)
-at `Dependencies/Pinecone64`. Run `git submodule update --init --recursive`
+Canopy pins [Pinecone64](https://github.com/guillermo-moran/Pinecone64)
+at `Dependencies/Canopy/Dependencies/Pinecone64` in Pinecone. Run `git submodule update --init --recursive`
 before opening Xcode. Other apps can add the Pinecone64 repository directly
-and link **ARM64Interpreter**. Pinecone uses the following manifest entries.
+and link **ARM64Interpreter**. Canopy uses the following manifest entries.
 
 ```swift
 // Package dependencies
@@ -23,7 +23,7 @@ and link **ARM64Interpreter**. Pinecone uses the following manifest entries.
 The interpreter, tests, benchmark and Xcode project live in Pinecone64.
 Use `swift test --package-path Dependencies/Pinecone64 -c release` from Pinecone to run
 the interpreter tests. The VM uses the same register types and C engine.
-`SystemExecutionContext` in ARM64VizCore connects each vCPU to VM memory,
+`SystemExecutionContext` in Canopy connects each vCPU to VM memory,
 system registers and scheduling checkpoints.
 
 ## Run a program

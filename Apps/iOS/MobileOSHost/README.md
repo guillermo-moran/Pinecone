@@ -14,8 +14,8 @@ from the **repository root**.
 ## Interpreter dependency
 
 Run `git submodule update --init --recursive` at the repository root before
-opening Xcode. The app gets Pinecone64 through `ARM64VizCore` and Swift
-Package Manager. Adding a second copy of the XCFramework is unnecessary.
+opening Xcode. The app gets Pinecone64 through the local `Dependencies/Canopy` Swift package.
+Adding a second copy of the XCFramework is unnecessary.
 The native kernel also compiles Pinecone64's C sources into its own runtime.
 Rebuild and restage that framework after updating the engine.
 

@@ -2,7 +2,7 @@
 set -eu
 
 # The bundled Alpine kernel translates Pinecone's 2D batch resource IDs only
-# when virtio-gpu does not advertise VirGL. ARM64Viz discovers renderers in
+# when virtio-gpu does not advertise VirGL. Canopy discovers renderers in
 # the app bundle, so staging libraries for another app must not select our ABI.
 case "${PINECONE_GUEST_VIRGL:-NO}" in
     YES)

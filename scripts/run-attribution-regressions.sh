@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCHIVE="${1:?Usage: run-attribution-regressions.sh phoc-0.57.0.tar.xz [dedicated-output-dir]}"
 WORK="${2:-$(mktemp -d /tmp/pinecone-attribution.XXXXXX)}"
-mkdir -p "$WORK/source" "$WORK/swift/Sources/ARM64VizCore" "$WORK/swift/Tests/ARM64VizCoreTests"
+mkdir -p "$WORK/source" "$WORK/swift/Sources/Canopy" "$WORK/swift/Tests/CanopyTests"
 cmp "$ROOT/scripts/patches/phoc-pinecone-interactions.patch" "$ROOT/scripts/alpine/phoc/phoc-pinecone-interactions.patch"
 tar -xf "$ARCHIVE" -C "$WORK/source" phoc-0.57.0/src phoc-0.57.0/meson.build
 SOURCE="$WORK/source/phoc-0.57.0"
@@ -54,10 +54,10 @@ awk '
   -o "$WORK/phoc-wayland-regression"
 "$WORK/phoc-wayland-regression" | tee "$WORK/c-wayland.log"
 for name in TouchPipeline GuestGraphicsTrace VMPerformanceTimeline ApplicationExecutionPolicy; do
-  cp "$ROOT/Sources/ARM64VizCore/$name.swift" "$WORK/swift/Sources/ARM64VizCore/"
+  cp "$ROOT/Dependencies/Canopy/Sources/Canopy/$name.swift" "$WORK/swift/Sources/Canopy/"
 done
 cp "$ROOT/scripts/attribution-regression-package.swift" "$WORK/swift/Package.swift"
-cp "$ROOT/Tests/ARM64VizCoreTests/InputFrameAttributionTests.swift" "$WORK/swift/Tests/ARM64VizCoreTests/"
+cp "$ROOT/Dependencies/Canopy/Tests/CanopyTests/InputFrameAttributionTests.swift" "$WORK/swift/Tests/CanopyTests/"
 CLANG_MODULE_CACHE_PATH="$WORK/module-cache" SWIFTPM_MODULECACHE_OVERRIDE="$WORK/module-cache" \
   swift test --disable-sandbox --package-path "$WORK/swift" --scratch-path "$WORK/swift-build" \
   --cache-path "$WORK/swift-cache" --config-path "$WORK/swift-config" --security-path "$WORK/swift-security" \

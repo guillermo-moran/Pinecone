@@ -22,7 +22,7 @@ cc -O2 -std=c11 \
   -o "${WORK}/pixman-metal-golden"
 "${WORK}/pixman-metal-golden" > "${WORK}/golden.txt"
 
-sed '/^import ARM64VizCore$/d' \
+sed '/^import Canopy$/d' \
   "${ROOT}/Apps/iOS/MobileOSHost/Sources/PineconeMetalGraphicsAccelerator.swift" \
   > "${WORK}/main.swift"
 printf '\n' >> "${WORK}/main.swift"
@@ -45,7 +45,7 @@ if [[ -n "$SIMULATOR" ]]; then
   xcrun --sdk iphonesimulator swiftc -O -D PINECONE_TEST_SIMULATOR_COPY \
     -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
     -target "$(uname -m)-apple-ios18.0-simulator" \
-    "${ROOT}/Sources/ARM64VizCore/ParavirtualGraphics.swift" \
+    "${ROOT}/Dependencies/Canopy/Sources/Canopy/ParavirtualGraphics.swift" \
     "${WORK}/main.swift" -framework Metal -o "$APP/PineconeMetalRegression"
   codesign --force --sign - "$APP"
   xcrun simctl install "$SIMULATOR" "$APP"
@@ -64,7 +64,7 @@ if [[ "$mode" == simulator-copy ]]; then
   flags=(-D PINECONE_TEST_SIMULATOR_COPY)
 fi
 xcrun swiftc -O "${flags[@]}" \
-  "${ROOT}/Sources/ARM64VizCore/ParavirtualGraphics.swift" \
+  "${ROOT}/Dependencies/Canopy/Sources/Canopy/ParavirtualGraphics.swift" \
   "${WORK}/main.swift" \
   -framework Metal \
   -o "${WORK}/metal-compositor-differential"

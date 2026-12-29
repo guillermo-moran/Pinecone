@@ -304,18 +304,18 @@ def main():
             print("LIMITATION: DesktopAppInfo metadata shim; real GIO signals tested, desktop spawn not run")
         if args.swift:
             package = work / "swift"
-            sources = package / "Sources/ARM64VizCore"
-            tests = package / "Tests/ARM64VizCoreTests"
+            sources = package / "Sources/Canopy"
+            tests = package / "Tests/CanopyTests"
             sources.mkdir(parents=True)
             tests.mkdir(parents=True)
             (package / "Package.swift").write_text('// swift-tools-version: 5.9\nimport PackageDescription\n'
                 'let package = Package(name: "ApplicationPolicyRegression", targets: ['
-                '.target(name: "ARM64VizCore"), .testTarget(name: "ARM64VizCoreTests", '
-                'dependencies: ["ARM64VizCore"])])\n')
+                '.target(name: "Canopy"), .testTarget(name: "CanopyTests", '
+                'dependencies: ["Canopy"])])\n')
             for name in ["ApplicationExecutionPolicy", "GuestGraphicsTrace", "GuestControlConsoleFilter", "InteractionExecutionPolicy"]:
-                shutil.copyfile(root / f"Sources/ARM64VizCore/{name}.swift", sources / f"{name}.swift")
+                shutil.copyfile(root / f"Dependencies/Canopy/Sources/Canopy/{name}.swift", sources / f"{name}.swift")
             for name in ["ApplicationExecutionPolicyTests", "InteractionExecutionPolicyTests"]:
-                shutil.copyfile(root / f"Tests/ARM64VizCoreTests/{name}.swift", tests / f"{name}.swift")
+                shutil.copyfile(root / f"Dependencies/Canopy/Tests/CanopyTests/{name}.swift", tests / f"{name}.swift")
             swift_env = {**os.environ, "CLANG_MODULE_CACHE_PATH": str(work / "module-cache"),
                          "SWIFTPM_MODULECACHE_OVERRIDE": str(work / "module-cache")}
             run(["swift", "test", "--disable-sandbox", "--scratch-path", str(work / "swift-build"),
