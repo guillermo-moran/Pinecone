@@ -1,4 +1,4 @@
-import ARM64VizCore
+import Canopy
 import CoreGraphics
 import Foundation
 import SwiftUI

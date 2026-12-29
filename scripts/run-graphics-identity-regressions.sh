@@ -4,8 +4,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${GRAPHICS_IDENTITY_WORKDIR:-$(mktemp -d /tmp/arm64viz-graphics-identity-test.XXXXXX)}"
 mkdir -p "$WORK"
 read -r -a pixman_flags <<< "$(pkg-config --cflags --libs pixman-1)"
-common=(-std=c11 -Wall -Wextra -Werror -I "$ROOT/Sources/ARM64VizDevices/include" -I "$ROOT/Dependencies/Pinecone64/Sources/ARM64VizNative/include")
-sources=("$ROOT/scripts/graphics-identity-regression.c" "$ROOT/Sources/ARM64VizDevices/ARM64VizFramebuffer.c")
+common=(-std=c11 -Wall -Wextra -Werror -I "$ROOT/Dependencies/Canopy/Sources/CanopyDevices/include" -I "$ROOT/Dependencies/Pinecone64/Sources/ARM64VizNative/include")
+sources=("$ROOT/scripts/graphics-identity-regression.c" "$ROOT/Dependencies/Canopy/Sources/CanopyDevices/ARM64VizFramebuffer.c")
 baseline=""
 if [[ $# -gt 0 ]]; then
     library_flags=(-shared -fPIC)

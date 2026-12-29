@@ -6,15 +6,16 @@ iOS host presents the desktop with Metal, forwards input and exposes a serial
 console. Alpine runs the applications, including Terminal, Files, Calculator,
 Text Editor, Settings, Firefox and Packages.
 
-Pinecone's **arm64viz** Swift package provides the VM, devices and native
-kernel host. **Pinecone64** provides the standalone Swift CPU API and the C
+[Canopy](https://github.com/guillermo-moran/Canopy) provides the full-system VM
+and devices shared with Pastel. Pinecone owns the iOS host, the native kernel
+bridge and the `arm64viz` CLI. **Pinecone64** provides the Swift CPU API and the C
 interpreter that executes AArch64 instructions without a JIT.
 
 | I want to… | Start here | What I need |
 | --- | --- | --- |
 | Try the engine on a Mac | [Quick start](#quick-start) | Swift and the macOS SDK |
 | Run ARM64 code in my app | [ARM64Interpreter](#arm64interpreter) | The Swift package |
-| Model a machine or boot Linux | [ARM64VizCore](#arm64vizcore) | The package and, for Linux, guest images |
+| Model a machine or boot Linux | [Canopy](#canopy) | The package and, for Linux, guest images |
 | Run the desktop on iPhone or Simulator | [iOS setup](Apps/iOS/MobileOSHost/README.md) | Xcode and staged native assets |
 | Build Alpine from source | [Building the guest](#building-the-guest) | Apple silicon Mac and a dedicated Alpine builder |
 
@@ -24,8 +25,10 @@ interpreter that executes AArch64 instructions without a JIT.
 
 ## Quick start
 
-[Pinecone64](https://github.com/guillermo-moran/Pinecone64) is a Git submodule
-at `Dependencies/Pinecone64`. Clone Pinecone with its pinned interpreter version.
+Clone recursively to get `Dependencies/Canopy` and its nested
+[Pinecone64](https://github.com/guillermo-moran/Pinecone64) interpreter.
+`Dependencies/Pinecone64` is a compatibility symlink to the nested checkout
+for the native kernel build, its receipts and the C test harnesses.
 
 ```sh
 git clone --recurse-submodules https://github.com/guillermo-moran/Pinecone.git
@@ -45,6 +48,7 @@ disk image, Linux kernel or iOS signing setup.
 swift build -c release
 swift run -c release arm64viz run-toy
 swift test -c release
+swift test --package-path Dependencies/Canopy -c release
 ```
 
 The program prints `arm64viz toy guest` through the emulated UART, then
@@ -88,7 +92,7 @@ to each instance. Independent instances can run concurrently. See the
 [interpreter API](docs/arm64-interpreter.md) for register access, memory
 operations and the program counter at each stop.
 
-Within this repository, the package manifest selects the interpreter product.
+Canopy selects the interpreter in its own package manifest.
 
 ```swift
 // In Package.dependencies
@@ -104,19 +108,17 @@ The resulting `ARM64Interpreter.xcframework` exposes the standalone Swift API.
 Pinecone uses the source package because the VM also needs low-level memory,
 interrupt and system callbacks.
 
-To upgrade Pinecone, fetch the desired Pinecone64 revision, check it out
-inside the submodule and run both test suites. Stage `Dependencies/Pinecone64`
-in the parent repository to record the new commit. Publish any new interpreter
-commit to Pinecone64 before pushing the parent change.
+To upgrade the interpreter, publish the Pinecone64 revision and update its
+gitlink inside Canopy. Publish Canopy, then update `Dependencies/Canopy`
+in the host repositories. Rebuild native frameworks if the CPU inputs changed.
 
-### ARM64VizCore
+### Canopy
 
-Use `ARM64VizCore` when the program needs a machine with interrupts, timers,
-guest memory and devices. Link this product from Pinecone’s
-[local package](Package.swift).
+For a machine with interrupts, timers, guest memory and devices, link the
+`Canopy` product from [the local package](Dependencies/Canopy/Package.swift).
 
 ```swift
-import ARM64VizCore
+import Canopy
 
 let machine = try MachineFactory.makeResearchMachine()
 var serial: [UInt8] = []
@@ -146,7 +148,7 @@ a manifest, Pinecone loads the bundled full-system images.
 
 | iOS host defaults | Native kernel | Full-system interpreter |
 | --- | --- | --- |
-| Swift product | `PineconeNativeKernel` | `ARM64VizCore` |
+| Swift product | `PineconeNativeKernel` | `Canopy` |
 | Linux kernel | Host-compiled User-mode Linux (UML) | Interpreted ARM64 `Image` |
 | Alpine programs | Pinecone C interpreter | Pinecone C interpreter |
 | Guest resources | 2 vCPUs, 2,048 MiB | 2 vCPUs, 384 MiB on device or 1,024 MiB in Simulator |
@@ -184,7 +186,7 @@ The boot adapter places the kernel, initramfs and device tree in RAM and
 passes the device tree address in X0. Linux starts at EL1 and brings up the
 secondary CPU through PSCI. The virtual machine models the interrupt
 controller, timers, serial port and virtio devices for block storage, Ethernet,
-touch, display and keyboard. See the [machine layout](Sources/ARM64VizCore/MachineFactory.swift)
+touch, display and keyboard. See the [machine layout](Dependencies/Canopy/Sources/Canopy/MachineFactory.swift)
 for addresses and device registration.
 
 The C engine caches decoded blocks. On eligible blocks, adaptive compressed
@@ -365,8 +367,8 @@ separate measurements.
 
 | Area | Source |
 | --- | --- |
-| Swift CPU API and C execution engine | [Pinecone64 submodule](Dependencies/Pinecone64) · [Integration guide](docs/arm64-interpreter.md) |
-| Machine, boot adapters and devices | [ARM64VizCore](Sources/ARM64VizCore/) · [ARM64VizDevices](Sources/ARM64VizDevices/) |
+| Swift CPU API and C execution engine | [Pinecone64](https://github.com/guillermo-moran/Pinecone64) · [Integration guide](docs/arm64-interpreter.md) |
+| Machine, boot adapters and devices | [Canopy](Dependencies/Canopy/Sources/Canopy/) · [CanopyDevices](Dependencies/Canopy/Sources/CanopyDevices/) |
 | Native session and C bridge | [PineconeNativeKernel](Sources/PineconeNativeKernel/) · [PineconeUMLBridge](Sources/PineconeUMLBridge/) |
 | iOS UI, input and presentation | [MobileOSHost](Apps/iOS/MobileOSHost/Sources/) |
 | Desktop, packages and graphics | [Guest files](scripts/rootfs/) · [APK builds](scripts/alpine/) · [Patches](scripts/patches/) |

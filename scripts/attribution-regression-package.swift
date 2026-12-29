@@ -2,6 +2,6 @@
 import PackageDescription
 
 let package = Package(name: "InputFrameAttributionRegression", targets: [
-    .target(name: "ARM64VizCore"),
-    .testTarget(name: "ARM64VizCoreTests", dependencies: ["ARM64VizCore"])
+    .target(name: "Canopy"),
+    .testTarget(name: "CanopyTests", dependencies: ["Canopy"])
 ])

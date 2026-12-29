@@ -1,4 +1,4 @@
-import ARM64VizCore
+import Canopy
 import MetalKit
 import PineconeNativeKernel
 import SwiftUI

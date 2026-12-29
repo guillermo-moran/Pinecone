@@ -4,8 +4,10 @@ options:
   deploymentTarget:
     iOS: "17.0"
 packages:
-  ARM64Viz:
+  Pinecone:
     path: ../../..
+  Canopy:
+    path: ../../../Dependencies/Canopy
 schemes:
   MobileOSHost:
     build:
@@ -32,9 +34,9 @@ targets:
           - rootfs.ext4
           - rootfs.ext4.sha256
     dependencies:
-      - package: ARM64Viz
-        product: ARM64VizCore
-      - package: ARM64Viz
+      - package: Canopy
+        product: Canopy
+      - package: Pinecone
         product: PineconeNativeKernel
     postBuildScripts:
       - name: Embed staged native kernel runtime
