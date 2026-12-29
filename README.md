@@ -15,7 +15,7 @@ interpreter that executes AArch64 instructions without a JIT.
 | Try the engine on a Mac | [Quick start](#quick-start) | Swift and the macOS SDK |
 | Run ARM64 code in my app | [ARM64Interpreter](#arm64interpreter) | The Swift package |
 | Model a machine or boot Linux | [ARM64VizCore](#arm64vizcore) | The package and, for Linux, guest images |
-| Run the desktop on iPhone or Simulator | [iOS setup](Apps/iOS/MobileOSHost/README.md) | Xcode and assets for one [boot path](#how-alpine-boots) |
+| Run the desktop on iPhone or Simulator | [iOS setup](Apps/iOS/MobileOSHost/README.md) | Xcode and staged native assets |
 | Build Alpine from source | [Building the guest](#building-the-guest) | Apple silicon Mac and a dedicated Alpine builder |
 
 > Pinecone is research software. The desktop runs as root inside the guest.
@@ -134,11 +134,15 @@ thread ownership and device I/O.
 
 ## How Alpine boots
 
+The standard [iOS project](Apps/iOS/MobileOSHost/README.md#embed-the-assets)
+embeds one Alpine image for both destinations and requires native frameworks
+for the selected SDK. Missing native inputs stop the build.
+
 At launch Pinecone looks for `alpine/manifest.json` in the configured asset
 directory, then in `Documents/NativeKernel`, then in the app bundle's
 `NativeKernel` directory. The first manifest selects the native kernel. A
-validation or loading error stops startup and appears in the host. When no
-manifest exists, Pinecone loads the bundled full-system images.
+validation or loading error stops startup and appears in the host. In custom builds without
+a manifest, Pinecone loads the bundled full-system images.
 
 | iOS host defaults | Native kernel | Full-system interpreter |
 | --- | --- | --- |

@@ -132,7 +132,7 @@ static void branches(Fixture *f) {
             cmp[2 + moves] = saved;
         }
         uint32_t bytes[] = {0x38401590, 0x7102021f, 0x54000080 | cond};
-        exercise(f, bytes, 3, 0, AVZ_NATIVE_SEMANTIC_BYTE_COMPARE);
+        exercise(f, bytes, 3, 0, AVZ_NATIVE_SEMANTIC_LOAD_COMPARE);
     }
     /* Signed and unsigned byte loads, then a subtract and TBZ/TBNZ. */
     for (unsigned opcode = 1; opcode <= 3; opcode++) {

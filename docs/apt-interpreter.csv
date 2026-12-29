@@ -1,0 +1,81 @@
+fixture,build,trial,workload,seconds,approx_guest_million_instructions
+bench,base,1,shell,3.077,153
+bench,base,1,setup,0.087,1
+bench,base,1,xz,3.529,204
+bench,base,1,gzip,1.195,66
+bench,base,1,zstd,0.985,47
+bench,base,1,apt-cache stats,13.164,730
+bench,base,1,apt-get -s upgrade,17.356,1011
+bench,base,2,shell,3.309,152
+bench,base,2,setup,0.090,1
+bench,base,2,xz,4.387,208
+bench,base,2,gzip,1.098,66
+bench,base,2,zstd,0.997,47
+bench,base,2,apt-cache stats,15.060,749
+bench,base,2,apt-get -s upgrade,18.228,1040
+bench,base,3,shell,3.150,150
+bench,base,3,setup,0.088,1
+bench,base,3,xz,3.663,216
+bench,base,3,gzip,1.072,66
+bench,base,3,zstd,1.214,55
+bench,base,3,apt-cache stats,12.445,717
+bench,base,3,apt-get -s upgrade,16.953,1016
+bench,opt,1,shell,3.095,148
+bench,opt,1,setup,0.124,2
+bench,opt,1,xz,3.560,204
+bench,opt,1,gzip,1.075,66
+bench,opt,1,zstd,1.091,55
+bench,opt,1,apt-cache stats,13.194,764
+bench,opt,1,apt-get -s upgrade,16.802,1042
+bench,opt,2,shell,3.266,155
+bench,opt,2,setup,0.090,1
+bench,opt,2,xz,3.410,202
+bench,opt,2,gzip,1.185,69
+bench,opt,2,zstd,1.131,48
+bench,opt,2,apt-cache stats,13.788,736
+bench,opt,2,apt-get -s upgrade,19.817,1051
+bench,opt,3,shell,3.055,156
+bench,opt,3,setup,0.098,1
+bench,opt,3,xz,3.436,202
+bench,opt,3,gzip,1.090,68
+bench,opt,3,zstd,0.966,48
+bench,opt,3,apt-cache stats,12.868,728
+bench,opt,3,apt-get -s upgrade,17.120,1016
+xorg,base,1,shell,2.985,151
+xorg,base,1,setup,0.086,1
+xorg,base,1,apt-get -s install xorg xinit,17.577,1110
+xorg,base,2,shell,3.462,152
+xorg,base,2,setup,0.089,1
+xorg,base,2,apt-get -s install xorg xinit,18.914,1098
+xorg,base,3,shell,3.132,151
+xorg,base,3,setup,0.089,1
+xorg,base,3,apt-get -s install xorg xinit,19.192,1105
+xorg,opt,1,shell,3.389,155
+xorg,opt,1,setup,0.097,1
+xorg,opt,1,apt-get -s install xorg xinit,17.530,1100
+xorg,opt,2,shell,3.270,152
+xorg,opt,2,setup,0.092,1
+xorg,opt,2,apt-get -s install xorg xinit,16.761,1087
+xorg,opt,3,shell,3.278,149
+xorg,opt,3,setup,0.108,1
+xorg,opt,3,apt-get -s install xorg xinit,16.554,1102
+update,base,1,shell,3.239,153
+update,base,1,setup,0.455,8
+update,base,1,apt-get update,42.356,2792
+update,base,1,ls,0.173,3
+update,base,1,apt list --upgradable,10.269,637
+update,base,2,shell,3.474,152
+update,base,2,setup,0.439,8
+update,base,2,apt-get update,44.718,2784
+update,base,2,ls,0.177,3
+update,base,2,apt list --upgradable,11.155,637
+update,opt,1,shell,3.218,155
+update,opt,1,setup,0.407,7
+update,opt,1,apt-get update,47.882,2795
+update,opt,1,ls,0.220,3
+update,opt,1,apt list --upgradable,12.791,639
+update,opt,2,shell,3.015,153
+update,opt,2,setup,0.425,7
+update,opt,2,apt-get update,46.799,2780
+update,opt,2,ls,0.210,3
+update,opt,2,apt list --upgradable,11.036,640

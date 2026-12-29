@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Embed explicitly staged, platform-matched native kernel artifacts in Pinecone."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,17 @@ def main():
         if field == "rootfsPath" and relative.suffix.lower() == ".ext4" and resolved.stat().st_mode & 0o222:
             raise ValueError("Stage a read-only Alpine ext4 root filesystem")
     manifest["runtimeExecutablePath"] = f"{framework_name}/{executable.name}"
+    # The common guest image can be staged using either SDK. Record the
+    # selected runtime before signing, independently of the original staging SDK.
+    provenance_path = assets / guest / "provenance.json"
+    if provenance_path.is_file():
+        provenance = json.loads(provenance_path.read_text())
+        runtime = frameworks / framework_name / executable.name
+        with runtime.open("rb") as stream:
+            checksum = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                checksum.update(chunk)
+        provenance["runtimeSHA256"] = checksum.hexdigest()
     framework_names = [path.name for path in staged_frameworks]
     guest_names = [guest]
     remove_previous(receipt_path, framework_destination, resources, framework_names, guest_names)
@@ -126,6 +138,8 @@ def main():
     (destination / ".pinecone-native-kernel-owner").write_text(token)
     run("rsync", "-a", "--sparse", "--delete", "--exclude=.pinecone-native-kernel-owner",
         f"{assets / guest}/", f"{destination}/")
+    if provenance_path.is_file():
+        (destination / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
     (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 

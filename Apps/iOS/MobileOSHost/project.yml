@@ -41,7 +41,7 @@ targets:
         script: 'sh "$SRCROOT/scripts/embed-native-kernel.sh"'
         basedOnDependencyAnalysis: false
       - name: Embed staged VirGL graphics frameworks
-        script: 'sh "$SRCROOT/../../../scripts/graphics/embed-renderer-frameworks.sh"'
+        script: 'sh "$SRCROOT/scripts/embed-guest-graphics.sh"'
         basedOnDependencyAnalysis: false
         inputFiles:
           - "$(SRCROOT)/../../../.build"

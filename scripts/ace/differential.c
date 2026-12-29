@@ -14,10 +14,18 @@
 } } while (0)
 
 static void dictionary_cases(void) {
+    const AVZNativeInstruction scalar[] = {
+        {.raw = 0xd503201f}, /* nop */
+        {.raw = 0x17ffffff}, /* b .-4 */
+    };
+    REQUIRE(!avz_native_classify_ace_candidate(scalar, 0));
+    REQUIRE(!avz_native_classify_ace_candidate(scalar, 1));
+    REQUIRE(!avz_native_classify_ace_candidate(scalar, 2));
     for (size_t i = 0; i < sizeof ace_fixtures / sizeof ace_fixtures[0]; i++) {
         const unsigned count = ace_fixtures[i].length;
         AVZNativeCPU reference = {0}, fused = {0};
         ace_ir ops[4];
+        AVZNativeInstruction block[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS] = {0};
         REQUIRE(count <= 4);
         for (unsigned r = 0; r < 31; r++)
             reference.x[r] = UINT64_MAX - UINT64_C(0x123456789abcdef) * r;
@@ -28,11 +36,16 @@ static void dictionary_cases(void) {
             uint32_t raw = ace_fixtures[i].words[j];
             AVZNativeInstruction decoded;
             REQUIRE(avz_native_decode_instruction(raw, &decoded));
+            block[AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS - count + j] = decoded;
             ops[j] = ace_normalize(raw);
             REQUIRE(execute_decoded_instruction(&decoded, &reference, NULL, NULL,
                 NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL) == 1);
         }
         REQUIRE(ace_match(ace_fixtures[i].token, ops, count) == count);
+        /* No dictionary token can be filtered out, even at the last legal offset. */
+        REQUIRE(avz_native_classify_ace_candidate(block, AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS));
+        REQUIRE(avz_native_classify_ace_candidate(
+            block + AVZ_NATIVE_BLOCK_MAX_INSTRUCTIONS - count, count));
         REQUIRE(ace_match(ace_fixtures[i].token, ops, count - 1) == 0);
         fused.pc = ace_execute_arch(ace_fixtures[i].token, ops, fused.x, fused.pc, &fused.pstate);
         REQUIRE(memcmp(&reference, &fused, sizeof fused) == 0);
@@ -83,6 +96,44 @@ static void compare_branch_cases(void) {
         ace_ir ops[] = {ace_normalize(rejected[i][0]), ace_normalize(rejected[i][1])};
         for (unsigned token = 1; token <= ACE_TOKEN_COUNT; ++token)
             REQUIRE(!ace_match(token, ops, 2));
+    }
+}
+
+/* The multiply can overwrite either side of the comparison, and the CMP
+ * width need not match the MUL width. Check the branch PC, not just NZCV. */
+static void multiply_compare_branch_cases(void) {
+    const uint64_t values[] = {0, 1, UINT32_MAX, UINT64_MAX,
+        UINT64_C(0x80000000), UINT64_C(1) << 63, UINT64_C(0x100000001)};
+    for (unsigned widths = 0; widths < 4; ++widths) {
+        for (unsigned rd = 3; rd <= 5; ++rd) {
+            for (unsigned cond = 0; cond < 16; ++cond) {
+                const uint32_t words[] = {
+                    ((widths & 1u) << 31) | 0x1b047c60u | rd, // mul Rd, R3, R4
+                    ((widths >> 1) << 31) | 0x6b04007fu,     // cmp R3, R4
+                    0x54ffffc0u | cond                        // b.cond .-8
+                };
+                AVZNativeInstruction decoded[3];
+                ace_ir ops[3];
+                for (unsigned i = 0; i < 3; ++i) {
+                    REQUIRE(avz_native_decode_instruction(words[i], &decoded[i]));
+                    ops[i] = ace_normalize(words[i]);
+                }
+                unsigned token = 1;
+                while (token <= ACE_TOKEN_COUNT && !ace_match(token, ops, 3)) ++token;
+                REQUIRE(token <= ACE_TOKEN_COUNT);
+                for (unsigned i = 0; i < sizeof values / sizeof *values; ++i) {
+                    AVZNativeCPU expected = {.pc = ENTRY, .pstate = UINT64_C(0xf00003c5)};
+                    expected.x[3] = values[i];
+                    expected.x[4] = UINT64_C(0x100000003);
+                    AVZNativeCPU actual = expected;
+                    for (unsigned j = 0; j < 3; ++j)
+                        REQUIRE(execute_decoded_instruction(&decoded[j], &expected,
+                            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL) == 1);
+                    actual.pc = ace_execute_arch(token, ops, actual.x, actual.pc, &actual.pstate);
+                    REQUIRE(memcmp(&actual, &expected, sizeof actual) == 0);
+                }
+            }
+        }
     }
 }
 
@@ -255,9 +306,21 @@ static void chain_cases(void) {
     for (unsigned i = 0; i < 64; ++i) REQUIRE(advance(machine, 64, 32).steps == 64);
     AVZNativeACEStatistics after = avz_native_execution_context_ace_statistics(machine->cpu);
     REQUIRE(after.negative_hint_hits > before.negative_hint_hits);
+    REQUIRE(after.constructions == before.constructions);
     REQUIRE(after.miss_samples > before.miss_samples);
     REQUIRE(after.miss_block_samples > before.miss_block_samples);
     REQUIRE(after.token_dispatches == before.token_dispatches);
+    /* Refill the same address with a matching pair. Neither a decoded slot
+     * nor a copied trace may keep the previous negative classification. */
+    machine->fault_reads = 0;
+    memcpy(machine->words, program, sizeof program);
+    avz_native_block_cache_invalidate_physical_range(machine->cache, ENTRY, sizeof program);
+    /* Isolate eligibility from any timing-based demotion in the earlier run. */
+    ace_plan_cache_free(machine->cpu->ace_cache);
+    machine->cpu->ace_cache = ace_plan_cache_create();
+    REQUIRE(machine->cpu->ace_cache);
+    for (unsigned i = 0; i < 64; ++i) REQUIRE(advance(machine, 70, 32).steps == 70);
+    REQUIRE(avz_native_execution_context_ace_statistics(machine->cpu).constructions > 0);
     /* Reusing a trace position after wrap must invalidate both sides. */
     AVZNativeExecutionContext *cpu = machines[1].cpu;
     cpu->ace_trace_last = UINT32_MAX;
@@ -274,6 +337,7 @@ static void chain_cases(void) {
 int main(void) {
     dictionary_cases();
     compare_branch_cases();
+    multiply_compare_branch_cases();
     counted_loop_cases();
     chain_cases();
     puts("ACE dictionary and cached execution agree with the C interpreter.");

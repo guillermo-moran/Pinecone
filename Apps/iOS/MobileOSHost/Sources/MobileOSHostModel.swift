@@ -3,6 +3,7 @@ import PineconeNativeKernel
 import Combine
 import Darwin
 import Foundation
+import Metal
 
 private func linuxConsoleBootArguments() -> String {
     let arguments = [
@@ -855,6 +856,7 @@ final class MobileOSHostModel: ObservableObject {
         }
         bootTask = nil
         self.runtime = runtime
+        displayFeed.metalFrameSource = runtime.metalFrameSource
         self.linuxReport = linuxReport
         performanceFeed.reset()
         status = .running
@@ -1345,6 +1347,7 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
     let diskPersistenceURL: URL?
 
     private let machine: ResearchMachine
+    let metalFrameSource: GuestMetalFrameSource?
     private let graphicsAccelerator: PineconeMetalGraphicsAccelerator?
     private let networkBridge: LinkLocalVirtIONetworkBackend
     private let hostWakeSignal: HostWakeSignal
@@ -1442,7 +1445,19 @@ private final class LinuxConsoleRuntime: @unchecked Sendable {
             hostWakeSignal?.signal()
         }
         machine.virtioNetwork.attachNetworkBackend(networkBridge)
-        machine.virtioDisplay.attachGraphicsAccelerator(graphicsAccelerator)
+        let display = machine.virtioDisplay
+        display.attachGraphicsAccelerator(graphicsAccelerator)
+        // Only a VirGL renderer can produce GPU-resident scanouts. Keep the
+        // bundled 2D guest on its shared framebuffer without an extra lock per frame.
+        if display.displayPerformanceCounters["virglEnabled"] == 1,
+           let device = MTLCreateSystemDefaultDevice() {
+            display.enableMetalScanout(device: device)
+            metalFrameSource = { [weak display] generation in
+                display?.displayMetalFrame(afterGeneration: generation)
+            }
+        } else {
+            metalFrameSource = nil
+        }
         networkBridge.onFramesAvailable = { [weak networkDevice = machine.virtioNetwork, weak hostWakeSignal] in
             networkDevice?.pumpNetworkReceiveQueue()
             hostWakeSignal?.signal()
@@ -2738,20 +2753,24 @@ private final class DisplayCommitSignal: @unchecked Sendable {
         let uploadKilobytes = uploadedBytes / 1024
         let publishP95 = Self.percentileMilliseconds(commitToPublishSamples, percentile: 0.95)
         let presentP95 = Self.percentileMilliseconds(commitToPresentSamples, percentile: 0.95)
+        let timestamps = presentationTimestamps
+        lock.unlock()
+        guard commits > 0 else { return "" }
+        let intervals = max(0, timestamps.count - 1)
+        let withinBudget = zip(timestamps, timestamps.dropFirst()).lazy.filter {
+            $1 - $0 <= GuestDisplayTiming.frameBudgetNanoseconds
+        }.count
         let fps: Double
-        if let first = presentationTimestamps.first,
-           let last = presentationTimestamps.last,
-           last > first,
-           presentationTimestamps.count > 1 {
-            fps = Double(presentationTimestamps.count - 1) * 1_000_000_000 /
+        if let first = timestamps.first,
+           let last = timestamps.last, last > first {
+            fps = Double(intervals) * 1_000_000_000 /
                 Double(last - first)
         } else {
             fps = 0
         }
-        lock.unlock()
-        guard commits > 0 else { return "" }
         return " ui=c\(commits)/p\(published)/r\(presented)/d\(coalesced)" +
             "@\(String(format: "%.1f", fps))fps" +
+            " budget\(GuestDisplayTiming.targetFPS)=\(withinBudget)/\(intervals)" +
             " c2p=\(String(format: "%.1f", publishP95))/" +
             "\(String(format: "%.1f", presentP95))ms" +
             " bytes=\(damageKilobytes)/\(uploadKilobytes)K"

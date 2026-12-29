@@ -72,6 +72,30 @@ without the capture instrumentation. Median accumulated plan construction
 time across the cores fell from 58.3 to 23.5 ms. Median wall time was
 7.00 s before and 7.04 s after. These runs establish no overall speedup.
 
+## DietPi package workloads
+
+IDs 85–93 extend the 84-token dictionary. The first eight additions are
+register sequences. The last combines MUL, CMP register and B.cond. The
+ranker's automatic suggestions exclude branches, so this last pattern came
+from inspecting recurring block endings. The generator allows this specific
+form and records its flag and control-flow effects in the manifest.
+
+The training run used four emulated cores in Pastel's DietPi Trixie Quick
+shell. It sampled one block every 4,096 visits per core. A separate capture
+build saved each row before the profile ring wrapped. Boot and shell setup
+were excluded. The same samples went through both versions of
+`ace-rank --plan`, including the planner's choice between overlapping tokens.
+
+| Workload | Sampled blocks | Modeled dispatches saved with 84 tokens | With 93 tokens |
+| --- | ---: | ---: | ---: |
+| APT index decompression, stats and simulated upgrade | 82,308 | 75,984 | 108,384 |
+| Simulated installation of xorg and xinit | 48,346 | 42,136 | 52,738 |
+
+Token 93 was selected 11,866 and 3,854 times respectively by the offline
+planner. Runtime admission, feedback and interrupted execution can all
+reduce the realized savings. These counts measure coverage on training data.
+See the [full-system comparison](../../docs/apt-interpreter.md) for timings.
+
 ## Selecting a dictionary with full-system measurements
 
 `select_dictionary.py --append` evaluates each suggestion independently at

@@ -9,11 +9,18 @@ typealias GuestDisplayFrameSource = (
     _ previousGeneration: UInt64?
 ) -> VirtualFramebufferFrameLease?
 
+typealias GuestMetalFrameSource = (UInt64?) -> VirtualMetalFrame?
+
 typealias GuestDisplayPresentedHandler = (
     _ generation: UInt64,
     _ uploadedBytes: Int,
     _ presentedAtNanoseconds: UInt64
 ) -> Void
+
+enum GuestDisplayTiming {
+    static let targetFPS = 30
+    static let frameBudgetNanoseconds = 1_000_000_000 / UInt64(targetFPS)
+}
 
 struct GuestDisplayLayout: Equatable, Sendable {
     let width: Int
@@ -24,7 +31,8 @@ struct GuestDisplayLayout: Equatable, Sendable {
 final class GuestDisplayFeed: ObservableObject {
     @Published private(set) var layout: GuestDisplayLayout?
 
-    private var latestMetadata: VirtualFramebufferFrameMetadata?
+    var metalFrameSource: GuestMetalFrameSource?
+    fileprivate private(set) var latestMetadata: VirtualFramebufferFrameMetadata?
     private let surfaces = NSHashTable<GuestDisplaySurfaceView>.weakObjects()
 
     func publish(_ metadata: VirtualFramebufferFrameMetadata) {
@@ -39,6 +47,7 @@ final class GuestDisplayFeed: ObservableObject {
     }
 
     func reset() {
+        metalFrameSource = nil
         latestMetadata = nil
         layout = nil
         for surface in surfaces.allObjects {
@@ -90,6 +99,8 @@ final class GuestDisplaySurfaceView: UIView {
     private let stagingQueue = DispatchQueue(label: "pinecone.display-staging", qos: .userInteractive)
     private var stagedFrame: StagedFramebuffer?
     private var metalDisabled = false
+    private var scanoutInFlight = false
+    private var displayEpoch = UUID()
     private var displayLink: CADisplayLink?
     private var lastLayoutSize: CGSize = .zero
     private weak var feed: GuestDisplayFeed?
@@ -127,6 +138,9 @@ final class GuestDisplaySurfaceView: UIView {
         fallbackImageView.frame = bounds
         if lastLayoutSize != bounds.size {
             lastLayoutSize = bounds.size
+            if scheduler.latestGeneration == nil, let metadata = feed?.latestMetadata {
+                scheduler.receive(metadata)
+            }
             scheduler.requestRedraw()
             updateDisplayLink()
         }
@@ -149,7 +163,11 @@ final class GuestDisplaySurfaceView: UIView {
             let link = CADisplayLink(target: target, selector: #selector(
                 GuestFramebufferDisplayLinkTarget.displayRefresh
             ))
-            link.preferredFramesPerSecond = 60
+            // Leave two refresh opportunities per 30 FPS guest frame.
+            let targetFPS = Float(GuestDisplayTiming.targetFPS)
+            link.preferredFrameRateRange = CAFrameRateRange(
+                minimum: targetFPS, maximum: 2 * targetFPS, preferred: 2 * targetFPS
+            )
             link.isPaused = true
             link.add(to: .main, forMode: .common)
             displayLink = link
@@ -173,6 +191,7 @@ final class GuestDisplaySurfaceView: UIView {
 
     func resetFrame() {
         scheduler.reset()
+        displayEpoch = UUID()
         stagedFrame = nil
         metalDisabled = false
         fallbackImageView.image = nil
@@ -188,16 +207,26 @@ final class GuestDisplaySurfaceView: UIView {
     }
 
     private func updateDisplayLink() {
-        displayLink?.isPaused = window == nil || copyFrame == nil || !scheduler.needsRefresh
+        displayLink?.isPaused = window == nil || copyFrame == nil ||
+            scanoutInFlight || !scheduler.needsRefresh
     }
 
     fileprivate func displayRefresh() {
-        guard window != nil, let copyFrame else {
+        guard window != nil, !scanoutInFlight, let copyFrame else {
             updateDisplayLink()
             return
         }
         if scheduler.readyUpload != nil {
             presentReadyFrame()
+            updateDisplayLink()
+            return
+        }
+        // A framebuffer lease would force a synchronous readback of a Metal frame.
+        // Use the lease for cursor composition and any non-Metal scanout.
+        if !metalDisabled, !scheduler.isBusy, scheduler.needsRefresh,
+           let presenter = metalPresenter, let frame = feed?.metalFrameSource?(nil),
+           frame.cursor == nil, frame.texture.device.registryID == presenter.device.registryID {
+            presentScanout(frame, using: presenter)
             updateDisplayLink()
             return
         }
@@ -231,6 +260,39 @@ final class GuestDisplaySurfaceView: UIView {
         updateDisplayLink()
     }
 
+    private func presentScanout(_ frame: VirtualMetalFrame, using presenter: MetalFramebufferPresenter) {
+        let epoch = displayEpoch
+        let generation = frame.generation
+        presenter.view.isHidden = false
+        let submission = presenter.present(texture: frame.texture, scanout: frame) { [weak self] succeeded, time in
+            guard let self else { return }
+            self.scanoutInFlight = false
+            defer { self.updateDisplayLink() }
+            guard self.displayEpoch == epoch else { return }
+            if succeeded {
+                self.fallbackImageView.isHidden = true
+                self.onPresented?(generation, 0, time)
+            } else {
+                self.metalDisabled = true
+                if let metadata = self.feed?.latestMetadata {
+                    self.scheduler.receive(metadata)
+                }
+            }
+        }
+        switch submission {
+        case .submitted:
+            // Consume pending metadata and invalidate the CPU damage baseline.
+            // New commits can accumulate while this single GPU frame is in flight.
+            scanoutInFlight = true
+            scheduler.reset()
+            stagedFrame = nil
+        case .unavailable:
+            break // Retry with the latest scanout on the next refresh.
+        case .failed:
+            metalDisabled = true
+        }
+    }
+
     private func presentReadyFrame() {
         guard window != nil, let upload = scheduler.readyUpload,
               let frame = stagedFrame else { return }
@@ -244,7 +306,7 @@ final class GuestDisplaySurfaceView: UIView {
                          DispatchTime.now().uptimeNanoseconds)
             return
         }
-        guard frame.texture != nil, let metalPresenter else {
+        guard let texture = frame.texture, let metalPresenter else {
             _ = scheduler.complete(upload.ticket, succeeded: false)
             stagedFrame = nil
             return
@@ -252,7 +314,9 @@ final class GuestDisplaySurfaceView: UIView {
         // Unhide before obtaining a drawable, but leave the CPU fallback visible
         // until a successful Metal completion.
         metalPresenter.view.isHidden = false
-        let submission = metalPresenter.present(frame: frame, lease: upload.lease) { [weak self, frame] succeeded, time in
+        let submission = metalPresenter.present(texture: texture) { [weak self, frame, upload] succeeded, time in
+            // Retain both the source lease and upload even if the view was reset.
+            defer { withExtendedLifetime((frame, upload.lease)) {} }
             guard let self else { return }
             let current = self.scheduler.isCurrent(upload.ticket)
             let presented = self.scheduler.complete(upload.ticket, succeeded: succeeded)
@@ -451,17 +515,20 @@ private final class MetalFramebufferPresenter: NSObject, MTKViewDelegate {
     }
 
     func present(
-        frame: StagedFramebuffer,
-        lease: VirtualFramebufferFrameLease,
+        texture: MTLTexture,
+        scanout: VirtualMetalFrame? = nil,
         completion: @escaping @MainActor @Sendable (Bool, UInt64) -> Void
     ) -> Submission {
-        guard let texture = frame.texture else { return .failed }
         var submission = Submission.unavailable
         drawFrame = { [self] in
             guard let descriptor = view.currentRenderPassDescriptor,
                   let drawable = view.currentDrawable else { return }
-            guard let commandBuffer = commandQueue.makeCommandBuffer(),
-                  let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+                submission = .failed
+                return
+            }
+            scanout?.prepareForSampling(on: commandBuffer)
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
                 submission = .failed
                 return
             }
@@ -470,13 +537,11 @@ private final class MetalFramebufferPresenter: NSObject, MTKViewDelegate {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             encoder.endEncoding()
             commandBuffer.present(drawable)
-            commandBuffer.addCompletedHandler { [frame, lease] buffer in
+            commandBuffer.addCompletedHandler { buffer in
                 let succeeded = buffer.status == .completed
                 let time = DispatchTime.now().uptimeNanoseconds
                 DispatchQueue.main.async {
-                    // Explicitly retain both source and destination across reset and
-                    // through GPU completion. No externally mutable scanout binding.
-                    withExtendedLifetime((frame, lease)) { completion(succeeded, time) }
+                    completion(succeeded, time)
                 }
             }
             commandBuffer.commit()

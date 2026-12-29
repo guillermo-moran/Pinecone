@@ -46,7 +46,7 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if model.nativeKernelDisplay != nil && selectedView == .display && !controlsPresented {
+            if selectedView == .display && !controlsPresented {
                 // Use the free end of the Phosh status bar. The keyboard,
                 // window buttons and rightmost keys stay fully tappable.
                 Button {
