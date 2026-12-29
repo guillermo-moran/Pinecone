@@ -9,7 +9,9 @@ import sys
 import tempfile
 import unittest
 
-from artifacts import CPU_MARKER, native_generation_capacity
+from types import SimpleNamespace
+
+from artifacts import CPU_MARKER, LOCK, cpu_source_hashes, digest, native_generation_capacity, verify_ios_stage
 
 HERE = Path(__file__).resolve().parent
 STAGER = HERE / "artifacts.py"
@@ -38,7 +40,7 @@ class AlpineArtifactsTests(unittest.TestCase):
             capture_output=True, text=True,
         )
 
-    def test_simulator_discovers_only_staged_simulator_inputs(self):
+    def test_xcode_requires_common_disks_and_sdk_specific_frameworks(self):
         # Exercise the Xcode entry point against an isolated repository layout.
         script = self.root / "Apps/iOS/MobileOSHost/scripts/embed-native-kernel.sh"
         script.parent.mkdir(parents=True)
@@ -48,20 +50,66 @@ class AlpineArtifactsTests(unittest.TestCase):
             "print(json.dumps([os.getenv('PINECONE_NATIVE_KERNEL_ASSETS'), "
             "os.getenv('PINECONE_NATIVE_KERNEL_FRAMEWORKS')]))\n"
         )
-        def inputs(platform, **overrides):
+        verifier = self.root / "scripts/native-kernel/artifacts.py"
+        verifier.parent.mkdir(parents=True)
+        verifier.write_text(
+            "import os, sys\n"
+            "assert sys.argv[1] == 'verify-ios-stage'\n"
+            "assert os.environ['PINECONE_NATIVE_KERNEL_FRAMEWORKS'] == "
+            "os.path.join(sys.argv[2], sys.argv[3], 'frameworks')\n"
+        )
+
+        def run(platform, **overrides):
             env = {"PATH": os.environ["PATH"], "TARGET_BUILD_DIR": str(self.root / "output"),
                    "PLATFORM_NAME": platform, **overrides}
-            return json.loads(subprocess.check_output(["sh", script], env=env, text=True))
+            return subprocess.run(["sh", script], env=env, capture_output=True, text=True)
 
-        stage = self.root / ".build/alpine-native/simulator"
-        self.assertEqual(inputs("iphonesimulator"), [None, None])
+        stage = self.root / ".build/alpine-native"
+        self.assertNotEqual(run("iphonesimulator").returncode, 0)
         (stage / "NativeKernel/alpine").mkdir(parents=True)
         (stage / "NativeKernel/alpine/manifest.json").write_text("{}")
-        self.assertEqual(inputs("iphonesimulator"),
-                         [str(stage / "NativeKernel"), str(stage / "frameworks")])
-        self.assertEqual(inputs("iphoneos"), [None, None])
-        self.assertEqual(inputs("iphonesimulator", PINECONE_NATIVE_KERNEL_ASSETS="manual"),
-                         ["manual", None])
+        for sdk, name in [("iphonesimulator", "simulator"), ("iphoneos", "device")]:
+            self.assertNotEqual(run(sdk).returncode, 0)
+            frameworks = stage / name / "frameworks"
+            frameworks.mkdir(parents=True)
+            result = run(sdk)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), [str(stage / "NativeKernel"), str(frameworks)])
+        custom = run("iphoneos", PINECONE_NATIVE_KERNEL_ASSETS="custom",
+                     PINECONE_NATIVE_KERNEL_FRAMEWORKS="manual")
+        self.assertEqual(json.loads(custom.stdout), ["custom", "manual"])
+
+    def test_device_rejects_inconsistent_builds(self):
+        args = SimpleNamespace(stage=self.root, slice="device")
+        stage = self.root / "device"
+        frameworks = {}
+        for name in ("KRuntime_6_18_4K", "MesaEGL", "MesaGallium", "KosmicKrisp"):
+            binary = stage / "frameworks" / (name + ".framework") / name
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(name.encode())
+            frameworks[name] = {"sha256": digest(binary)}
+        receipt = dict(platform="IOS", upstreamRevision=LOCK["revision"],
+                       kernelSHA256="shared", frameworks=frameworks)
+        (stage / "framework-provenance.json").write_text(json.dumps(receipt))
+        cpu = dict(sourceSHA256=cpu_source_hashes(), runtimeSHA256=frameworks["KRuntime_6_18_4K"]["sha256"])
+        (stage / "cpu-build.json").write_text(json.dumps(cpu))
+        peer = self.root / "simulator/framework-provenance.json"
+        peer.parent.mkdir()
+        peer.write_text(json.dumps(dict(kernelSHA256="old")))
+        with self.assertRaisesRegex(ValueError, "different Linux kernels"):
+            verify_ios_stage(args)
+        peer.write_text(json.dumps(dict(kernelSHA256="shared")))
+        verify_ios_stage(args)
+        (stage / "cpu-build.json").write_text(json.dumps(dict(cpu, sourceSHA256={})))
+        with self.assertRaisesRegex(ValueError, "Stale interpreter"):
+            verify_ios_stage(args)
+        (stage / "cpu-build.json").write_text(json.dumps(cpu))
+        binary.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            verify_ios_stage(args)
+        binary.parent.rename(stage / "missing")
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            verify_ios_stage(args)
 
     def test_ext4_staging_preserves_type_and_only_seals_copy(self):
         original_mode = self.base.stat().st_mode

@@ -1,10 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Build and package the pinned Linux native kernel runtime for iOS Simulator.
+# Build and package the pinned Linux native kernel runtime for iOS Simulator or device.
 set -eu
 usage()
 {
-    echo "usage: $0 UPSTREAM_CHECKOUT MAINLINE_KERNEL_ARTIFACT [--output DIRECTORY] [--xcode-26-compat] [--skip-dependencies] [--configure-only] [--preflight]" >&2
+    echo "usage: $0 UPSTREAM_CHECKOUT MAINLINE_KERNEL_ARTIFACT [--device] [--output DIRECTORY] [--xcode-26-compat] [--skip-dependencies] [--configure-only] [--preflight]" >&2
 }
 [ "$#" -ge 2 ] || { usage; exit 2; }
 source_dir=$(cd "$1" && pwd)
@@ -17,10 +17,12 @@ configure_only=0
 preflight=0
 [ -f "$script_dir/c-engine-generation-policy.hpp" ] || { echo "missing native C generation policy header" >&2; exit 2; }
 pinecone_source_dir=$(CDPATH= cd -- "$script_dir/../.." && pwd)
-output_dir="$source_dir/.build/pinecone-native-simulator-c"
+platform=simulator
+output_dir=
 jobs=${PINECONE_BUILD_JOBS:-6}
 while [ "$#" -gt 0 ]; do
     case "$1" in
+    --device) platform=device; shift ;;
     --output)
         [ "$#" -ge 2 ] || { usage; exit 2; }
         output_dir=$2
@@ -33,13 +35,14 @@ while [ "$#" -gt 0 ]; do
     *) usage; exit 2 ;;
     esac
 done
+output_dir=${output_dir:-"$source_dir/.build/pinecone-native-$platform-c"}
 case "$jobs" in
 ''|*[!0-9]*) echo "PINECONE_BUILD_JOBS must be a positive integer" >&2; exit 2 ;;
 esac
 [ "$jobs" -gt 0 ] || { echo "PINECONE_BUILD_JOBS must be positive" >&2; exit 2; }
 # A preflight does not patch, download, configure or build anything.
 if [ "$preflight" -eq 1 ]; then
-    exec python3 "$script_dir/simulator-prerequisites.py" "$source_dir" "$kernel_dir"
+    exec python3 "$script_dir/simulator-prerequisites.py" "$source_dir" "$kernel_dir" --platform "$platform"
 fi
 for tool in python3 git cmake ninja xcrun rsync; do
     command -v "$tool" >/dev/null 2>&1 || {
@@ -64,18 +67,20 @@ for patch in $patches; do
     fi
 done
 if [ "$skip_dependencies" -eq 0 ]; then
+    dependency_platform=ios-simulator
+    if [ "$platform" = device ]; then dependency_platform=ios; fi
     # Upstream preparation verifies the pinned sources and owns network access.
     "$source_dir/dependencies/prepare.sh" --product apple-gpu-vulkan-experiment
     "$source_dir/dependencies/prepare.sh" --archive-manifest "$source_dir/dependencies/llvm/archives.tsv"
     "$source_dir/dependencies/prepare.sh" --product ios-network
-    "$source_dir/dependencies/build-apple-gpu.sh" --platform ios-simulator --jobs "$jobs"
-    "$source_dir/dependencies/build-ios-network.sh" --platform ios-simulator --jobs "$jobs"
+    "$source_dir/dependencies/build-apple-gpu.sh" --platform "$dependency_platform" --jobs "$jobs"
+    "$source_dir/dependencies/build-ios-network.sh" --platform "$dependency_platform" --jobs "$jobs"
 fi
 # Use the maintained preset, including required GPU/audio/network providers
 # and accepted-kernel validation. Explicit prefixes permit reuse of verified
 # private dependencies outside this isolated source checkout.
-gpu_prefix=${UML_APPLE_GPU_DEPENDENCY_PREFIX:-"$source_dir/.build/dependencies/apple-gpu-vulkan-experiment/ios-simulator-arm64"}
-network_prefix=${UML_IOS_NETWORK_DEPENDENCY_PREFIX:-"$source_dir/.build/dependencies/ios-simulator-arm64/network"}
+gpu_prefix=${UML_APPLE_GPU_DEPENDENCY_PREFIX:-"$source_dir/.build/dependencies/apple-gpu-vulkan-experiment/ios-$platform-arm64"}
+network_prefix=${UML_IOS_NETWORK_DEPENDENCY_PREFIX:-"$source_dir/.build/dependencies/ios-$platform-arm64/network"}
 (
     set --
     if [ -n "${UML_BOOT_BASE_ARCHIVE:-}" ]; then
@@ -83,7 +88,7 @@ network_prefix=${UML_IOS_NETWORK_DEPENDENCY_PREFIX:-"$source_dir/.build/dependen
         set -- "-DUML_BOOT_BASE_ARCHIVE=$archive"
     fi
     cd "$source_dir"
-    cmake --fresh --preset kernarium-ios-simulator "$@" \
+    cmake --fresh --preset "kernarium-ios-$platform" "$@" \
         -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$script_dir/c-dispatch-codegen.cmake" \
         -DUML_MAINLINE_618_KERNEL_ARTIFACT_DIR="$kernel_dir" \
         -DUML_APPLE_GPU_DEPENDENCY_PREFIX="$gpu_prefix" \
@@ -93,15 +98,15 @@ network_prefix=${UML_IOS_NETWORK_DEPENDENCY_PREFIX:-"$source_dir/.build/dependen
 [ "$configure_only" -eq 0 ] || exit 0
 (
     cd "$source_dir"
-    cmake --build --preset kernarium-ios-simulator --target KernariumRuntime --parallel "$jobs"
+    cmake --build --preset "kernarium-ios-$platform" --target KernariumRuntime --parallel "$jobs"
 )
 mkdir -p "$output_dir"
 output_dir=$(cd "$output_dir" && pwd)
 # CMake already emits the runtime as a dynamic framework. Pinecone does not
 # consume the upstream app's GPTFDisk/LibZstd or testing XCFramework archives,
-# so stage only the three runtime dependencies rather than rebuilding them.
+# so stage only the frameworks required by this SDK.
 python3 "$script_dir/stage-simulator-frameworks.py" \
-    --source "$source_dir" \
-    --runtime "$source_dir/.build/kernarium-runtime-ios-simulator/Kernarium/Runtime/KRuntime_6_18_4K.framework" \
+    --source "$source_dir" --kernel "$kernel_dir" --platform "$platform" \
+    --runtime "$source_dir/.build/kernarium-runtime-ios-$platform/Kernarium/Runtime/KRuntime_6_18_4K.framework" \
     --gpu-prefix "$gpu_prefix" --output "$output_dir"
-printf '%s\n' "Simulator runtime frameworks (Pinecone C CPU) are ready at $output_dir/frameworks"
+printf '%s\n' "iOS $platform runtime frameworks (Pinecone C CPU) are ready at $output_dir/frameworks"

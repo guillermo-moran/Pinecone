@@ -227,7 +227,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "sh \"$SRCROOT/../../../scripts/graphics/embed-renderer-frameworks.sh\"";
+			shellScript = "sh \"$SRCROOT/scripts/embed-guest-graphics.sh\"";
 		};
 /* End PBXShellScriptBuildPhase section */
 

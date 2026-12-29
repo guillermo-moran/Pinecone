@@ -25,6 +25,57 @@ CPU_MARKER = b'Pinecone Alpine C userspace interpreter v2; '
 CAPABILITY_PROFILE = 'alpine-a64-crc32-sha256'
 
 
+def cpu_source_hashes():
+    root = Path(__file__).resolve().parents[2]
+    native_sources = root / 'Dependencies/Pinecone64/Sources/ARM64VizNative'
+    tooling = root / 'scripts/native-kernel'
+    sources = [
+        tooling / 'c-engine-adapter.cpp',
+        tooling / 'raster-abi.h',
+        tooling / 'c-dispatch-codegen.cmake',
+        *sorted(tooling.glob('*.hpp')),
+        tooling / 'native-interpreter-only.patch',
+        tooling / 'native-interpreter-api-stubs.patch',
+        tooling / 'native-c-engine.patch',
+        tooling / 'native-guard-views.patch',
+        tooling / 'native-execution-revocation.patch',
+        tooling / 'adaptive-dispatch.patch',
+        *sorted(native_sources.rglob('*.h')),
+        *sorted(native_sources.rglob('*.inc')),
+        *sorted(native_sources.glob('*.c')),
+    ]
+    return {str(path.relative_to(root)): digest(path) for path in sources}
+
+
+def verify_ios_stage(args):
+    # Compare each selected slice to the checkout, even on Macs with just one SDK staged.
+    stage = args.stage / args.slice
+    peer = args.stage / ('device' if args.slice == 'simulator' else 'simulator')
+    platform = 'IOS' if args.slice == 'device' else 'IOSSIMULATOR'
+    receipt = json.loads((stage / 'framework-provenance.json').read_text())
+    cpu = json.loads((stage / 'cpu-build.json').read_text())
+    if receipt.get('platform') != platform or receipt.get('upstreamRevision') != LOCK['revision']:
+        raise ValueError(f'Restage {stage} for {platform} using the pinned runtime')
+    if cpu.get('sourceSHA256') != cpu_source_hashes():
+        raise ValueError(f'Stale interpreter in {stage}. Rebuild the native iOS runtimes')
+    if not receipt.get('kernelSHA256'):
+        raise ValueError(f'Missing Linux kernel fingerprint in {stage}. Rebuild the native iOS runtimes')
+    other = peer / 'framework-provenance.json'
+    if other.is_file() and json.loads(other.read_text()).get('kernelSHA256') != receipt['kernelSHA256']:
+        raise ValueError('Simulator and device use different Linux kernels. Rebuild both from one kernel bundle')
+    names = {'KRuntime_6_18_4K', 'MesaEGL', 'MesaGallium'}
+    if args.slice == 'device':
+        names.add('KosmicKrisp')
+    if {f.stem for f in (stage / 'frameworks').glob('*.framework')} != names:
+        raise ValueError(f'Incomplete or unexpected {platform} frameworks in {stage}')
+    for name in sorted(names):
+        binary = stage / 'frameworks' / (name + '.framework') / name
+        sha = digest(binary)
+        if sha != receipt['frameworks'][name]['sha256'] or (
+                name == 'KRuntime_6_18_4K' and sha != cpu['runtimeSHA256']):
+            raise ValueError(f'Framework does not match staging receipt: {binary}')
+
+
 def native_generation_capacity():
     policy = Path(__file__).with_name('c-engine-generation-policy.hpp')
     return int(re.search(r'^#define PINECONE_NATIVE_GENERATION_CAPACITY (\d+)$',
@@ -148,6 +199,10 @@ def main():
     validation = commands.add_parser('verify-runtime', help='Verify the Alpine C engine and generation policy without staging images')
     validation.add_argument('runtime', type=Path)
     validation.set_defaults(action=verify_runtime_command)
+    ios = commands.add_parser('verify-ios-stage', help='Check the staged SDK against Pinecone64 and the other SDK')
+    ios.add_argument('stage', type=Path)
+    ios.add_argument('slice', choices=('simulator', 'device'))
+    ios.set_defaults(action=verify_ios_stage)
     staging = commands.add_parser('stage', help='Copy compatible guest inputs and write a discovery manifest')
     staging.add_argument('--guest', default='alpine', choices=('alpine',))
     staging.add_argument('--runtime', required=True, type=Path)
